@@ -233,7 +233,7 @@ pub fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
 
 pub fn shell(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let width = ui.available_width();
-    let narrow = width < 780.0 || cfg!(any(target_os = "android", target_os = "ios"));
+    let narrow = width < 1000.0 || cfg!(any(target_os = "android", target_os = "ios"));
     let theme = ui.theme();
     ui.column()
         .w_fill()
