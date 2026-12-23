@@ -6,3 +6,5 @@
 .idea
 .vscode
 *.swp
+
+packaging/mobile/android/keystore.properties
