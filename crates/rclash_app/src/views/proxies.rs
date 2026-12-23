@@ -64,7 +64,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             .or_else(|| groups.first())
             .map(|g| g.name.clone());
     }
-    let wide = ui.available_width() >= 760.0;
     ui.scroll().w_fill().fill().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
@@ -163,8 +162,9 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     ProxySortMode::Default => {}
                 }
 
+                let avail = ui.available_width();
+                let columns = (((avail + 10.0) / 330.0).floor() as usize).clamp(1, 5);
                 if group.is_selector() {
-                    let columns = if wide { 2 } else { 1 };
                     for chunk in nodes.chunks(columns) {
                         ui.row().w_fill().gap(10).children(|ui| {
                             for (name, kind, alive, delay) in chunk {
@@ -180,7 +180,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     ))
                     .text_sm()
                     .muted();
-                    let columns = if wide { 2 } else { 1 };
                     for chunk in nodes.chunks(columns) {
                         ui.row().w_fill().gap(10).children(|ui| {
                             for (name, _kind, _alive, delay) in chunk {
