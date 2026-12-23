@@ -41,6 +41,14 @@
 
 App 默认跟随系统语言，支持 12 种界面语言，也可以在「设置 → 界面语言」中单独选择。外观可跟随系统或固定为浅色、深色。
 
+### 轻量模式与内存占用
+
+点击首页右上角「轻量模式」会关闭窗口、停止界面遥测并释放界面缓存，内核继续在托盘运行；点击托盘图标即可恢复窗口。
+
+下图为本机 Windows 任务管理器在**轻量模式**下的截图：`Rclash-CPUI`（`rclash-cpui.exe`）仅占用约 **7.3 MB** 内存；`concord.exe` 与 `rclash_service.exe` 为随包内核与提权服务进程。
+
+![轻量模式下的内存占用](docs/screenshots/lightweight-memory.jpg)
+
 ### 应用更新
 
 Rclash-CPUI 与上游 Rclash 使用独立的数据目录、安装标识与发布产物，不会覆盖原版 Rclash。当前 CPUI 版本不包含应用内自动更新，请从 Releases 手动下载安装新版本。

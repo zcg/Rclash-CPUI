@@ -40,6 +40,14 @@ Available formats vary by release. On Windows and Linux, use v0.2.2 or later to 
 
 Rclash follows your system language by default. Choose any of the 12 languages under **Settings → Language**. Appearance can follow the system or stay in light or dark mode.
 
+### Lightweight mode and memory use
+
+**Lightweight mode** (top right of Home) closes the window, stops UI telemetry and releases UI caches while the core keeps running in the tray. Click the tray icon to restore the window.
+
+The screenshot below shows Windows Task Manager in **lightweight mode**: `Rclash-CPUI` (`rclash-cpui.exe`) uses about **7.3 MB** of memory. `concord.exe` and `rclash_service.exe` are the bundled kernel and privileged service.
+
+![Memory use in lightweight mode](docs/screenshots/lightweight-memory.jpg)
+
 ### App updates
 
 Rclash-CPUI uses its own data directory, application id and release artifacts, so it can be installed alongside upstream Rclash without overwriting it. This CPUI build has no in-app auto-update; download new versions manually from Releases.
