@@ -247,7 +247,7 @@ fn node_card(
     kind: &str,
     alive: bool,
     delay: Option<u32>,
-    zh: bool,
+    _zh: bool,
     theme: Theme,
 ) {
     let selected = name == group.now;
@@ -282,9 +282,6 @@ fn node_card(
                         ui.text(kind).text_sm().muted();
                     }
                 });
-                if selected {
-                    ui.badge(t(zh, "Active", "当前")).primary();
-                }
                 if !alive {
                     ui.badge(t(zh, "Offline", "不可用")).danger();
                 }
