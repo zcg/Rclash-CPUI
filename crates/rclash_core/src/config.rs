@@ -494,6 +494,25 @@ impl AppPaths {
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn resolve() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf));
+            let portable = std::env::var_os("RCLASH_CPUI_PORTABLE").is_some_and(|v| v == "1")
+                || exe_dir
+                    .as_ref()
+                    .is_some_and(|dir| dir.join("rclash-cpui.portable").is_file());
+            if portable {
+                if let Some(dir) = exe_dir {
+                    let base = dir.join("data");
+                    return Self {
+                        config_dir: base.clone(),
+                        data_dir: base,
+                    };
+                }
+            }
+        }
         #[cfg(target_os = "macos")]
         {
             let base = dirs::data_dir()

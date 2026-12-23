@@ -185,6 +185,10 @@ pub enum Event {
     Tick {
         generation: u64,
     },
+    CoreExited {
+        generation: u64,
+        message: String,
+    },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
@@ -354,6 +358,7 @@ pub struct Client {
     pub total_down: u64,
     pub lightweight: bool,
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
+    exit_task: Option<tokio::task::JoinHandle<()>>,
     last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
@@ -484,6 +489,7 @@ impl Client {
             total_down: 0,
             lightweight: false,
             telemetry_task: None,
+            exit_task: None,
             last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
@@ -740,9 +746,44 @@ impl Client {
         self.service_probes = ServiceProbeEntry::defaults();
         self.spawn_snapshot(generation, backend.clone());
         self.spawn_telemetry(generation, backend);
+        self.watch_exit(generation);
         self.refresh_exit_ip();
         self.probe_service_statuses(None);
     }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn watch_exit(&mut self, generation: u64) {
+        if let Some(task) = self.exit_task.take() {
+            task.abort();
+        }
+        let Some(managed) = self.managed.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.exit_task = Some(self.runtime_handle.spawn(async move {
+            let Some(mut rx) = managed.subscribe_exit().await else {
+                return;
+            };
+            while rx.changed().await.is_ok() {
+                let msg = rx.borrow().clone();
+                if let Some(message) = msg {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::CoreExited {
+                            generation,
+                            message,
+                        },
+                    );
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn watch_exit(&mut self, _generation: u64) {}
 
     fn spawn_snapshot(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
         let tx = self.tx.clone();
@@ -874,6 +915,21 @@ impl Client {
                 Event::ServiceProbe { id, status } => {
                     if let Some(entry) = self.service_probes.iter_mut().find(|p| p.id == id) {
                         entry.status = status;
+                    }
+                }
+                Event::CoreExited {
+                    generation,
+                    message,
+                } => {
+                    if generation == self.generation && matches!(self.health, Health::Connected) {
+                        self.backend = None;
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        {
+                            self.managed = None;
+                        }
+                        self.health = Health::Error;
+                        self.health_error = Some(message.clone());
+                        self.last_error = Some(message);
                     }
                 }
                 Event::Tick { generation } => {
