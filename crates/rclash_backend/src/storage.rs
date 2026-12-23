@@ -41,12 +41,17 @@ impl ProfileStore {
         let raw = match fs::read_to_string(self.paths.profiles_file()) {
             Ok(raw) => raw,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ProfileIndex::default())
+                self.ensure_layout()?;
+                let index = ProfileIndex::default();
+                self.remove_orphan_profile_files(&index)?;
+                self.remove_orphan_override_files(&index)?;
+                return Ok(index);
             }
             Err(e) => return Err(e.into()),
         };
         let index = rclash_core::config::migrate_profiles_toml(&raw)
             .map_err(|_| CoreError::Validation("Invalid profiles.toml".into()))?;
+        self.ensure_layout()?;
         let mut ids = std::collections::HashSet::new();
         for profile in &index.profiles {
             if profile.id.is_empty()
@@ -58,16 +63,57 @@ impl ProfileStore {
                     "Invalid profile identifier or file".into(),
                 ));
             }
+            let path = self.profile_file_path(profile);
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CoreError::Validation(format!("Missing profile file for {}", profile.id))
+                } else {
+                    error.into()
+                }
+            })?;
+            if !metadata.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "Invalid profile file for {}",
+                    profile.id
+                )));
+            }
         }
+        if let Some(active_id) = index.active_profile_id.as_deref() {
+            if !index.profiles.iter().any(|profile| profile.id == active_id) {
+                return Err(CoreError::Validation(
+                    "Active profile does not exist".into(),
+                ));
+            }
+        }
+        let mut override_files = std::collections::HashSet::new();
         for ov in index
             .global_overrides
             .iter()
             .chain(index.profiles.iter().flat_map(|p| &p.overrides))
         {
-            if self.override_file_path(ov).parent() != Some(self.paths.overrides_dir().as_path()) {
+            let path = self.override_file_path(ov);
+            if ov.file_name.is_empty()
+                || !override_files.insert(ov.file_name.to_ascii_lowercase())
+                || path.parent() != Some(self.paths.overrides_dir().as_path())
+            {
                 return Err(CoreError::Validation("Invalid override file".into()));
             }
+            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CoreError::Validation(format!("Missing override file for {}", ov.id))
+                } else {
+                    error.into()
+                }
+            })?;
+            if !metadata.is_file() {
+                return Err(CoreError::Validation(format!(
+                    "Invalid override file for {}",
+                    ov.id
+                )));
+            }
         }
+        self.remove_orphan_profile_files(&index)?;
+        self.remove_orphan_override_files(&index)?;
         Ok(index)
     }
 
@@ -84,6 +130,67 @@ impl ProfileStore {
     pub fn save_index(&self, index: &ProfileIndex) -> Result<(), CoreError> {
         self.ensure_layout()?;
         index.save_atomic(&self.paths.profiles_file())
+    }
+
+    fn remove_orphan_profile_files(&self, index: &ProfileIndex) -> Result<(), CoreError> {
+        let retained = index
+            .profiles
+            .iter()
+            .map(|profile| {
+                self.profile_file_path(profile)
+                    .file_name()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect::<std::collections::HashSet<_>>();
+        for entry in fs::read_dir(self.paths.profiles_dir())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.ends_with(".yaml")
+                || !(name.starts_with("prof_") || name.starts_with("sub_"))
+                || retained.contains(&entry.file_name())
+            {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_orphan_override_files(&self, index: &ProfileIndex) -> Result<(), CoreError> {
+        let retained = index
+            .global_overrides
+            .iter()
+            .chain(index.profiles.iter().flat_map(|profile| &profile.overrides))
+            .map(|override_item| override_item.file_name.to_ascii_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        let prefixes = index
+            .profiles
+            .iter()
+            .map(|profile| format!("{}_", profile.id.to_ascii_lowercase()))
+            .chain(std::iter::once("global_".to_owned()))
+            .collect::<Vec<_>>();
+        for entry in fs::read_dir(self.paths.overrides_dir())? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !matches!(
+                Path::new(&name).extension().and_then(|ext| ext.to_str()),
+                Some("yaml" | "js")
+            ) || !prefixes.iter().any(|prefix| name.starts_with(prefix))
+                || retained.contains(&name)
+            {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_file() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     pub fn profile_file_path(&self, profile: &Profile) -> PathBuf {
@@ -347,6 +454,24 @@ impl ProfileStore {
     pub fn write_override_source(&self, ov: &Override, content: &str) -> Result<(), CoreError> {
         let path = self.override_file_path(ov);
         write_atomic_secure(&path, content.as_bytes())
+    }
+
+    /// Called only after the updated index has been committed. Imports may share files.
+    pub fn remove_override_file(
+        &self,
+        ov: &Override,
+        remaining: &ProfileIndex,
+    ) -> Result<(), CoreError> {
+        let target = ov.file_name.to_ascii_lowercase();
+        let still_used = remaining
+            .global_overrides
+            .iter()
+            .chain(remaining.profiles.iter().flat_map(|p| &p.overrides))
+            .any(|other| other.file_name.eq_ignore_ascii_case(&target));
+        if !still_used {
+            remove_managed_file(&self.paths.overrides_dir(), &self.override_file_path(ov))?;
+        }
+        Ok(())
     }
 
     pub fn read_runtime_config(&self) -> Option<String> {

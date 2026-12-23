@@ -24,6 +24,8 @@ pub enum HostCommand {
     Start(String),
     Apply(String),
     Stop,
+    SystemProxy(bool),
+    Tunnel(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +40,16 @@ pub enum HostEvent {
 /// candidate and waits for application acknowledgement. Dropping the client
 /// or its event subscription must not stop the system service.
 pub trait ManagedHost: Send + Sync {
+    /// Returns only the controller owned by this host. External controllers are never promoted.
+    fn backend(&self) -> Option<std::sync::Arc<dyn rclash_core::traits::CoreBackend>> {
+        None
+    }
+    fn set_system_proxy(&self, _enabled: bool) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async { Err(CoreError::Unsupported("System proxy".into())) })
+    }
+    fn set_tunnel(&self, _enabled: bool) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async { Err(CoreError::Unsupported("TUN".into())) })
+    }
     fn start(&self, profile: String) -> BoxFuture<'_, Result<(), CoreError>>;
     fn apply(&self, profile: String) -> BoxFuture<'_, Result<(), CoreError>>;
     fn apply_candidate(
@@ -73,7 +85,7 @@ pub trait ManagedHost: Send + Sync {
 #[derive(Default)]
 pub struct LocalSession {
     status: LocalStatus,
-    pending: Option<u64>,
+    pending: Option<(u64, HostCommand)>,
     revision: u64,
     query_again: bool,
     error: Option<String>,
@@ -97,11 +109,17 @@ impl LocalResponse {
 }
 
 impl LocalRequest {
+    pub fn command(&self) -> &HostCommand {
+        &self.command
+    }
+
     pub async fn execute(self, host: &dyn ManagedHost) -> LocalResponse {
         let action = match self.command {
             HostCommand::Query => Ok(()),
             HostCommand::Start(id) => host.start(id).await,
             HostCommand::Apply(id) => host.apply(id).await,
+            HostCommand::SystemProxy(enabled) => host.set_system_proxy(enabled).await,
+            HostCommand::Tunnel(enabled) => host.set_tunnel(enabled).await,
             HostCommand::Stop => host.stop().await,
         };
         // Even a failed operation may have partially changed the OS state.
@@ -125,6 +143,10 @@ impl LocalSession {
     pub fn status(&self) -> LocalStatus {
         self.status
     }
+    pub fn pending_command(&self) -> Option<&HostCommand> {
+        self.pending.as_ref().map(|(_, command)| command)
+    }
+
     pub fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -149,13 +171,15 @@ impl LocalSession {
             HostCommand::Apply(id) => {
                 !id.is_empty() && matches!(self.status, LocalStatus::Running(_))
             }
-            HostCommand::Stop => matches!(self.status, LocalStatus::Running(_)),
+            HostCommand::Stop | HostCommand::SystemProxy(_) | HostCommand::Tunnel(_) => {
+                matches!(self.status, LocalStatus::Running(_))
+            }
         };
         if !allowed {
             return None;
         }
         self.revision = self.revision.wrapping_add(1);
-        self.pending = Some(self.revision);
+        self.pending = Some((self.revision, command.clone()));
         self.error = None;
         Some(LocalRequest {
             revision: self.revision,
@@ -164,7 +188,7 @@ impl LocalSession {
     }
 
     pub fn finish(&mut self, response: LocalResponse) -> Option<LocalRequest> {
-        if self.pending != Some(response.revision) {
+        if self.pending.as_ref().map(|(rev, _)| *rev) != Some(response.revision) {
             return None;
         }
         self.pending = None;
@@ -189,6 +213,9 @@ impl LocalSession {
             HostEvent::Unreachable | HostEvent::Changed => LocalStatus::Unknown,
         };
         if event == HostEvent::Changed {
+            // A host event supersedes an in-flight query. Clear its marker so
+            // the fresh query can start immediately and late results stay stale.
+            self.pending = None;
             return self.begin(HostCommand::Query);
         }
         // The host has gone away or revoked authorization. Never let a late
@@ -319,5 +346,26 @@ mod tests {
         session.finish(late);
         assert_eq!(session.status(), LocalStatus::PermissionRequired);
         assert!(!session.status().connected());
+    }
+
+    #[test]
+    fn changed_event_replaces_an_in_flight_query() {
+        let mut session = LocalSession::default();
+        let host = Host::default();
+        *host.observed.lock().unwrap() = LocalStatus::Stopped;
+        let late = session.begin(HostCommand::Query).unwrap();
+
+        let fresh = session.event(HostEvent::Changed).unwrap();
+        assert!(session.busy());
+        session.finish(block_on(late.execute(&host)));
+        assert!(session.busy());
+        assert_eq!(session.status(), LocalStatus::Unknown);
+
+        *host.observed.lock().unwrap() = LocalStatus::Running(TrafficTakeover {
+            tun: true,
+            system_proxy: false,
+        });
+        session.finish(block_on(fresh.execute(&host)));
+        assert!(session.status().connected());
     }
 }
