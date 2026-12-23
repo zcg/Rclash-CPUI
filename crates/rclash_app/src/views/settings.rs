@@ -36,6 +36,8 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             runtime(app, ui, zh);
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb(app, ui, zh);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            service_section(app, ui, zh);
             general(app, ui, zh);
             about(app, ui, zh);
         });
@@ -247,6 +249,47 @@ fn geodb(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .clicked()
             {
                 app.client.update_geodb();
+            }
+        });
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    section(ui, t(zh, "TUN service", "TUN 服务"), |ui| {
+        ui.text(t(
+            zh,
+            "The privileged helper service lets TUN mode run with kernel-level routing on Windows and macOS.",
+            "提权辅助服务用于在 Windows 和 macOS 上以系统级路由运行 TUN 模式。",
+        ))
+        .text_sm()
+        .muted();
+        ui.row().w_fill().gap(12).items_center().children(|ui| {
+            ui.text(t(zh, "Service status", "服务状态"))
+                .text_sm()
+                .muted()
+                .w(170.0);
+            if app.client.service_running {
+                ui.badge(t(zh, "Installed", "已安装")).success();
+            } else {
+                ui.badge(t(zh, "Not installed", "未安装"));
+            }
+            ui.spacer();
+            if ui
+                .button(t(zh, "Install service", "安装服务"))
+                .primary()
+                .loading(app.client.service_busy)
+                .clicked()
+            {
+                app.client.install_service();
+            }
+            if ui
+                .button(t(zh, "Uninstall", "卸载服务"))
+                .outline()
+                .disabled(app.client.service_busy)
+                .clicked()
+            {
+                app.client.uninstall_service();
             }
         });
     });

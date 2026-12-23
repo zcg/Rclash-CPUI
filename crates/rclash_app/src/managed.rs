@@ -85,7 +85,7 @@ mod desktop {
             ipv6: prefs.managed_ipv6,
             log_level: prefs.managed_log_level,
             routing_mode: Some(prefs.routing_mode),
-            tun_enable: Some(false),
+            tun_enable: Some(prefs.tun_enabled),
             ..Default::default()
         }
         .with_controller(Some(endpoint))

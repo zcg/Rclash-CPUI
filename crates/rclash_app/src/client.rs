@@ -36,6 +36,48 @@ use tokio::runtime::Runtime;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_backend::ManagedCoreBackend;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExitIpInfo {
+    pub ip: String,
+    pub country_code: String,
+    pub org: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceProbeStatus {
+    Idle,
+    Probing,
+    Ok(u32),
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ServiceProbeEntry {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub url: &'static str,
+    pub status: ServiceProbeStatus,
+}
+
+impl ServiceProbeEntry {
+    pub fn defaults() -> Vec<Self> {
+        [
+            ("google", "Google", "https://www.gstatic.com/generate_204"),
+            ("github", "GitHub", "https://github.com"),
+            ("youtube", "YouTube", "https://www.youtube.com/generate_204"),
+            ("openai", "OpenAI", "https://openai.com"),
+        ]
+        .into_iter()
+        .map(|(id, name, url)| Self {
+            id,
+            name,
+            url,
+            status: ServiceProbeStatus::Idle,
+        })
+        .collect()
+    }
+}
+
 pub const TRAFFIC_HISTORY: usize = 90;
 pub const MAX_LOGS: usize = 2000;
 
@@ -107,6 +149,24 @@ pub enum Event {
         result: rclash_backend::PipelineOutcome,
     },
     Prefs(Box<Preferences>),
+    ExitIp {
+        result: Option<ExitIpInfo>,
+    },
+    ServiceProbe {
+        id: &'static str,
+        status: ServiceProbeStatus,
+    },
+    SysProxy {
+        enabled: bool,
+        error: Option<String>,
+    },
+    ServiceStatus {
+        running: bool,
+    },
+    ServiceAction {
+        error: Option<String>,
+        running: bool,
+    },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
@@ -174,6 +234,33 @@ impl SubscriptionSecrets for FileSecrets {
     }
 }
 
+fn parse_exit_ip(body: &[u8]) -> Option<ExitIpInfo> {
+    let data: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let field = |key: &str| {
+        data.get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    if field("status").is_some_and(|status| status != "success") {
+        return None;
+    }
+    let ip = field("query").or_else(|| field("ip"))?;
+    ip.parse::<std::net::IpAddr>().ok()?;
+    Some(ExitIpInfo {
+        ip: ip.to_owned(),
+        country_code: field("countryCode")
+            .or_else(|| field("country_code"))
+            .unwrap_or_default()
+            .to_owned(),
+        org: field("org")
+            .or_else(|| field("organization"))
+            .or_else(|| field("isp"))
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
 pub struct Client {
     pub runtime_handle: tokio::runtime::Handle,
     _runtime: Arc<Runtime>,
@@ -235,6 +322,17 @@ pub struct Client {
     pub endpoint_secret: String,
     pub import_source: Option<PathBuf>,
     pub flclash_source: Option<PathBuf>,
+    pub exit_ip: Option<ExitIpInfo>,
+    pub exit_ip_loading: bool,
+    pub exit_ip_failed: bool,
+    pub service_probes: Vec<ServiceProbeEntry>,
+    pub sysproxy_busy: bool,
+    pub tun_busy: bool,
+    pub service_running: bool,
+    pub service_busy: bool,
+    pub started_at: Instant,
+    pub total_up: u64,
+    pub total_down: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -347,6 +445,17 @@ impl Client {
             endpoint_secret: String::new(),
             import_source,
             flclash_source,
+            exit_ip: None,
+            exit_ip_loading: false,
+            exit_ip_failed: false,
+            service_probes: ServiceProbeEntry::defaults(),
+            sysproxy_busy: false,
+            tun_busy: false,
+            service_running: false,
+            service_busy: false,
+            started_at: Instant::now(),
+            total_up: 0,
+            total_down: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -398,6 +507,7 @@ impl Client {
             let manager = GeoDbManager::new(self.paths.clone());
             let _ = manager.initialize_from_bundled(None);
             self.geodb_statuses = manager.statuses();
+            self.refresh_service_status();
             if self.prefs.managed_mode_enabled
                 && self.profile_index.active_profile_or_first().is_some()
             {
@@ -592,6 +702,11 @@ impl Client {
         self.connection_rows.clear();
         self.logs.clear();
         self.traffic.clear();
+        self.total_up = 0;
+        self.total_down = 0;
+        self.exit_ip = None;
+        self.exit_ip_failed = false;
+        self.service_probes = ServiceProbeEntry::defaults();
         self.spawn_snapshot(generation, backend.clone());
         self.spawn_telemetry(generation, backend);
     }
@@ -658,6 +773,50 @@ impl Client {
             match event {
                 Event::Prefs(prefs) => {
                     self.prefs = *prefs;
+                }
+                Event::ExitIp { result } => {
+                    self.exit_ip_loading = false;
+                    self.exit_ip_failed = result.is_none();
+                    self.exit_ip = result;
+                }
+                Event::ServiceProbe { id, status } => {
+                    if let Some(entry) = self.service_probes.iter_mut().find(|p| p.id == id) {
+                        entry.status = status;
+                    }
+                }
+                Event::ServiceStatus { running } => {
+                    self.service_running = running;
+                }
+                Event::ServiceAction { error, running } => {
+                    self.service_busy = false;
+                    self.service_running = running;
+                    match error {
+                        Some(err) => self.last_error = Some(err),
+                        None => {
+                            self.last_error = None;
+                            self.notice = Some(if running {
+                                "TUN service installed".into()
+                            } else {
+                                "TUN service removed".into()
+                            });
+                        }
+                    }
+                }
+                Event::SysProxy { enabled, error } => {
+                    self.sysproxy_busy = false;
+                    match error {
+                        Some(err) => self.last_error = Some(err),
+                        None => {
+                            self.prefs.sysproxy_enabled = enabled;
+                            self.save_prefs();
+                            self.last_error = None;
+                            self.notice = Some(if enabled {
+                                "System proxy enabled".into()
+                            } else {
+                                "System proxy disabled".into()
+                            });
+                        }
+                    }
                 }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Event::GeoDb { result, statuses } => {
@@ -762,6 +921,8 @@ impl Client {
                 }
                 Event::Traffic { generation, sample } => {
                     if generation == self.generation {
+                        self.total_up = self.total_up.saturating_add(sample.up);
+                        self.total_down = self.total_down.saturating_add(sample.down);
                         self.latest_traffic = sample;
                         self.traffic
                             .push_back((sample.up / 1024, sample.down / 1024));
@@ -1454,6 +1615,285 @@ impl Client {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn import_flclash(&mut self) {
         self.last_error = Some("FlClash import is only available on desktop.".into());
+    }
+
+    pub fn local_proxy_addr(&self) -> Option<String> {
+        if self.backend.is_some() && self.health == Health::Connected {
+            let port = if self.config.mixed_port > 0 {
+                self.config.mixed_port
+            } else {
+                self.prefs.managed_mixed_port
+            };
+            Some(format!("127.0.0.1:{port}"))
+        } else {
+            None
+        }
+    }
+
+    fn primary_outbound_name(&self) -> String {
+        if let Some(group) = self.proxies.groups.iter().find(|g| g.name == "GLOBAL") {
+            return group.now.clone();
+        }
+        self.proxies
+            .groups
+            .iter()
+            .find(|g| g.is_selector() && !g.hidden)
+            .map(|g| g.now.clone())
+            .unwrap_or_else(|| "DIRECT".into())
+    }
+
+    pub fn refresh_exit_ip(&mut self) {
+        if self.health != Health::Connected || self.exit_ip_loading {
+            return;
+        }
+        self.exit_ip_loading = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let proxy = self.local_proxy_addr();
+        self.runtime_handle.spawn(async move {
+            let mode = if proxy.is_some() {
+                rclash_core::config::SubscriptionProxyMode::ViaProxy
+            } else {
+                rclash_core::config::SubscriptionProxyMode::Direct
+            };
+            let mut result = None;
+            for url in [
+                "http://ip-api.com/json/?fields=status,countryCode,isp,org,hosting,query",
+                "https://api.ip.sb/geoip",
+            ] {
+                let request =
+                    rclash_backend::fetch_url(url, "Rclash-CPUI/1.0", mode, proxy.as_deref());
+                let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(4), request).await
+                else {
+                    continue;
+                };
+                if resp.status == 200 {
+                    if let Some(info) = parse_exit_ip(&resp.body) {
+                        result = Some(info);
+                        break;
+                    }
+                }
+            }
+            emit(&tx, &waker, Event::ExitIp { result });
+        });
+    }
+
+    pub fn probe_service_statuses(&mut self, only: Option<&'static str>) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for probe in &mut self.service_probes {
+            if only.is_none_or(|id| probe.id == id) && probe.status != ServiceProbeStatus::Probing {
+                probe.status = ServiceProbeStatus::Probing;
+                targets.push((probe.id, probe.url));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let proxy = self.local_proxy_addr();
+        let node = self.primary_outbound_name();
+        let timeout = self.prefs.delay_test_timeout_ms.clamp(1000, 8000);
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        for (id, url) in targets {
+            let tx = tx.clone();
+            let waker = waker.clone();
+            let backend = backend.clone();
+            let proxy = proxy.clone();
+            let node = node.clone();
+            self.runtime_handle.spawn(async move {
+                let status = if let Some(addr) = proxy.as_deref() {
+                    match rclash_backend::probe_url_via_proxy(url, addr, timeout).await {
+                        rclash_backend::ProxyProbeOutcome::Ok(ms) => ServiceProbeStatus::Ok(ms),
+                        rclash_backend::ProxyProbeOutcome::Failed => ServiceProbeStatus::Failed,
+                        rclash_backend::ProxyProbeOutcome::ProxyUnreachable => {
+                            match backend
+                                .test_proxy_delay(node, url.to_string(), timeout)
+                                .await
+                            {
+                                Ok(ms) if ms > 0 => ServiceProbeStatus::Ok(ms),
+                                _ => ServiceProbeStatus::Failed,
+                            }
+                        }
+                    }
+                } else {
+                    match backend
+                        .test_proxy_delay(node, url.to_string(), timeout)
+                        .await
+                    {
+                        Ok(ms) if ms > 0 => ServiceProbeStatus::Ok(ms),
+                        _ => ServiceProbeStatus::Failed,
+                    }
+                };
+                emit(&tx, &waker, Event::ServiceProbe { id, status });
+            });
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn toggle_system_proxy(&mut self) {
+        if self.sysproxy_busy
+            || self.tun_busy
+            || !self.capabilities.can_control_sysproxy
+            || self.backend.is_none()
+        {
+            return;
+        }
+        let enabled = !self.prefs.sysproxy_enabled;
+        let proxy = rclash_backend::CrashSafeSystemProxy::new(
+            self.paths.clone(),
+            std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+        );
+        let port = if self.config.mixed_port > 0 {
+            self.config.mixed_port
+        } else {
+            self.prefs.managed_mixed_port
+        };
+        let bypass = self.prefs.sysproxy_bypass.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.sysproxy_busy = true;
+        self.runtime_handle.spawn_blocking(move || {
+            let result = if enabled {
+                proxy.set_system_proxy("127.0.0.1", port, &bypass)
+            } else {
+                proxy.clear_system_proxy()
+            };
+            emit(
+                &tx,
+                &waker,
+                Event::SysProxy {
+                    enabled,
+                    error: result.err().map(|err| err.to_string()),
+                },
+            );
+        });
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn toggle_system_proxy(&mut self) {
+        self.last_error = Some("System proxy is desktop-only.".into());
+    }
+
+    pub fn toggle_tun(&mut self) {
+        if self.tun_busy
+            || self.sysproxy_busy
+            || !self.capabilities.can_control_tun
+            || self.backend.is_none()
+        {
+            return;
+        }
+        let enabled = !self.prefs.tun_enabled;
+        self.prefs.tun_enabled = enabled;
+        self.save_prefs();
+        self.notice = Some(if enabled {
+            "TUN enabled; restarting core...".into()
+        } else {
+            "TUN disabled; restarting core...".into()
+        });
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.managed.is_some() {
+            self.stop_managed();
+            self.start_managed();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn refresh_service_status(&mut self) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let status = rclash_backend::DualTrackTunManager::default()
+                .detect_available_track()
+                .await;
+            emit(
+                &tx,
+                &waker,
+                Event::ServiceStatus {
+                    running: status.service_reachable,
+                },
+            );
+        });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn install_service(&mut self) {
+        if self.service_busy {
+            return;
+        }
+        let Some(service_bin) = std::env::current_exe().ok().and_then(|exe| {
+            exe.parent().map(|dir| {
+                dir.join(if cfg!(windows) {
+                    "rclash_service.exe"
+                } else {
+                    "rclash_service"
+                })
+            })
+        }) else {
+            self.last_error = Some("Cannot locate rclash_service binary".into());
+            return;
+        };
+        if !service_bin.is_file() {
+            self.last_error = Some(format!(
+                "Service binary not found: {}",
+                service_bin.display()
+            ));
+            return;
+        }
+        let core_bin = rclash_backend::resolve_core_binary_for_engine(
+            &self.paths,
+            self.prefs.core_engine,
+            self.prefs.core_channel,
+            self.prefs.custom_core_path.as_deref(),
+        )
+        .map(|resolved| resolved.path);
+        let args = rclash_backend::service_install_command_for_engine(
+            &service_bin,
+            self.prefs.core_engine,
+            core_bin.as_deref(),
+        );
+        self.service_busy = true;
+        self.notice = Some("Installing TUN service...".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let error = tokio::task::spawn_blocking(move || {
+                crate::platform::run_elevated_command(&args).err()
+            })
+            .await
+            .unwrap_or_else(|err| Some(err.to_string()));
+            let running = rclash_backend::DualTrackTunManager::default()
+                .detect_available_track()
+                .await
+                .service_reachable;
+            emit(&tx, &waker, Event::ServiceAction { error, running });
+        });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn uninstall_service(&mut self) {
+        if self.service_busy {
+            return;
+        }
+        let args = rclash_backend::service_uninstall_command();
+        self.service_busy = true;
+        self.notice = Some("Removing TUN service...".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let error = tokio::task::spawn_blocking(move || {
+                crate::platform::run_elevated_command(&args).err()
+            })
+            .await
+            .unwrap_or_else(|err| Some(err.to_string()));
+            let running = rclash_backend::DualTrackTunManager::default()
+                .detect_available_track()
+                .await
+                .service_reachable;
+            emit(&tx, &waker, Event::ServiceAction { error, running });
+        });
     }
 
     pub fn save_prefs_with_notice(&mut self, message: &str) {
