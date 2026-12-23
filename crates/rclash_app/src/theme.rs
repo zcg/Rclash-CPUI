@@ -36,7 +36,7 @@ pub fn cpui_theme(
     theme.ring = color(spec.accent);
     theme.selection = color(spec.accent).alpha(0.25);
     let size = (theme.font_size * zoom.clamp(0.8, 1.5)).clamp(10.0, 24.0);
-    let mut theme = theme.with_font_size(size);
+    let theme = theme.with_font_size(size);
     let _ = reduce_motion;
     theme
 }

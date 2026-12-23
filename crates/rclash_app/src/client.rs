@@ -18,14 +18,13 @@ use rclash_backend::{ExternalCoreBackend, ProfileStore};
 use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::{
     ConnectionKey, ConnectionRow, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
-    CoreConfigPatch, CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, Profile,
-    ProxiesSnapshot, ProxyGroup, ProxyNode, ProxyProvider, RoutingMode, RuleProvider,
-    TrafficSample,
+    CoreConfigPatch, CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot,
+    ProxyProvider, RoutingMode, RuleProvider, TrafficSample,
 };
 use rclash_core::navigation::NavPage;
 use rclash_core::traits::CoreBackend;
 use rclash_core::BackendCapabilities;
-use rclash_state::diagnostics::RuleSnapshot;
+use rclash_state::RuleSnapshot;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -55,7 +54,6 @@ pub enum ProfilesTab {
     Editor,
 }
 
-#[derive(Debug)]
 pub enum Event {
     Snapshot {
         generation: u64,

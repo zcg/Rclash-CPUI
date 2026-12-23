@@ -1,6 +1,8 @@
 //! Platform helpers that do not depend on any UI toolkit.
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static SCREEN_ASLEEP: AtomicBool = AtomicBool::new(false);
+
 pub fn is_screen_asleep() -> bool {
     SCREEN_ASLEEP.load(Ordering::Relaxed)
 }

@@ -119,19 +119,14 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                     let enabled = app.client.capabilities.allow_runtime_config_patch
                         && app.client.backend.is_some();
                     let mut changed = false;
-                    if ui
-                        .segmented(&mut current)
-                        .w_fill()
-                        .disabled(!enabled)
-                        .children(|g| {
-                            for (mode, label) in modes {
-                                g.item(mode, label);
-                            }
-                        })
-                    {
+                    if ui.segmented(&mut current).w_fill().children(|g| {
+                        for (mode, label) in modes {
+                            g.item(mode, label).disabled(!enabled);
+                        }
+                    }) {
                         changed = true;
                     }
-                    if changed && current != app.client.config.mode {
+                    if enabled && changed && current != app.client.config.mode {
                         app.client.set_routing_mode(current);
                     }
                 });

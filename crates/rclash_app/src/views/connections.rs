@@ -92,7 +92,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 let host = if m.host.is_empty() {
                     format!("{}:{}", m.destination_ip, m.destination_port)
                 } else {
-                    m.host.clone()
+                    m.host.to_string()
                 };
                 ui.column()
                     .w_fill()

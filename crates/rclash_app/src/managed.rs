@@ -13,9 +13,9 @@ mod desktop {
     use super::*;
     use rclash_backend::{
         core_supervisor::managed_controller_endpoint,
-        core_supervisor::resolve_core_binary_for_engine, ConcordCliValidator, CoreBackend,
-        CoreSupervisor, GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator,
-        OverridePipeline, PipelineOutcome, ProfileStore, RuntimeInjection, SubprocessScriptEngine,
+        core_supervisor::resolve_core_binary_for_engine, ConcordCliValidator, CoreSupervisor,
+        GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator, OverridePipeline,
+        PipelineOutcome, ProfileStore, RuntimeInjection, SubprocessScriptEngine,
         YamlSyntaxValidator,
     };
     use rclash_core::models::OverrideKind;
@@ -27,7 +27,7 @@ mod desktop {
         paths: &AppPaths,
         index: &ProfileIndex,
         profile: &Profile,
-        prefs: &Preferences,
+        _prefs: &Preferences,
         injection: &RuntimeInjection,
         core_binary: Option<&Path>,
     ) -> PipelineOutcome {
@@ -200,13 +200,13 @@ mod desktop {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Default)]
 pub struct SnapshotData {
     pub version: Option<rclash_core::models::CoreVersion>,
     pub config: Option<rclash_core::models::CoreConfig>,
     pub proxies: Option<rclash_core::models::ProxiesSnapshot>,
     pub providers: Vec<rclash_core::models::ProxyProvider>,
-    pub rules: Option<rclash_state::diagnostics::RuleSnapshot>,
+    pub rules: Option<rclash_state::RuleSnapshot>,
     pub rule_providers: Vec<rclash_core::models::RuleProvider>,
     pub error: Option<String>,
 }
@@ -249,16 +249,23 @@ pub async fn start(
 pub async fn fetch_all(
     backend: std::sync::Arc<dyn rclash_core::traits::CoreBackend>,
 ) -> Result<SnapshotData, String> {
-    use futures::future::join6;
-    let (version, config, proxies, providers, rules, rule_providers) = join6(
+    let (version, config, proxies, providers, rules, rule_providers) = futures::join!(
         backend.get_version(),
         backend.get_configs(),
         backend.get_proxies(),
         backend.get_proxy_providers(),
         backend.get_rules(),
         backend.get_rule_providers(),
-    )
-    .await;
+    );
+    let error = [
+        version.as_ref().err(),
+        config.as_ref().err(),
+        proxies.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .map(|e| e.to_string());
     Ok(SnapshotData {
         version: version.ok(),
         config: config.ok(),
@@ -266,10 +273,6 @@ pub async fn fetch_all(
         providers: providers.unwrap_or_default(),
         rules: rules.map(Into::into).ok(),
         rule_providers: rule_providers.unwrap_or_default(),
-        error: [version.err(), config.err(), proxies.err()]
-            .into_iter()
-            .flatten()
-            .next()
-            .map(|e| e.to_string()),
+        error,
     })
 }

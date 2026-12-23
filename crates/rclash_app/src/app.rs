@@ -1,13 +1,13 @@
 use crate::client::{Client, Health};
 use crate::views;
-use cpui::{App, AppControl, Bitmap, Options, Ui, Waker, Window};
+use cpui::{App, AppControl, Bitmap, Options, Ui, Window};
 use rclash_core::config::{AppPaths, Preferences, SupportedLocale, ThemeMode};
 use rclash_core::models::RoutingMode;
 
 pub const APP_NAME: &'static str = "Rclash-CPUI";
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-use cpui_desktop::{Acquired, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
+use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub type InstanceGuard = Option<SingleInstance>;
