@@ -1,8 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use cpui::Options;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_app::app::{RclashApp, APP_NAME};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_app::platform;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_core::config::{AppPaths, Preferences};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -70,8 +74,7 @@ fn main() -> Result<(), cpui::Error> {
         Err(_) => None,
     };
 
-    let (mut prefs, migrated) =
-        Preferences::load_or_default_with_migrated(&paths.preferences_file());
+    let (prefs, migrated) = Preferences::load_or_default_with_migrated(&paths.preferences_file());
     platform::sync_launch_at_login_if_enabled(prefs.launch_at_login);
     if migrated {
         let _ = prefs.save_atomic(&paths.preferences_file());

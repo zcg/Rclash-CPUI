@@ -30,18 +30,43 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             app.client.close_all_connections();
         }
     });
-    if ui.segmented(&mut index).w_fill().children(|g| {
-        g.item(0usize, t(zh, "Active", "活动"));
-        g.item(1usize, t(zh, "Closed", "已关闭"));
-        g.item(2usize, t(zh, "All", "全部"));
-    }) {
-        status = match index {
-            0 => ConnectionStatusFilter::Active,
-            1 => ConnectionStatusFilter::Closed,
-            _ => ConnectionStatusFilter::All,
-        };
-    }
-    app.client.conn_status = status;
+    ui.row()
+        .w_fill()
+        .gap(12)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            let mut changed = false;
+            ui.row().w(260.0).children(|ui| {
+                changed = ui.segmented(&mut index).w_fill().children(|g| {
+                    g.item(0usize, t(zh, "Active", "活动"));
+                    g.item(1usize, t(zh, "Closed", "已关闭"));
+                    g.item(2usize, t(zh, "All", "全部"));
+                });
+            });
+            if changed {
+                status = match index {
+                    0 => ConnectionStatusFilter::Active,
+                    1 => ConnectionStatusFilter::Closed,
+                    _ => ConnectionStatusFilter::All,
+                };
+                app.client.conn_status = status;
+            }
+            ui.text(t(zh, "Sort", "排序")).text_sm().muted();
+            let mut sort = app.client.conn_sort;
+            let mut sort_changed = false;
+            ui.row().w(330.0).children(|ui| {
+                sort_changed = ui.segmented(&mut sort).w_fill().children(|g| {
+                    g.item(0usize, t(zh, "Download", "下载"));
+                    g.item(1usize, t(zh, "Upload", "上传"));
+                    g.item(2usize, t(zh, "Host", "主机"));
+                    g.item(3usize, t(zh, "Time", "时间"));
+                });
+            });
+            if sort_changed {
+                app.client.conn_sort = sort;
+            }
+        });
 
     let query = app.client.conn_search.trim().to_lowercase();
     let mut rows = app.client.connections.rows_for_status(status);
@@ -59,12 +84,22 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             hay.iter().any(|h| h.contains(&query))
         });
     }
-    rows.sort_by(|a, b| {
-        b.record
-            .download
-            .cmp(&a.record.download)
-            .then_with(|| a.record.metadata.host.cmp(&b.record.metadata.host))
-    });
+    match app.client.conn_sort {
+        1 => rows.sort_by(|a, b| {
+            b.record
+                .upload
+                .cmp(&a.record.upload)
+                .then_with(|| a.record.metadata.host.cmp(&b.record.metadata.host))
+        }),
+        2 => rows.sort_by(|a, b| a.record.metadata.host.cmp(&b.record.metadata.host)),
+        3 => rows.sort_by(|a, b| b.record.start.cmp(&a.record.start)),
+        _ => rows.sort_by(|a, b| {
+            b.record
+                .download
+                .cmp(&a.record.download)
+                .then_with(|| a.record.metadata.host.cmp(&b.record.metadata.host))
+        }),
+    }
     let active_count = app.client.connections.active_count();
     let closed_count = app.client.connections.closed_count();
     ui.text(format!(

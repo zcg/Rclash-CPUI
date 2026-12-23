@@ -192,7 +192,7 @@ pub fn verge_controller_socket_candidates(uid: u32, tmpdir: Option<&str>) -> Vec
 }
 
 pub fn detect_active_verge_controller(verge_socket_override: Option<&Path>) -> Option<String> {
-    if let Some(custom_sock) = verge_socket_override {
+    if let Some(_custom_sock) = verge_socket_override {
         #[cfg(unix)]
         if std::os::unix::net::UnixStream::connect(custom_sock).is_ok() {
             return Some(custom_sock.display().to_string());

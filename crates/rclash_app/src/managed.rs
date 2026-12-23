@@ -4,7 +4,9 @@
 //! Concord) as a managed child process. On mobile the kernel is hosted by the
 //! native VPN process instead, so these helpers report `Unsupported`.
 
-use rclash_core::config::{AppPaths, CoreEngine, Preferences, ProfileIndex};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use rclash_core::config::CoreEngine;
+use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::Profile;
 use rclash_core::CoreError;
 
@@ -374,6 +376,35 @@ pub async fn start(
         "Managed core subprocesses are unavailable on mobile; use a remote endpoint or the native VPN host."
             .into(),
     ))
+}
+
+pub async fn fetch_core(
+    backend: std::sync::Arc<dyn rclash_core::traits::CoreBackend>,
+) -> Result<SnapshotData, String> {
+    let (version, config, proxies, providers) = futures::join!(
+        backend.get_version(),
+        backend.get_configs(),
+        backend.get_proxies(),
+        backend.get_proxy_providers(),
+    );
+    let error = [
+        version.as_ref().err(),
+        config.as_ref().err(),
+        proxies.as_ref().err(),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+    .map(|e| e.to_string());
+    Ok(SnapshotData {
+        version: version.ok(),
+        config: config.ok(),
+        proxies: proxies.ok(),
+        providers: providers.unwrap_or_default(),
+        rules: None,
+        rule_providers: Vec::new(),
+        error,
+    })
 }
 
 pub async fn fetch_all(

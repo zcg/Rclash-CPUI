@@ -8,7 +8,7 @@ fn delay_color(theme: Theme, delay: Option<u32>) -> Color {
     match delay {
         Some(ms) if ms < 150 => theme.success,
         Some(ms) if ms < 400 => theme.warning,
-        Some(ms) => theme.danger,
+        Some(_) => theme.danger,
         None => theme.muted_foreground,
     }
 }
@@ -101,6 +101,14 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     };
                     app.client.save_prefs();
                 }
+                let before = app.client.prefs.hide_unavailable_proxies;
+                ui.switch(
+                    &mut app.client.prefs.hide_unavailable_proxies,
+                    t(zh, "Hide unavailable", "隐藏不可用"),
+                );
+                if app.client.prefs.hide_unavailable_proxies != before {
+                    app.client.save_prefs();
+                }
             });
 
             let Some(group) = groups
@@ -140,6 +148,11 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     .all
                     .iter()
                     .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+                    .filter(|name| {
+                        !app.client.prefs.hide_unavailable_proxies
+                            || name.as_str() == group.now
+                            || app.client.proxies.nodes.get(*name).is_none_or(|n| n.alive)
+                    })
                     .map(|name| {
                         let node = app.client.proxies.nodes.get(name);
                         let kind = node.map(|n| n.node_type.clone()).unwrap_or_default();
@@ -247,7 +260,7 @@ fn node_card(
     kind: &str,
     alive: bool,
     delay: Option<u32>,
-    _zh: bool,
+    zh: bool,
     theme: Theme,
 ) {
     let selected = name == group.now;

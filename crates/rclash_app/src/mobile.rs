@@ -8,21 +8,32 @@
 use crate::app::{RclashApp, APP_NAME};
 use cpui::Options;
 use rclash_core::config::{AppPaths, Preferences};
-
-fn app_data_root() -> std::path::PathBuf {
-    std::env::var_os("RCLASH_CPUI_DATA_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join("rclash-cpui"))
-}
+use std::path::PathBuf;
 
 fn mobile_options() -> Options {
     Options::new(APP_NAME).icon(crate::app::app_icon(64))
 }
 
-fn mobile_app() -> RclashApp {
-    let paths = AppPaths::portable(app_data_root());
+fn mobile_app(root: PathBuf) -> RclashApp {
+    let paths = AppPaths::portable(root);
     let prefs = Preferences::load_or_default(&paths.preferences_file());
     RclashApp::new(paths, prefs, (), false)
+}
+
+#[cfg(target_os = "android")]
+fn data_root(android: &cpui::AndroidApp) -> PathBuf {
+    std::env::var_os("RCLASH_CPUI_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| android.internal_data_path())
+        .unwrap_or_else(|| std::env::temp_dir().join("rclash-cpui"))
+}
+
+#[cfg(target_os = "ios")]
+fn data_root() -> PathBuf {
+    std::env::var_os("RCLASH_CPUI_DATA_DIR")
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|dir| dir.join("Rclash-CPUI")))
+        .unwrap_or_else(|| std::env::temp_dir().join("rclash-cpui"))
 }
 
 /// Called by the Android activity once it exists (loaded from `librclash_app.so`).
@@ -30,7 +41,8 @@ fn mobile_app() -> RclashApp {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 fn android_main(android: cpui::AndroidApp) {
-    if let Err(error) = cpui::run(android, mobile_options(), mobile_app()) {
+    let root = data_root(&android);
+    if let Err(error) = cpui::run(android, mobile_options(), mobile_app(root)) {
         eprintln!("rclash-cpui: {error}");
     }
 }
@@ -40,7 +52,7 @@ fn android_main(android: cpui::AndroidApp) {
 #[allow(unsafe_code)]
 #[unsafe(no_mangle)]
 extern "C" fn rclash_cpui_main() {
-    if let Err(error) = cpui::run(mobile_options(), mobile_app()) {
+    if let Err(error) = cpui::run(mobile_options(), mobile_app(data_root())) {
         eprintln!("rclash-cpui: {error}");
     }
 }

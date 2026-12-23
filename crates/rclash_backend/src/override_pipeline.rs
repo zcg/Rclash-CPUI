@@ -364,6 +364,7 @@ impl OverridePipeline {
         };
 
         // Stage 4 & 5: Execute Global then Profile JS Script overrides in sandbox
+        #[allow(unused_mut)]
         let mut console_logs = Vec::new();
         let scripts = index
             .global_overrides

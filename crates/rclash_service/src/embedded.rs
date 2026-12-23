@@ -38,6 +38,15 @@ impl EmbeddedEngine {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "meow" | "meow-rs" => Some(Self::Meow),
+            "clash-rs" | "clashrs" => Some(Self::ClashRs),
+            "concord" => Some(Self::Concord),
+            _ => None,
+        }
+    }
+
     /// Whether this binary was built with the matching Cargo feature.
     pub fn compiled_in(self) -> bool {
         match self {
@@ -173,4 +182,64 @@ async fn launch_concord(_request: EmbeddedLaunch) -> Result<EmbeddedHandle, Embe
 #[cfg(not(feature = "embedded-concord"))]
 async fn launch_concord(_request: EmbeddedLaunch) -> Result<EmbeddedHandle, EmbeddedError> {
     Err(EmbeddedError::FeatureDisabled("concord"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(engine: EmbeddedEngine) -> EmbeddedLaunch {
+        EmbeddedLaunch {
+            engine,
+            runtime_dir: PathBuf::from("runtime"),
+            config_path: PathBuf::from("runtime/config.yaml"),
+            controller_endpoint: "127.0.0.1:9090".into(),
+            controller_secret: "secret".into(),
+            log_level: "info".into(),
+        }
+    }
+
+    #[test]
+    fn engine_names_round_trip() {
+        for engine in [
+            EmbeddedEngine::Meow,
+            EmbeddedEngine::ClashRs,
+            EmbeddedEngine::Concord,
+        ] {
+            assert_eq!(EmbeddedEngine::from_name(engine.name()), Some(engine));
+        }
+        assert_eq!(EmbeddedEngine::from_name("unknown"), None);
+    }
+
+    #[test]
+    fn available_engines_matches_features() {
+        let available = available_engines();
+        assert_eq!(
+            available.contains(&EmbeddedEngine::Meow),
+            cfg!(feature = "embedded-meow")
+        );
+        assert_eq!(
+            available.contains(&EmbeddedEngine::ClashRs),
+            cfg!(feature = "embedded-clash-rs")
+        );
+        assert_eq!(
+            available.contains(&EmbeddedEngine::Concord),
+            cfg!(feature = "embedded-concord")
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_reports_feature_or_upstream_status() {
+        let result = launch(sample(EmbeddedEngine::Meow)).await;
+        match result {
+            Err(EmbeddedError::FeatureDisabled("meow-rs")) => {
+                assert!(!cfg!(feature = "embedded-meow"));
+            }
+            Err(EmbeddedError::UpstreamEntryMissing("meow-rs", _)) => {
+                assert!(cfg!(feature = "embedded-meow"));
+            }
+            Ok(_) => panic!("no embedded meow entry exists at the pinned revision"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
 }

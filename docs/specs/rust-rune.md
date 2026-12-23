@@ -21,6 +21,8 @@
 - 桌面（macOS / Windows / Linux）：完整功能——托管内核、托盘、单实例、开机启动、更新、Clash Verge 导入、脚本执行器。
 - 移动（Android / iOS）：同一套 CPUI 视图与状态层；仅保留远程控制器端点、配置/编辑/预览与移动布局。不链接 `cpui-desktop`，不编译子进程/TUN/提权/更新/托盘逻辑。Android 入口 `packaging/mobile/android`（Gradle + cargo-ndk，`dev.cpui.CpuiActivity`），iOS 入口 `packaging/mobile/ios`（XcodeGen + `build-rust.sh`），Bundle 使用独立的 Rclash-CPUI 标识。
 - 移动端目前通过远程 Clash 兼容控制器工作；原生 VPN（`VpnService` / `NETunnelProvider`）宿主与 DNS/流量统计属于后续移动打包工作，接口已在 `managed.rs`/`client.rs` 预留。
+- 移动端数据目录：Android 使用 `internal_data_path()`（可由 `RCLASH_CPUI_DATA_DIR` 覆盖），iOS 使用 `dirs::data_dir()/Rclash-CPUI`；首次启动默认进入「配置 → 端点」页。
+- 打包步骤见 `packaging/mobile/README.md`；`cargo ndk -t arm64-v8a check -p rclash-app-cpui` 已通过。
 
 ## 设计约束
 

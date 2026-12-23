@@ -96,6 +96,13 @@ embedded-concord = []
 - 许可：Concord 为 GPL；Rclash 打包/分发需核查 GPL 义务、iOS 扩展与签名条件（见 `docs/specs/rust-rune.md`）。
 - 结论：桌面不把 Concord 链入服务进程；`embedded-concord` 保留给后续 Android 原生 VPN 宿主或 GPL 合规方案。
 
+## 当前实现状态（2026-12）
+
+- `rclash_service/src/embedded.rs` 已提供 `EmbeddedEngine::from_name`、`available_engines()`、`launch()` 与 3 个单元测试，验证 feature 开关与未落地原因。
+- 默认构建（无 feature）不引入任何新依赖，`launch()` 返回 `FeatureDisabled`。
+- 已启用 feature 时返回明确的 `UpstreamEntryMissing`，调用方回退外部子进程。
+- Android 侧：`packaging/mobile/android` 已可用 `cargo ndk` 构建 APK；`rclash-service` 不参与移动端构建，未来 Android 进程内内核可通过 Concord C API 或 meow-rs 运行层另行接入。
+
 ## 风险与兼容性
 
 - feature 未启用时编译产物、依赖图、运行行为与现版本一致。

@@ -1,4 +1,6 @@
-use super::{card, format_bytes, t};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use super::format_bytes;
+use super::{card, t};
 use crate::app::RclashApp;
 use cpui::Ui;
 use rclash_core::config::{CoreChannel, CoreEngine, SupportedLocale, ThemeMode};
@@ -339,7 +341,7 @@ fn general(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if app.client.prefs.launch_at_login != before {
                 let enabled = app.client.prefs.launch_at_login;
                 app.client.save_prefs();
-                crate::platform::set_launch_at_login(enabled);
+                let _ = crate::platform::set_launch_at_login(enabled);
             }
             let before = app.client.prefs.silent_start;
             ui.switch(

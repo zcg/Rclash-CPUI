@@ -99,7 +99,7 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     app.client.refresh_exit_ip();
                     app.client.probe_service_statuses(None);
                 }
-                if is_desktop() && app.tray.is_some() {
+                if is_desktop() && app.has_tray() {
                     if ui
                         .button(t(zh, "Lightweight mode", "轻量模式"))
                         .outline()

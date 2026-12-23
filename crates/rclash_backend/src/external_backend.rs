@@ -165,6 +165,7 @@ macro_rules! forward_core_backend {
         };
     };
 }
+#[allow(unused_imports)]
 pub(crate) use forward_core_backend;
 
 forward_core_backend!(ExternalCoreBackend);

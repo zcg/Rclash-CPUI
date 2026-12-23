@@ -1,7 +1,12 @@
-use crate::client::{Client, Health};
+use crate::client::Client;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use crate::client::Health;
 use crate::views;
-use cpui::{App, AppControl, Bitmap, Options, Ui, Window};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use cpui::Options;
+use cpui::{App, AppControl, Bitmap, Ui, Window};
 use rclash_core::config::{AppPaths, Preferences, SupportedLocale, ThemeMode};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_core::models::RoutingMode;
 
 pub const APP_NAME: &'static str = "Rclash-CPUI";
@@ -40,6 +45,7 @@ pub struct RclashApp {
     pub instance: InstanceGuard,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub tray: Option<Tray>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     tray_signature: String,
     theme_key: String,
     locale_key: String,
@@ -58,10 +64,22 @@ impl RclashApp {
             instance,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             tray: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             tray_signature: String::new(),
             theme_key: String::new(),
             locale_key: String::new(),
             waker_ready: false,
+        }
+    }
+
+    pub fn has_tray(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.tray.is_some()
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            false
         }
     }
 

@@ -36,6 +36,18 @@ use tokio::runtime::Runtime;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_backend::ManagedCoreBackend;
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub type ImportReport = rclash_backend::ImportReport;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+#[derive(Debug, Clone, Default)]
+pub struct ImportReport {
+    pub imported_profiles: Vec<String>,
+    pub imported_overrides: Vec<String>,
+    pub imported_geodb: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExitIpInfo {
     pub ip: String,
@@ -170,6 +182,9 @@ pub enum Event {
     TunRestart {
         error: Option<String>,
     },
+    Tick {
+        generation: u64,
+    },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
@@ -179,7 +194,7 @@ pub enum Event {
 
 /// Minimal encrypted-at-rest style file vault for subscription URLs / controller
 /// secrets. On mobile this should be replaced by the platform keystore.
-struct FileSecrets {
+pub struct FileSecrets {
     path: PathBuf,
     values: Mutex<HashMap<String, String>>,
 }
@@ -303,6 +318,7 @@ pub struct Client {
     pub rules_search: String,
     pub conn_search: String,
     pub conn_status: ConnectionStatusFilter,
+    pub conn_sort: usize,
     pub conn_selected: Option<ConnectionKey>,
     pub proxies_search: String,
     pub proxies_group: Option<String>,
@@ -338,13 +354,14 @@ pub struct Client {
     pub total_down: u64,
     pub lightweight: bool,
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
+    last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_busy: bool,
     pub new_profile_name: String,
     pub editor_name: String,
-    pub last_import_report: Option<rclash_backend::ImportReport>,
+    pub last_import_report: Option<ImportReport>,
     pub page: NavPage,
     pub screen_sleep: bool,
     pub silent_autostart: bool,
@@ -428,6 +445,7 @@ impl Client {
             rules_search: String::new(),
             conn_search: String::new(),
             conn_status: ConnectionStatusFilter::Active,
+            conn_sort: 0,
             conn_selected: None,
             proxies_search: String::new(),
             proxies_group: None,
@@ -436,6 +454,9 @@ impl Client {
             testing_nodes: HashSet::new(),
             group_gen: HashMap::new(),
             node_gen: HashMap::new(),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            profiles_tab: ProfilesTab::Endpoints,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             profiles_tab: ProfilesTab::Managed,
             selected_profile_id: selected.clone(),
             editor_profile_id: None,
@@ -463,6 +484,7 @@ impl Client {
             total_down: 0,
             lightweight: false,
             telemetry_task: None,
+            last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -486,19 +508,6 @@ impl Client {
 
     pub fn set_waker(&mut self, waker: Waker) {
         self.waker = Some(waker);
-    }
-
-    fn spawn<F>(&self, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            fut.await;
-            if let Some(waker) = &waker {
-                waker.wake();
-            }
-        });
     }
 
     pub fn startup(&mut self) {
@@ -734,6 +743,18 @@ impl Client {
         self.spawn_snapshot(generation, backend);
     }
 
+    fn refresh_light(&mut self) {
+        let (Some(backend), generation) = (self.backend.clone(), self.generation) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let data = managed::fetch_core(backend).await.unwrap_or_default();
+            emit(&tx, &waker, Event::Snapshot { generation, data });
+        });
+    }
+
     fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
         if let Some(task) = self.telemetry_task.take() {
             task.abort();
@@ -771,7 +792,7 @@ impl Client {
                         None => lo = false,
                     },
                     _ = ticker.tick() => {
-                        emit(&tx, &waker, Event::Action { message: None, error: None, refresh: true });
+                        emit(&tx, &waker, Event::Tick { generation });
                     }
                 }
             }
@@ -836,6 +857,11 @@ impl Client {
                 Event::ServiceProbe { id, status } => {
                     if let Some(entry) = self.service_probes.iter_mut().find(|p| p.id == id) {
                         entry.status = status;
+                    }
+                }
+                Event::Tick { generation } => {
+                    if generation == self.generation && !self.lightweight {
+                        self.refresh_light();
                     }
                 }
                 Event::TunRestart { error } => {
@@ -915,8 +941,6 @@ impl Client {
                         if let Some(managed) = managed {
                             self.managed = Some(managed);
                         }
-                        #[cfg(any(target_os = "android", target_os = "ios"))]
-                        let _ = &managed;
                         self.attach_backend(generation, backend);
                     } else if generation == 0 {
                         self.health = Health::Disconnected;
@@ -986,8 +1010,18 @@ impl Client {
                 }
                 Event::Traffic { generation, sample } => {
                     if generation == self.generation {
-                        self.total_up = self.total_up.saturating_add(sample.up);
-                        self.total_down = self.total_down.saturating_add(sample.down);
+                        let dt = if sample.timestamp_secs > self.last_traffic_ts
+                            && self.last_traffic_ts > 0
+                        {
+                            (sample.timestamp_secs - self.last_traffic_ts).min(5)
+                        } else {
+                            1
+                        };
+                        if sample.timestamp_secs > 0 {
+                            self.last_traffic_ts = sample.timestamp_secs;
+                        }
+                        self.total_up = self.total_up.saturating_add(sample.up * dt);
+                        self.total_down = self.total_down.saturating_add(sample.down * dt);
                         self.latest_traffic = sample;
                         self.traffic
                             .push_back((sample.up / 1024, sample.down / 1024));
@@ -1257,10 +1291,6 @@ impl Client {
 }
 
 impl Client {
-    fn send_event(&self, event: Event) {
-        emit(&self.tx, &self.waker, event);
-    }
-
     pub fn activate_profile(&mut self, id: &str) {
         let store = ProfileStore::new(self.paths.clone());
         if let Err(err) = self.profile_index.activate(id) {
