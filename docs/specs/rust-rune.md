@@ -32,5 +32,5 @@
 ## 验证与发布
 
 - `cargo fmt -p <包名>` 按包格式化，避免触及已删除的 vendor 目录。
-- 桌面打包脚本和 CI 已更名为 `rclash-app-cpui` / `rclash-cpui` / `Rclash-CPUI`；发布脚本输出名称同步更新。
+- 桌面打包脚本和 CI 源目录已更名为 `rclash-app-cpui` / `rclash-cpui` / `Rclash-CPUI`；发布产物外层文件名沿用 `Rclash-v...` 以匹配既有签名/镜像脚本，应用显示名、安装标识与数据目录均为 `Rclash-CPUI`。
 - 待完成项：在内嵌内核上游提供库入口后接通 `rclash_service::embedded`；移动端原生 VPN 宿主、签名与商店配置。
