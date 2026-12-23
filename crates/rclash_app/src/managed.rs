@@ -13,12 +13,14 @@ mod desktop {
     use super::*;
     use rclash_backend::{
         core_supervisor::managed_controller_endpoint,
-        core_supervisor::resolve_core_binary_for_engine, ConcordCliValidator, CoreSupervisor,
-        GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator, OverridePipeline,
-        PipelineOutcome, ProfileStore, RuntimeInjection, SubprocessScriptEngine,
-        YamlSyntaxValidator,
+        core_supervisor::resolve_core_binary_for_engine, core_supervisor::sha256_file,
+        tun_service::service_sync_core_slot_command, tun_service::trusted_core_slot,
+        tun_service::DualTrackTunManager, tun_service::ServiceIpcClient, ConcordCliValidator,
+        CoreSupervisor, GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator,
+        MihomoClient, OverridePipeline, PipelineOutcome, ProfileStore, RuntimeInjection,
+        SubprocessScriptEngine, YamlSyntaxValidator,
     };
-    use rclash_core::models::OverrideKind;
+    use rclash_core::models::{EndpointTransport, OverrideKind, TlsMode};
     use std::path::Path;
     use std::sync::Arc;
     use std::time::Duration;
@@ -78,7 +80,7 @@ mod desktop {
         prefs: &Preferences,
         endpoint: &rclash_core::models::CoreEndpoint,
     ) -> RuntimeInjection {
-        RuntimeInjection {
+        let injection = RuntimeInjection {
             engine: prefs.core_engine,
             mixed_port: prefs.managed_mixed_port,
             allow_lan: prefs.managed_allow_lan,
@@ -87,8 +89,12 @@ mod desktop {
             routing_mode: Some(prefs.routing_mode),
             tun_enable: Some(prefs.tun_enabled),
             ..Default::default()
+        };
+        if prefs.tun_enabled {
+            injection
+        } else {
+            injection.with_controller(Some(endpoint))
         }
-        .with_controller(Some(endpoint))
     }
 
     pub async fn preview(
@@ -127,8 +133,6 @@ mod desktop {
         profile: &Profile,
         prefs: &Preferences,
     ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
-        // Prefer a validated candidate; fall back to a syntax-only validation if
-        // the configured core binary is missing so the error explains itself.
         let binary = resolve_core_binary_for_engine(
             paths,
             prefs.core_engine,
@@ -142,8 +146,23 @@ mod desktop {
             ))
         })?;
         let endpoint = managed_controller_endpoint(paths, prefs.core_engine)?;
+        let use_elevated = if prefs.tun_enabled {
+            let status = DualTrackTunManager::default()
+                .detect_available_track()
+                .await;
+            if !status.supports_engine(prefs.core_engine) {
+                return Err(CoreError::Privilege(status.guidance));
+            }
+            true
+        } else {
+            false
+        };
+        let launch_path = if use_elevated {
+            resolve_trusted_core(prefs.core_engine, &binary.path).await?
+        } else {
+            binary.path.clone()
+        };
         let injection = runtime_injection(prefs, &endpoint);
-
         let _ = GeoDbManager::new(paths.clone()).initialize_from_bundled(None);
         let outcome = prepare_outcome(
             paths,
@@ -151,7 +170,7 @@ mod desktop {
             profile,
             prefs,
             &injection,
-            Some(binary.path.as_path()),
+            Some(launch_path.as_path()),
         )
         .await;
         if !outcome.success {
@@ -162,20 +181,24 @@ mod desktop {
             ));
         }
         let store = ProfileStore::new(paths.clone());
-        let pipeline = OverridePipeline::new(store.clone());
+        let pipeline = OverridePipeline::new(store);
         let update = pipeline.stage(&outcome)?;
-
-        let config = ManagedCoreConfig {
-            engine: prefs.core_engine,
-            paths: paths.clone(),
-            binary_path: binary.path,
-            runtime_config_path: paths.runtime_config_file(),
-            controller_endpoint: endpoint,
-        };
         let result = async {
-            let supervisor =
-                CoreSupervisor::spawn_and_wait(config, Duration::from_secs(10)).await?;
-            let managed = Arc::new(ManagedCoreBackend::from_supervisor(supervisor));
+            let managed = if use_elevated {
+                start_elevated_backend(paths, prefs.core_engine, &launch_path, update.yaml())
+                    .await?
+            } else {
+                let config = ManagedCoreConfig {
+                    engine: prefs.core_engine,
+                    paths: paths.clone(),
+                    binary_path: launch_path,
+                    runtime_config_path: paths.runtime_config_file(),
+                    controller_endpoint: endpoint,
+                };
+                let supervisor =
+                    CoreSupervisor::spawn_and_wait(config, Duration::from_secs(10)).await?;
+                Arc::new(ManagedCoreBackend::from_supervisor(supervisor))
+            };
             if let Err(err) = managed.wait_for_mixed_port(prefs.managed_mixed_port).await {
                 let _ = managed.stop_managed().await;
                 return Err(err);
@@ -193,6 +216,113 @@ mod desktop {
                 Err(err)
             }
         }
+    }
+
+    async fn resolve_trusted_core(
+        engine: CoreEngine,
+        binary: &Path,
+    ) -> Result<std::path::PathBuf, CoreError> {
+        let expected = sha256_file(binary)?;
+        for alternate in [false, true] {
+            let path = trusted_core_slot(engine, alternate);
+            if sha256_file(&path).is_ok_and(|sha| sha == expected) {
+                return Ok(path);
+            }
+        }
+        let trusted = trusted_core_slot(engine, false);
+        let command = service_sync_core_slot_command(engine, binary, false);
+        let sync_res =
+            tokio::task::spawn_blocking(move || crate::platform::run_elevated_command(&command))
+                .await
+                .map_err(|err| CoreError::Privilege(err.to_string()))?;
+        if sync_res.is_err() || !sha256_file(&trusted).is_ok_and(|sha| sha == expected) {
+            return Err(CoreError::Privilege(format!(
+                "Administrator authorization cancelled or failed while syncing {} to the trusted service directory.",
+                engine.display_name()
+            )));
+        }
+        Ok(trusted)
+    }
+
+    async fn start_elevated_backend(
+        paths: &AppPaths,
+        engine: CoreEngine,
+        binary_path: &Path,
+        runtime_yaml: &str,
+    ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
+        let mut ipc = ServiceIpcClient::connect_default().await?;
+        let expected_sha = Some(sha256_file(binary_path)?);
+        let geodb_sources: Vec<(String, std::path::PathBuf)> = GeoDbManager::new(paths.clone())
+            .statuses()
+            .into_iter()
+            .filter(|s| s.exists)
+            .map(|s| {
+                let name = if engine == CoreEngine::Concord && s.name == "geosite.dat" {
+                    "GeoSite.dat".into()
+                } else {
+                    s.name
+                };
+                (name, s.path)
+            })
+            .collect();
+        let started = ipc
+            .start_core(
+                binary_path.to_path_buf(),
+                expected_sha,
+                runtime_yaml.to_owned(),
+                geodb_sources,
+                None,
+                None,
+            )
+            .await?;
+        let ctrl_addr = started.controller_addr.ok_or_else(|| {
+            CoreError::Privilege("rclash_service did not return controller_addr".into())
+        })?;
+        let ep = rclash_core::models::CoreEndpoint {
+            id: "managed-service".into(),
+            name: "Rclash Managed Core (TUN)".into(),
+            transport: EndpointTransport::Http {
+                base_url: format!("http://{ctrl_addr}"),
+                tls_mode: TlsMode::SystemRoots,
+            },
+            secret: started.controller_secret,
+            is_auto_discovered: false,
+            is_verge_managed: false,
+            allow_runtime_config_patch: Some(true),
+        };
+        let client = Arc::new(MihomoClient::new(ep)?);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if client.get_version().await.is_ok() {
+                break;
+            }
+            if let Ok(status) = ipc.status_detail().await {
+                if !status.running || status.pid.is_some_and(|pid| pid != started.pid) {
+                    let detail = status.last_exit_error.unwrap_or_else(|| {
+                        format!(
+                            "elevated {} exited before controller readiness",
+                            engine.display_name()
+                        )
+                    });
+                    return Err(CoreError::Transport(detail));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = ipc.stop_core().await;
+                return Err(CoreError::Transport(format!(
+                    "timed out waiting for elevated {} controller readiness",
+                    engine.display_name()
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(Arc::new(ManagedCoreBackend::from_service_elevated(
+            client,
+            ipc,
+            binary_path.to_path_buf(),
+            started.pid,
+            started.isolated_runtime_dir,
+        )))
     }
 
     pub async fn stop(managed: &Arc<ManagedCoreBackend>) {

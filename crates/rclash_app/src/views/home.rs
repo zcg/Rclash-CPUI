@@ -351,6 +351,19 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
         if names.is_empty() {
             names = group.all.clone();
         }
+        match app.client.prefs.proxy_sort_mode {
+            rclash_core::config::ProxySortMode::DelayAsc => names.sort_by_key(|name| {
+                app.client
+                    .delays
+                    .get(name)
+                    .copied()
+                    .flatten()
+                    .or_else(|| app.client.proxies.nodes.get(name).and_then(|n| n.delay))
+                    .unwrap_or(u32::MAX)
+            }),
+            rclash_core::config::ProxySortMode::NameAsc => names.sort(),
+            rclash_core::config::ProxySortMode::Default => {}
+        }
         names.truncate(8);
         if names.is_empty() {
             ui.text(t(zh, "No nodes in this group", "该分组暂无节点"))

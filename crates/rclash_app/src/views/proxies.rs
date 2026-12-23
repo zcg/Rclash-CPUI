@@ -1,6 +1,7 @@
 use super::{card, t};
 use crate::app::RclashApp;
 use cpui::{Color, Theme, Ui};
+use rclash_core::config::ProxySortMode;
 use rclash_core::models::ProxyGroup;
 
 fn delay_color(theme: Theme, delay: Option<u32>) -> Color {
@@ -70,17 +71,36 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                 let mut selected = app.client.proxies_group.clone().unwrap_or_default();
                 for group in groups.iter().filter(|g| !g.hidden) {
                     let is_current = selected == group.name;
-                    let clicked = if is_current {
-                        ui.button(group.name.clone()).small().primary().clicked()
-                    } else {
-                        ui.button(group.name.clone()).small().outline().clicked()
-                    };
-                    if clicked {
+                    if group_chip(ui, &group.name, is_current) {
                         selected = group.name.clone();
                     }
                 }
                 if app.client.proxies_group.as_deref() != Some(selected.as_str()) {
                     app.client.proxies_group = Some(selected);
+                }
+            });
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.text(t(zh, "Sort", "排序")).text_sm().muted();
+                let mut sort_index = match app.client.prefs.proxy_sort_mode {
+                    ProxySortMode::Default => 0usize,
+                    ProxySortMode::DelayAsc => 1,
+                    ProxySortMode::NameAsc => 2,
+                };
+                let mut changed = false;
+                ui.row().w(260.0).children(|ui| {
+                    changed = ui.segmented(&mut sort_index).w_fill().children(|g| {
+                        g.item(0usize, t(zh, "Default", "默认"));
+                        g.item(1usize, t(zh, "Latency", "延迟"));
+                        g.item(2usize, t(zh, "Name", "名称"));
+                    });
+                });
+                if changed {
+                    app.client.prefs.proxy_sort_mode = match sort_index {
+                        1 => ProxySortMode::DelayAsc,
+                        2 => ProxySortMode::NameAsc,
+                        _ => ProxySortMode::Default,
+                    };
+                    app.client.save_prefs();
                 }
             });
 
@@ -117,7 +137,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                 });
 
                 let query = app.client.proxies_search.trim().to_lowercase();
-                let nodes: Vec<(String, String, bool, Option<u32>)> = group
+                let mut nodes: Vec<(String, String, bool, Option<u32>)> = group
                     .all
                     .iter()
                     .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
@@ -135,6 +155,13 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                         (name.clone(), kind, alive, delay)
                     })
                     .collect();
+                match app.client.prefs.proxy_sort_mode {
+                    ProxySortMode::DelayAsc => {
+                        nodes.sort_by_key(|(_, _, _, delay)| delay.unwrap_or(u32::MAX))
+                    }
+                    ProxySortMode::NameAsc => nodes.sort_by(|a, b| a.0.cmp(&b.0)),
+                    ProxySortMode::Default => {}
+                }
 
                 if group.is_selector() {
                     let columns = if wide { 2 } else { 1 };
@@ -275,4 +302,42 @@ fn node_card(
             app.client.test_node_delay(name.to_owned());
         }
     });
+}
+
+fn group_chip(ui: &mut Ui<'_>, label: &str, selected: bool) -> bool {
+    let theme = ui.theme();
+    let bg = if selected {
+        theme.accent
+    } else {
+        theme.background
+    };
+    let fg = if selected {
+        theme.accent_foreground
+    } else {
+        theme.foreground
+    };
+    let hover = if selected {
+        theme.accent_hover
+    } else {
+        theme.accent.alpha(0.14)
+    };
+    let active = if selected {
+        theme.accent_active
+    } else {
+        theme.accent.alpha(0.28)
+    };
+    let (_, resp) = ui
+        .row()
+        .px(14)
+        .py(7)
+        .items_center()
+        .rounded(999)
+        .bg(bg)
+        .bordered()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(active))
+        .children_with_response(|ui| {
+            ui.text(label).text_sm().text_color(fg);
+        });
+    resp.clicked()
 }

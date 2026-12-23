@@ -852,6 +852,10 @@ impl Client {
                             self.health = Health::Error;
                             self.health_error = error.clone();
                             self.last_error = error;
+                            if self.prefs.tun_enabled {
+                                self.prefs.tun_enabled = false;
+                                self.save_prefs();
+                            }
                         }
                         continue;
                     }
@@ -1796,6 +1800,12 @@ impl Client {
             return;
         }
         let enabled = !self.prefs.tun_enabled;
+        if enabled && !self.service_running {
+            self.last_error = Some(
+                "TUN service is not installed. Install it in Settings → TUN service first.".into(),
+            );
+            return;
+        }
         self.prefs.tun_enabled = enabled;
         self.save_prefs();
         self.notice = Some(if enabled {

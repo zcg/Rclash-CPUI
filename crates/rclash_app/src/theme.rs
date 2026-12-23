@@ -25,8 +25,8 @@ pub fn cpui_theme(
     theme.border = color(spec.border);
     theme.border_strong = color(spec.accent);
     theme.accent = color(spec.accent);
-    theme.accent_hover = color(spec.accent).mix(Color::hex(0xffffff), 0.16);
-    theme.accent_active = color(spec.accent).mix(Color::hex(0x000000), 0.18);
+    theme.accent_hover = color(spec.accent).mix(Color::hex(0xffffff), 0.20);
+    theme.accent_active = color(spec.accent).mix(Color::hex(0x000000), 0.26);
     theme.accent_foreground = Color::hex(0xffffff);
     theme.secondary = color(spec.card_bg());
     theme.secondary_foreground = color(spec.text_primary);
