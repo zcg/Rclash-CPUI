@@ -60,15 +60,20 @@ fn appearance(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         });
         field(ui, t(zh, "Palette", "调色板"), |ui| {
             let current = app.client.prefs.palette.clone();
-            let options: Vec<(String, String)> = PaletteSpec::ALL_IDS
-                .iter()
-                .map(|id| ((*id).to_owned(), (*id).to_owned()))
-                .collect();
-            let mut selected = current.clone();
-            if ui.select(&mut selected, &options).w(200.0).changed() && selected != current {
-                app.client.prefs.palette = selected;
-                app.client.save_prefs();
-            }
+            ui.row().gap(8).flex_wrap().children(|ui| {
+                for id in PaletteSpec::ALL_IDS {
+                    let selected = current == id;
+                    let clicked = if selected {
+                        ui.button(id).small().primary().clicked()
+                    } else {
+                        ui.button(id).small().outline().clicked()
+                    };
+                    if clicked && !selected {
+                        app.client.prefs.palette = id.to_owned();
+                        app.client.save_prefs();
+                    }
+                }
+            });
         });
         field(ui, t(zh, "Language", "语言"), |ui| {
             let options: Vec<(SupportedLocale, String)> = SupportedLocale::ALL
@@ -192,6 +197,34 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .w_fill()
                 .changed()
             {
+                app.client.save_prefs();
+            }
+        });
+        field(ui, t(zh, "Delay timeout", "延迟超时"), |ui| {
+            let mut timeout = app.client.prefs.delay_test_timeout_ms;
+            if ui
+                .number_input(&mut timeout, 1000..=30000)
+                .w(160.0)
+                .changed()
+            {
+                app.client.prefs.delay_test_timeout_ms = timeout;
+                app.client.save_prefs();
+            }
+        });
+        field(ui, t(zh, "Proxy bypass", "代理绕过列表"), |ui| {
+            let mut bypass = app.client.prefs.sysproxy_bypass.join(", ");
+            if ui.text_input(&mut bypass).w_fill().changed() {
+                let parsed: Vec<String> = bypass
+                    .split([',', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                app.client.prefs.sysproxy_bypass = if parsed.is_empty() {
+                    rclash_core::config::default_sysproxy_bypass()
+                } else {
+                    parsed
+                };
                 app.client.save_prefs();
             }
         });
