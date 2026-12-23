@@ -8,13 +8,13 @@
 # Rclash-CPUI
 **A lightweight cross-platform proxy client built with Rust and CPUI (desktop + Android/iOS).**
 
-[![Release](https://img.shields.io/github/v/release/2716190547/Rclash?label=Release&color=3D6599&style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
+[![Release](https://img.shields.io/github/v/release/zcg/Rclash-CPUI?label=Release&color=3D6599&style=flat-square)](https://github.com/zcg/Rclash-CPUI/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.100.0-AD583B?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![CPUI](https://img.shields.io/badge/UI-CPUI-3D6599?style=flat-square)](https://cpui.io/)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/zcg/Rclash-CPUI/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-537566?style=flat-square)](LICENSE-MIT)
 
-[简体中文](README.md) · **English** · [Website](https://2716190547.github.io/Rclash/) · [Download](https://github.com/2716190547/Rclash/releases/latest) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
+[简体中文](README.md) · **English** · [Website](https://2716190547.github.io/Rclash/) · [Download](https://github.com/zcg/Rclash-CPUI/releases/latest) · [Quick start](#quick-start) · [Changelog](CHANGELOG.md)
 
 </div>
 
@@ -28,7 +28,7 @@ Check your outbound IP, measure latency, and switch nodes from Home. To see why 
 
 ## Download and install
 
-Get the package for your platform from [GitHub Releases](https://github.com/2716190547/Rclash/releases/latest) or the [Gitee mirror](https://gitee.com/zeng_sc/rclash-releases/releases). Verify the download against `SHA256SUMS` on the same page.
+Get the package for your platform from [GitHub Releases](https://github.com/zcg/Rclash-CPUI/releases/latest) or the [Gitee mirror](https://gitee.com/zeng_sc/rclash-releases/releases). Verify the download against `SHA256SUMS` on the same page.
 
 | Platform | File ending | Installation |
 | --- | --- | --- |
@@ -42,7 +42,7 @@ Rclash follows your system language by default. Choose any of the 12 languages u
 
 ### App updates
 
-Rclash-CPUI uses its own data directory, application id and release artifacts, so it can be installed alongside upstream Rclash without overwriting it. Automatic in-app updates are not enabled in this CPUI build yet; use the release packages manually for now.
+Rclash-CPUI uses its own data directory, application id and release artifacts, so it can be installed alongside upstream Rclash without overwriting it. This CPUI build has no in-app auto-update; download new versions manually from Releases.
 
 ## Quick start
 

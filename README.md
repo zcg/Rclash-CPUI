@@ -9,13 +9,13 @@
 
 **用 Rust 和 CPUI 构建的轻量跨平台代理客户端（桌面 + Android/iOS）**
 
-[![Release](https://img.shields.io/github/v/release/2716190547/Rclash?label=Release&color=3D6599&style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
+[![Release](https://img.shields.io/github/v/release/zcg/Rclash-CPUI?label=Release&color=3D6599&style=flat-square)](https://github.com/zcg/Rclash-CPUI/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.100.0-AD583B?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
 [![CPUI](https://img.shields.io/badge/UI-CPUI-3D6599?style=flat-square)](https://cpui.io/)
-[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
+[![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/zcg/Rclash-CPUI/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-537566?style=flat-square)](LICENSE-MIT)
 
-**简体中文** · [English](README.en.md) · [官网](https://2716190547.github.io/Rclash/zh-cn/) · [下载正式版](https://github.com/2716190547/Rclash/releases/latest) · [快速上手](#快速上手) · [更新记录](CHANGELOG.md)
+**简体中文** · [English](README.en.md) · [官网](https://2716190547.github.io/Rclash/zh-cn/) · [下载正式版](https://github.com/zcg/Rclash-CPUI/releases/latest) · [快速上手](#快速上手) · [更新记录](CHANGELOG.md)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## 下载与安装
 
-从 [GitHub Releases](https://github.com/2716190547/Rclash/releases/latest) 或 [Gitee 镜像](https://gitee.com/zeng_sc/rclash-releases/releases) 下载对应平台的文件，用同页的 `SHA256SUMS` 核对校验值。
+从 [GitHub Releases](https://github.com/zcg/Rclash-CPUI/releases/latest) 或 [Gitee 镜像](https://gitee.com/zeng_sc/rclash-releases/releases) 下载对应平台的文件，用同页的 `SHA256SUMS` 核对校验值。
 
 | 平台 | 安装包 | 使用方法 |
 | --- | --- | --- |
@@ -43,7 +43,7 @@ App 默认跟随系统语言，支持 12 种界面语言，也可以在「设置
 
 ### 应用更新
 
-Rclash-CPUI 与上游 Rclash 使用独立的数据目录、安装标识与发布产物，不会覆盖原版 Rclash。当前 CPUI 版本以手动下载安装为主，界面内的一键自动更新将在后续版本启用。
+Rclash-CPUI 与上游 Rclash 使用独立的数据目录、安装标识与发布产物，不会覆盖原版 Rclash。当前 CPUI 版本不包含应用内自动更新，请从 Releases 手动下载安装新版本。
 
 ## 快速上手
 
