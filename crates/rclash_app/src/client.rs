@@ -1,0 +1,1386 @@
+//! UI-thread state and async operations for the CPUI desktop/mobile client.
+//!
+//! All network/core work runs on a Tokio runtime; completions are posted back
+//! through an event channel and applied on the UI thread in
+//! [`Client::drain_events`]. The UI thread also owns a [`cpui::Waker`] so every
+//! background event wakes the immediate-mode loop.
+
+use crate::managed::{self, SnapshotData};
+use async_channel::{Receiver, Sender};
+use cpui::Waker;
+use futures::StreamExt;
+use rclash_backend::profile_sync::{
+    remove_secret_reference, resolve_secret_reference, store_secret_reference, SubscriptionRequest,
+    SubscriptionSecrets,
+};
+use rclash_backend::streams::ConnectionsTracker;
+use rclash_backend::{ExternalCoreBackend, ProfileStore};
+use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
+use rclash_core::models::{
+    ConnectionKey, ConnectionRow, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
+    CoreConfigPatch, CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, Profile,
+    ProxiesSnapshot, ProxyGroup, ProxyNode, ProxyProvider, RoutingMode, RuleProvider,
+    TrafficSample,
+};
+use rclash_core::navigation::NavPage;
+use rclash_core::traits::CoreBackend;
+use rclash_core::BackendCapabilities;
+use rclash_state::diagnostics::RuleSnapshot;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use rclash_backend::ManagedCoreBackend;
+
+pub const TRAFFIC_HISTORY: usize = 90;
+pub const MAX_LOGS: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Disconnected,
+    Connecting,
+    Connected,
+    Error,
+    ManagedStarting,
+    ManagedStopping,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfilesTab {
+    Managed,
+    Endpoints,
+    Editor,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Snapshot {
+        generation: u64,
+        data: SnapshotData,
+    },
+    Action {
+        message: Option<String>,
+        error: Option<String>,
+        refresh: bool,
+    },
+    GroupDelay {
+        group: String,
+        generation: u64,
+        result: Result<BTreeMap<String, u32>, String>,
+    },
+    NodeDelay {
+        name: String,
+        generation: u64,
+        result: Result<u32, String>,
+    },
+    Traffic {
+        generation: u64,
+        sample: TrafficSample,
+    },
+    Memory {
+        generation: u64,
+        sample: MemorySample,
+    },
+    Connections {
+        generation: u64,
+        snapshot: ConnectionSnapshot,
+    },
+    Log {
+        generation: u64,
+        entry: LogEntry,
+    },
+    Connect {
+        generation: u64,
+        backend: Option<Arc<dyn CoreBackend>>,
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        managed: Option<Arc<ManagedCoreBackend>>,
+        error: Option<String>,
+    },
+    Profiles {
+        index: Result<ProfileIndex, String>,
+        message: Option<String>,
+    },
+    Preview {
+        result: rclash_backend::PipelineOutcome,
+    },
+    Prefs(Box<Preferences>),
+}
+
+/// Minimal encrypted-at-rest style file vault for subscription URLs / controller
+/// secrets. On mobile this should be replaced by the platform keystore.
+struct FileSecrets {
+    path: PathBuf,
+    values: Mutex<HashMap<String, String>>,
+}
+
+impl FileSecrets {
+    fn load(data_dir: std::path::PathBuf) -> Self {
+        let path = data_dir.join("secrets.json");
+        let values = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            values: Mutex::new(values),
+        }
+    }
+    fn flush(&self, values: &HashMap<String, String>) -> Result<(), rclash_core::CoreError> {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let raw = serde_json::to_vec_pretty(values)
+            .map_err(|e| rclash_core::CoreError::Serialization(e.to_string()))?;
+        rclash_core::config::write_atomic_secure(&self.path, &raw)
+            .map_err(|e| rclash_core::CoreError::Transport(e.to_string()))
+    }
+}
+
+impl SubscriptionSecrets for FileSecrets {
+    fn insert(&self, url: &str) -> Result<String, rclash_core::CoreError> {
+        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = values.len() as u64 + 1;
+        let key = loop {
+            let candidate = format!("secret-{n}");
+            if !values.contains_key(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        values.insert(key.clone(), url.to_owned());
+        self.flush(&values)?;
+        Ok(key)
+    }
+    fn get(&self, key: &str) -> Result<String, rclash_core::CoreError> {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+            .ok_or_else(|| rclash_core::CoreError::NotFound("secret".into()))
+    }
+    fn remove(&self, key: &str) -> Result<(), rclash_core::CoreError> {
+        let mut values = self.values.lock().unwrap_or_else(|e| e.into_inner());
+        values.remove(key);
+        self.flush(&values)
+    }
+}
+
+pub struct Client {
+    pub runtime_handle: tokio::runtime::Handle,
+    _runtime: Arc<Runtime>,
+    tx: Sender<Event>,
+    pub rx: Receiver<Event>,
+    pub waker: Option<Waker>,
+    pub paths: AppPaths,
+    pub prefs: Preferences,
+    pub secrets: Arc<FileSecrets>,
+    pub profile_index: ProfileIndex,
+    pub backend: Option<Arc<dyn CoreBackend>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub managed: Option<Arc<ManagedCoreBackend>>,
+    pub generation: u64,
+    pub health: Health,
+    pub version: Option<CoreVersion>,
+    pub config: CoreConfig,
+    pub proxies: ProxiesSnapshot,
+    pub proxy_providers: Vec<ProxyProvider>,
+    pub rules: RuleSnapshot,
+    pub rule_providers: Vec<RuleProvider>,
+    pub connections: ConnectionsTracker,
+    pub connection_rows: Vec<Arc<ConnectionRow>>,
+    pub logs: VecDeque<LogEntry>,
+    pub traffic: VecDeque<(u64, u64)>,
+    pub latest_traffic: TrafficSample,
+    pub latest_memory: MemorySample,
+    pub health_error: Option<String>,
+    pub last_error: Option<String>,
+    pub notice: Option<String>,
+    pub retry_after: Option<(Instant, RoutingMode)>,
+    pub capabilities: BackendCapabilities,
+    // Local view state
+    pub logs_paused: bool,
+    pub logs_level: LogLevel,
+    pub logs_search: String,
+    pub rules_search: String,
+    pub conn_search: String,
+    pub conn_status: ConnectionStatusFilter,
+    pub conn_selected: Option<ConnectionKey>,
+    pub proxies_search: String,
+    pub proxies_group: Option<String>,
+    pub delays: HashMap<String, Option<u32>>,
+    pub testing_groups: HashSet<String>,
+    pub testing_nodes: HashSet<String>,
+    pub group_gen: HashMap<String, u64>,
+    pub node_gen: HashMap<String, u64>,
+    pub profiles_tab: ProfilesTab,
+    pub selected_profile_id: Option<String>,
+    pub editor_profile_id: Option<String>,
+    pub editor_content: String,
+    pub editor_dirty: bool,
+    pub preview: Option<rclash_backend::PipelineOutcome>,
+    pub preview_open: bool,
+    pub sub_name: String,
+    pub sub_url: String,
+    pub endpoint_name: String,
+    pub endpoint_url: String,
+    pub endpoint_secret: String,
+    pub import_source: Option<PathBuf>,
+    pub new_profile_name: String,
+    pub editor_name: String,
+    pub last_import_report: Option<rclash_backend::ImportReport>,
+    pub page: NavPage,
+    pub screen_sleep: bool,
+    pub silent_autostart: bool,
+    pub start_requested: bool,
+    pub active_streams: HashSet<u64>,
+}
+
+fn emit(tx: &Sender<Event>, waker: &Option<Waker>, event: Event) {
+    let _ = tx.try_send(event);
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+impl Client {
+    pub fn new(paths: AppPaths, prefs: Preferences, silent_autostart: bool) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("rclash-tokio")
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let runtime_handle = runtime.handle().clone();
+        let (tx, rx) = async_channel::unbounded();
+        let secrets = Arc::new(FileSecrets::load(paths.data_dir.clone()));
+        let store = ProfileStore::new(paths.clone());
+        let index = rclash_backend::profile_sync::open_library(&store)
+            .or_else(|_| store.try_load_index())
+            .unwrap_or_default();
+        let selected = index.active_profile_or_first().map(|p| p.id.clone());
+        let mut config = CoreConfig::default();
+        config.mode = prefs.routing_mode;
+        config.mixed_port = prefs.managed_mixed_port;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let import_source = rclash_backend::ClashVergeImporter::detect_source_dir();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let import_source: Option<PathBuf> = None;
+        Self {
+            runtime_handle,
+            _runtime: runtime,
+            tx,
+            rx,
+            waker: None,
+            paths,
+            prefs,
+            secrets,
+            profile_index: index,
+            backend: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            managed: None,
+            generation: 0,
+            health: Health::Disconnected,
+            version: None,
+            config,
+            proxies: ProxiesSnapshot::default(),
+            proxy_providers: Vec::new(),
+            rules: RuleSnapshot::default(),
+            rule_providers: Vec::new(),
+            connections: ConnectionsTracker::new(),
+            connection_rows: Vec::new(),
+            logs: VecDeque::new(),
+            traffic: VecDeque::new(),
+            latest_traffic: TrafficSample::default(),
+            latest_memory: MemorySample::default(),
+            health_error: None,
+            last_error: None,
+            notice: None,
+            retry_after: None,
+            capabilities: BackendCapabilities::default(),
+            logs_paused: false,
+            logs_level: LogLevel::Info,
+            logs_search: String::new(),
+            rules_search: String::new(),
+            conn_search: String::new(),
+            conn_status: ConnectionStatusFilter::Active,
+            conn_selected: None,
+            proxies_search: String::new(),
+            proxies_group: None,
+            delays: HashMap::new(),
+            testing_groups: HashSet::new(),
+            testing_nodes: HashSet::new(),
+            group_gen: HashMap::new(),
+            node_gen: HashMap::new(),
+            profiles_tab: ProfilesTab::Managed,
+            selected_profile_id: selected.clone(),
+            editor_profile_id: None,
+            editor_content: String::new(),
+            editor_dirty: false,
+            preview: None,
+            preview_open: false,
+            sub_name: String::new(),
+            sub_url: String::new(),
+            endpoint_name: String::new(),
+            endpoint_url: String::new(),
+            endpoint_secret: String::new(),
+            import_source,
+            new_profile_name: String::new(),
+            editor_name: String::new(),
+            last_import_report: None,
+            page: NavPage::Home,
+            screen_sleep: crate::platform::is_screen_asleep(),
+            silent_autostart,
+            start_requested: false,
+            active_streams: HashSet::new(),
+        }
+    }
+
+    pub fn save_prefs(&self) {
+        if let Err(err) = self.prefs.save_atomic(&self.paths.preferences_file()) {
+            eprintln!("[rclash] failed to save preferences: {err}");
+        }
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    fn spawn<F>(&self, fut: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            fut.await;
+            if let Some(waker) = &waker {
+                waker.wake();
+            }
+        });
+    }
+
+    pub fn startup(&mut self) {
+        if self.start_requested {
+            return;
+        }
+        self.start_requested = true;
+        if self.silent_autostart {
+            // Autostart keeps running in the tray without showing the window.
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.prefs.managed_mode_enabled && self.profile_index.active_profile_or_first().is_some()
+        {
+            self.start_managed();
+            return;
+        }
+        self.connect_saved_endpoint();
+    }
+
+    pub fn connect_saved_endpoint(&mut self) {
+        let active_id = self
+            .prefs
+            .active_endpoint_id
+            .clone()
+            .or_else(|| self.prefs.endpoints.first().map(|e| e.id.clone()));
+        let Some(id) = active_id else {
+            self.health = Health::Disconnected;
+            self.backend = None;
+            self.capabilities = BackendCapabilities::default();
+            return;
+        };
+        self.connect_endpoint(&id);
+    }
+
+    fn resolve_endpoint(
+        &self,
+        endpoint: &CoreEndpoint,
+    ) -> Result<CoreEndpoint, rclash_core::CoreError> {
+        let mut resolved = endpoint.clone();
+        if let Some(secret) = endpoint.secret.as_deref() {
+            resolved.secret = Some(resolve_secret_reference(self.secrets.as_ref(), secret)?);
+        }
+        Ok(resolved)
+    }
+
+    pub fn connect_endpoint(&mut self, id: &str) {
+        let Some(saved) = self.prefs.endpoints.iter().find(|e| e.id == id).cloned() else {
+            self.last_error = Some("Endpoint not found".into());
+            return;
+        };
+        self.prefs.active_endpoint_id = Some(id.to_owned());
+        self.save_prefs();
+        self.generation += 1;
+        let generation = self.generation;
+        self.health = Health::Connecting;
+        self.health_error = None;
+        self.last_error = None;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.managed = None;
+        }
+        let endpoint = match self.resolve_endpoint(&saved) {
+            Ok(endpoint) => endpoint,
+            Err(err) => {
+                self.health = Health::Error;
+                self.health_error = Some(err.to_string());
+                return;
+            }
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let runtime = self.runtime_handle.clone();
+        runtime.spawn(async move {
+            let result = ExternalCoreBackend::new(endpoint);
+            let (backend, error) = match result {
+                Ok(backend) => (Some(Arc::new(backend) as Arc<dyn CoreBackend>), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+            emit(
+                &tx,
+                &waker,
+                Event::Connect {
+                    generation,
+                    backend,
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    managed: None,
+                    error,
+                },
+            );
+        });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn start_managed(&mut self) {
+        if matches!(
+            self.health,
+            Health::ManagedStarting | Health::ManagedStopping
+        ) {
+            return;
+        }
+        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
+            self.last_error = Some(
+                "No active profile available for Managed Core. Import one in Profiles.".into(),
+            );
+            return;
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        let previous_managed = self.managed.take();
+        self.health = Health::ManagedStarting;
+        self.health_error = None;
+        self.last_error = None;
+        self.capabilities = BackendCapabilities::managed();
+        self.prefs.managed_mode_enabled = true;
+        self.save_prefs();
+        let paths = self.paths.clone();
+        let index = self.profile_index.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            if let Some(old) = previous_managed {
+                managed::stop(&old).await;
+            }
+            let result = managed::start(&paths, &index, &profile, &prefs).await;
+            match result {
+                Ok(managed) => {
+                    let backend = Arc::clone(&managed) as Arc<dyn CoreBackend>;
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::Connect {
+                            generation,
+                            backend: Some(backend),
+                            managed: Some(managed),
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => emit(
+                    &tx,
+                    &waker,
+                    Event::Connect {
+                        generation,
+                        backend: None,
+                        managed: None,
+                        error: Some(err.to_string()),
+                    },
+                ),
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn start_managed(&mut self) {
+        self.last_error = Some(
+            "Managed core subprocesses are unavailable on mobile; use a remote endpoint or the native VPN host.".into(),
+        );
+    }
+
+    pub fn stop_managed(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(managed) = self.managed.take() {
+            self.health = Health::ManagedStopping;
+            self.generation += 1;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            let runtime = self.runtime_handle.clone();
+            runtime.spawn(async move {
+                managed::stop(&managed).await;
+                emit(
+                    &tx,
+                    &waker,
+                    Event::Connect {
+                        generation: 0,
+                        backend: None,
+                        managed: None,
+                        error: None,
+                    },
+                );
+            });
+        }
+        self.backend = None;
+        self.health = Health::Disconnected;
+        self.prefs.managed_mode_enabled = false;
+        self.save_prefs();
+    }
+
+    fn attach_backend(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        if generation != self.generation {
+            return;
+        }
+        self.capabilities = backend.capabilities();
+        self.backend = Some(backend.clone());
+        self.health = Health::Connected;
+        self.health_error = None;
+        self.connections.clear();
+        self.connection_rows.clear();
+        self.logs.clear();
+        self.traffic.clear();
+        self.spawn_snapshot(generation, backend.clone());
+        self.spawn_telemetry(generation, backend);
+    }
+
+    fn spawn_snapshot(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let data = managed::fetch_all(backend).await.unwrap_or_default();
+            emit(&tx, &waker, Event::Snapshot { generation, data });
+        });
+    }
+
+    pub fn refresh(&mut self) {
+        let (Some(backend), generation) = (self.backend.clone(), self.generation) else {
+            return;
+        };
+        self.spawn_snapshot(generation, backend);
+    }
+
+    fn spawn_telemetry(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let mut traffic = backend.subscribe_traffic().fuse();
+        let mut memory = backend.subscribe_memory().fuse();
+        let mut connections = backend.subscribe_connections().fuse();
+        let mut logs = backend.subscribe_logs(LogLevel::Debug).fuse();
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        self.runtime_handle.spawn(async move {
+            let (mut to, mut mo, mut co, mut lo) = (true, true, true, true);
+            while to || mo || co || lo {
+                tokio::select! {
+                    item = traffic.next(), if to => match item {
+                        Some(Ok(sample)) => emit(&tx, &waker, Event::Traffic { generation, sample }),
+                        Some(Err(_)) => {}
+                        None => to = false,
+                    },
+                    item = memory.next(), if mo => match item {
+                        Some(Ok(sample)) => emit(&tx, &waker, Event::Memory { generation, sample }),
+                        Some(Err(_)) => {}
+                        None => mo = false,
+                    },
+                    item = connections.next(), if co => match item {
+                        Some(Ok(snapshot)) => emit(&tx, &waker, Event::Connections { generation, snapshot }),
+                        Some(Err(_)) => {}
+                        None => co = false,
+                    },
+                    item = logs.next(), if lo => match item {
+                        Some(Ok(entry)) => emit(&tx, &waker, Event::Log { generation, entry }),
+                        Some(Err(_)) => {}
+                        None => lo = false,
+                    },
+                    _ = ticker.tick() => {}
+                }
+            }
+        });
+    }
+
+    pub fn drain_events(&mut self) {
+        while let Ok(event) = self.rx.try_recv() {
+            match event {
+                Event::Prefs(prefs) => {
+                    self.prefs = *prefs;
+                }
+                Event::Connect {
+                    generation,
+                    backend,
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    managed,
+                    error,
+                } => {
+                    if error.is_some() {
+                        if generation == self.generation {
+                            self.health = Health::Error;
+                            self.health_error = error.clone();
+                            self.last_error = error;
+                        }
+                        continue;
+                    }
+                    if let Some(backend) = backend {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if let Some(managed) = managed {
+                            self.managed = Some(managed);
+                        }
+                        #[cfg(any(target_os = "android", target_os = "ios"))]
+                        let _ = &managed;
+                        self.attach_backend(generation, backend);
+                    } else if generation == 0 {
+                        self.health = Health::Disconnected;
+                    }
+                }
+                Event::Snapshot { generation, data } => {
+                    if generation == self.generation {
+                        self.apply_snapshot(data);
+                    }
+                }
+                Event::Action {
+                    message,
+                    error,
+                    refresh,
+                } => {
+                    if let Some(msg) = message {
+                        self.notice = Some(msg);
+                    }
+                    if let Some(err) = error {
+                        self.last_error = Some(err);
+                    }
+                    if refresh {
+                        self.refresh();
+                    }
+                }
+                Event::GroupDelay {
+                    group,
+                    generation,
+                    result,
+                } => {
+                    if self.group_gen.get(&group).copied() != Some(generation) {
+                        continue;
+                    }
+                    self.testing_groups.remove(&group);
+                    match result {
+                        Ok(map) => {
+                            for (name, delay) in &map {
+                                self.delays.insert(name.clone(), Some(*delay));
+                            }
+                            for entry in &mut self.proxies.groups {
+                                if entry.name == group {
+                                    entry.delay = map.values().copied().min();
+                                }
+                            }
+                        }
+                        Err(err) => self.last_error = Some(err),
+                    }
+                }
+                Event::NodeDelay {
+                    name,
+                    generation,
+                    result,
+                } => {
+                    if self.node_gen.get(&name).copied() != Some(generation) {
+                        continue;
+                    }
+                    self.testing_nodes.remove(&name);
+                    match result {
+                        Ok(delay) => {
+                            self.delays.insert(name.clone(), Some(delay));
+                            if let Some(node) = self.proxies.nodes.get_mut(&name) {
+                                node.delay = Some(delay);
+                            }
+                        }
+                        Err(err) => self.last_error = Some(err),
+                    }
+                }
+                Event::Traffic { generation, sample } => {
+                    if generation == self.generation {
+                        self.latest_traffic = sample;
+                        self.traffic
+                            .push_back((sample.up / 1024, sample.down / 1024));
+                        while self.traffic.len() > TRAFFIC_HISTORY {
+                            self.traffic.pop_front();
+                        }
+                    }
+                }
+                Event::Memory { generation, sample } => {
+                    if generation == self.generation {
+                        self.latest_memory = sample;
+                    }
+                }
+                Event::Connections {
+                    generation,
+                    snapshot,
+                } => {
+                    if generation == self.generation {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        self.connections.ingest(snapshot, now);
+                        self.recompute_connections();
+                    }
+                }
+                Event::Log { generation, entry } => {
+                    if generation == self.generation && !self.logs_paused {
+                        self.logs.push_back(entry);
+                        while self.logs.len() > MAX_LOGS {
+                            self.logs.pop_front();
+                        }
+                    }
+                }
+                Event::Profiles { index, message } => {
+                    match index {
+                        Ok(index) => {
+                            self.profile_index = index;
+                            self.selected_profile_id = self
+                                .profile_index
+                                .active_profile_or_first()
+                                .map(|p| p.id.clone());
+                        }
+                        Err(err) => self.last_error = Some(err),
+                    }
+                    if let Some(msg) = message {
+                        self.notice = Some(msg);
+                    }
+                }
+                Event::Preview { result } => {
+                    self.preview = Some(result);
+                    self.preview_open = true;
+                }
+            }
+        }
+    }
+
+    fn apply_snapshot(&mut self, data: SnapshotData) {
+        if let Some(version) = data.version {
+            self.version = Some(version);
+        }
+        if let Some(config) = data.config {
+            self.config = config;
+            self.prefs.routing_mode = self.config.mode;
+        }
+        if let Some(proxies) = data.proxies {
+            self.proxies = proxies;
+            if self
+                .proxies_group
+                .as_deref()
+                .is_none_or(|g| !self.proxies.groups.iter().any(|x| x.name == g))
+            {
+                self.proxies_group = self
+                    .proxies
+                    .groups
+                    .iter()
+                    .find(|g| !g.hidden && g.name != "GLOBAL")
+                    .or_else(|| self.proxies.groups.first())
+                    .map(|g| g.name.clone());
+            }
+        }
+        self.proxy_providers = data.providers;
+        if let Some(rules) = data.rules {
+            self.rules = rules;
+        }
+        self.rule_providers = data.rule_providers;
+        self.health_error = data.error;
+    }
+
+    pub fn recompute_connections(&mut self) {
+        let rows = self
+            .connections
+            .filter_and_sort(self.conn_status, &self.conn_search, &[]);
+        self.connection_rows = rows;
+    }
+}
+
+impl Client {
+    fn run_action<F>(&self, refresh: bool, fut: F)
+    where
+        F: std::future::Future<Output = Result<Option<String>, rclash_core::CoreError>>
+            + Send
+            + 'static,
+    {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let (message, error) = match fut.await {
+                Ok(message) => (message, None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+            emit(
+                &tx,
+                &waker,
+                Event::Action {
+                    message,
+                    error,
+                    refresh,
+                },
+            );
+        });
+    }
+
+    pub fn select_proxy(&mut self, group: String, node: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.prefs
+            .selected_proxies
+            .insert(group.clone(), node.clone());
+        self.save_prefs();
+        // Optimistic local echo; the snapshot refresh confirms it.
+        if let Some(entry) = self.proxies.groups.iter_mut().find(|g| g.name == group) {
+            entry.now = node.clone();
+        }
+        self.run_action(true, async move {
+            backend.select_proxy(group, node).await?;
+            Ok(None)
+        });
+    }
+
+    pub fn test_group_delay(&mut self, group: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let generation = self.group_gen.get(&group).copied().unwrap_or(0) + 1;
+        self.group_gen.insert(group.clone(), generation);
+        self.testing_groups.insert(group.clone());
+        let url = self.prefs.delay_test_url.clone();
+        let timeout = self.prefs.delay_test_timeout_ms;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let result = backend
+                .test_group_delay(group.clone(), url, timeout)
+                .await
+                .map_err(|e| e.to_string());
+            emit(
+                &tx,
+                &waker,
+                Event::GroupDelay {
+                    group,
+                    generation,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub fn test_node_delay(&mut self, name: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let generation = self.node_gen.get(&name).copied().unwrap_or(0) + 1;
+        self.node_gen.insert(name.clone(), generation);
+        self.testing_nodes.insert(name.clone());
+        let url = self.prefs.delay_test_url.clone();
+        let timeout = self.prefs.delay_test_timeout_ms;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let result = backend
+                .test_proxy_delay(name.clone(), url, timeout)
+                .await
+                .map_err(|e| e.to_string());
+            emit(
+                &tx,
+                &waker,
+                Event::NodeDelay {
+                    name,
+                    generation,
+                    result,
+                },
+            );
+        });
+    }
+
+    pub fn set_routing_mode(&mut self, mode: RoutingMode) {
+        if !self.session_can_change_mode() {
+            return;
+        }
+        self.prefs.routing_mode = mode;
+        self.save_prefs();
+        let Some(backend) = self.backend.clone() else {
+            self.config.mode = mode;
+            return;
+        };
+        self.retry_after = Some((Instant::now() + Duration::from_secs(8), mode));
+        self.run_action(true, async move {
+            backend
+                .patch_configs(CoreConfigPatch {
+                    mode: Some(mode),
+                    ..Default::default()
+                })
+                .await?;
+            Ok(None)
+        });
+    }
+
+    pub fn session_can_change_mode(&self) -> bool {
+        self.backend.is_some() && self.capabilities.allow_runtime_config_patch
+    }
+
+    pub fn close_connection(&mut self, id: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_action(false, async move {
+            backend.close_connection(id).await?;
+            Ok(None)
+        });
+    }
+
+    pub fn close_all_connections(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_action(false, async move {
+            backend.close_all_connections().await?;
+            Ok(Some("Closed all connections".into()))
+        });
+    }
+
+    pub fn refresh_proxy_provider(&mut self, name: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_action(true, async move {
+            backend.refresh_proxy_provider(name).await?;
+            Ok(None)
+        });
+    }
+
+    pub fn refresh_rule_provider(&mut self, name: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_action(true, async move {
+            backend.refresh_rule_provider(name).await?;
+            Ok(None)
+        });
+    }
+
+    pub fn refresh_available(&self) -> bool {
+        self.backend.is_some()
+    }
+}
+
+impl Client {
+    fn send_event(&self, event: Event) {
+        emit(&self.tx, &self.waker, event);
+    }
+
+    pub fn activate_profile(&mut self, id: &str) {
+        let store = ProfileStore::new(self.paths.clone());
+        if let Err(err) = self.profile_index.activate(id) {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        if let Err(err) = store.save_index(&self.profile_index) {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        self.selected_profile_id = Some(id.to_owned());
+        self.notice = Some("Profile activated".into());
+        self.last_error = None;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.managed.is_some() || (self.prefs.managed_mode_enabled && self.backend.is_some()) {
+            self.start_managed();
+        }
+    }
+
+    pub fn delete_profile(&mut self, id: &str) {
+        let store = ProfileStore::new(self.paths.clone());
+        let Some(pos) = self.profile_index.profiles.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let removed = self.profile_index.profiles.remove(pos);
+        self.profile_index.active_profile_id = self
+            .profile_index
+            .active_profile_or_first()
+            .map(|p| p.id.clone());
+        if let Err(err) = store.save_index(&self.profile_index) {
+            self.last_error = Some(err.to_string());
+            return;
+        }
+        if let Err(err) = store.remove_profile_files(&removed, &self.profile_index) {
+            self.last_error = Some(err.to_string());
+        }
+        self.selected_profile_id = self
+            .profile_index
+            .active_profile_or_first()
+            .map(|p| p.id.clone());
+        if self.editor_profile_id.as_deref() == Some(id) {
+            self.editor_profile_id = None;
+            self.editor_content.clear();
+            self.editor_dirty = false;
+        }
+        self.notice = Some(format!("Deleted {}", removed.name));
+    }
+
+    pub fn create_local_profile(&mut self) {
+        let name = self.new_profile_name.trim().to_owned();
+        let name = if name.is_empty() {
+            "Local Profile".to_owned()
+        } else {
+            name
+        };
+        let template = "mixed-port: 7890\nmode: rule\nlog-level: info\nproxies: []\nproxy-groups: []\nrules:\n  - MATCH,DIRECT\n";
+        let store = ProfileStore::new(self.paths.clone());
+        match store.create_local_profile(&mut self.profile_index, &name, template) {
+            Ok(profile) => {
+                self.new_profile_name.clear();
+                self.notice = Some(format!("Created {}", profile.name));
+                self.selected_profile_id = Some(profile.id);
+            }
+            Err(err) => self.last_error = Some(err.to_string()),
+        }
+    }
+
+    pub fn add_subscription(&mut self) {
+        let name = self.sub_name.trim().to_owned();
+        let url = self.sub_url.trim().to_owned();
+        if url.is_empty() {
+            self.last_error = Some("Subscription URL is required".into());
+            return;
+        }
+        let request = SubscriptionRequest::add(name, &url, &self.prefs);
+        let store = ProfileStore::new(self.paths.clone());
+        let secrets = self.secrets.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.notice = Some("Downloading subscription...".into());
+        self.runtime_handle.spawn(async move {
+            let result = async {
+                let download = request.download(Some(secrets)).await?;
+                let mut index = store.try_load_index()?;
+                let id = download.publish(&store, &mut index)?;
+                let _ = id;
+                Ok::<_, rclash_core::CoreError>(index)
+            }
+            .await;
+            let event = match result {
+                Ok(index) => Event::Profiles {
+                    index: Ok(index),
+                    message: Some("Subscription added".into()),
+                },
+                Err(err) => Event::Profiles {
+                    index: Err(err.to_string()),
+                    message: None,
+                },
+            };
+            emit(&tx, &waker, event);
+        });
+        self.sub_name.clear();
+        self.sub_url.clear();
+    }
+
+    pub fn refresh_subscription(&mut self, id: String) {
+        let Some(request) = SubscriptionRequest::refresh(&self.profile_index, id, &self.prefs)
+        else {
+            self.last_error = Some("Profile is not a subscription".into());
+            return;
+        };
+        let store = ProfileStore::new(self.paths.clone());
+        let secrets = self.secrets.clone();
+        let index = self.profile_index.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.notice = Some("Refreshing subscription...".into());
+        self.runtime_handle.spawn(async move {
+            let result = async {
+                let download = request.download(Some(secrets)).await?;
+                let mut index = index;
+                download.publish(&store, &mut index)?;
+                Ok::<_, rclash_core::CoreError>(index)
+            }
+            .await;
+            let event = match result {
+                Ok(index) => Event::Profiles {
+                    index: Ok(index),
+                    message: Some("Subscription refreshed".into()),
+                },
+                Err(err) => Event::Profiles {
+                    index: Err(err.to_string()),
+                    message: None,
+                },
+            };
+            emit(&tx, &waker, event);
+        });
+    }
+
+    pub fn open_editor(&mut self, profile_id: String) {
+        let Some(profile) = self
+            .profile_index
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+        else {
+            return;
+        };
+        let store = ProfileStore::new(self.paths.clone());
+        match store.read_profile_yaml(profile) {
+            Ok(yaml) => {
+                self.editor_profile_id = Some(profile.id.clone());
+                self.editor_name = profile.name.clone();
+                self.editor_content = yaml;
+                self.editor_dirty = false;
+                self.profiles_tab = ProfilesTab::Editor;
+            }
+            Err(err) => self.last_error = Some(err.to_string()),
+        }
+    }
+
+    pub fn save_editor(&mut self) {
+        let Some(id) = self.editor_profile_id.clone() else {
+            return;
+        };
+        let Some(profile) = self
+            .profile_index
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let store = ProfileStore::new(self.paths.clone());
+        match store.write_profile_yaml(&profile, &self.editor_content) {
+            Ok(()) => {
+                self.editor_dirty = false;
+                self.notice = Some("Profile saved".into());
+                self.last_error = None;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if self.managed.is_some() {
+                    self.start_managed();
+                }
+            }
+            Err(err) => self.last_error = Some(err.to_string()),
+        }
+    }
+
+    pub fn run_preview(&mut self) {
+        let Some(id) = self.editor_profile_id.clone().or_else(|| {
+            self.profile_index
+                .active_profile_or_first()
+                .map(|p| p.id.clone())
+        }) else {
+            self.last_error = Some("No profile selected".into());
+            return;
+        };
+        let Some(profile) = self
+            .profile_index
+            .profiles
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let paths = self.paths.clone();
+        let index = self.profile_index.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let result = managed::preview(&paths, &index, &profile, &prefs).await;
+            emit(&tx, &waker, Event::Preview { result });
+        });
+    }
+}
+
+impl Client {
+    pub fn add_endpoint(&mut self) {
+        let url = self.endpoint_url.trim().trim_end_matches('/').to_owned();
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            self.last_error = Some("Endpoint URL must start with http:// or https://".into());
+            return;
+        }
+        let name = self.endpoint_name.trim();
+        let name = if name.is_empty() {
+            url.clone()
+        } else {
+            name.to_owned()
+        };
+        let secret = self.endpoint_secret.trim().to_owned();
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in url.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let id = format!("custom-{hash:016x}");
+        let stored_secret = if secret.is_empty() {
+            None
+        } else {
+            match store_secret_reference(self.secrets.as_ref(), &secret) {
+                Ok(reference) => Some(reference),
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    return;
+                }
+            }
+        };
+        let endpoint = CoreEndpoint {
+            id: id.clone(),
+            name,
+            transport: rclash_core::models::EndpointTransport::Http {
+                base_url: url,
+                tls_mode: rclash_core::models::TlsMode::SystemRoots,
+            },
+            secret: stored_secret,
+            is_auto_discovered: false,
+            is_verge_managed: false,
+            allow_runtime_config_patch: Some(true),
+        };
+        if let Some(existing) = self.prefs.endpoints.iter_mut().find(|e| e.id == id) {
+            *existing = endpoint;
+        } else {
+            self.prefs.endpoints.push(endpoint);
+        }
+        self.prefs.active_endpoint_id = Some(id.clone());
+        self.save_prefs();
+        self.endpoint_name.clear();
+        self.endpoint_url.clear();
+        self.endpoint_secret.clear();
+        self.connect_endpoint(&id);
+    }
+
+    pub fn remove_endpoint(&mut self, id: &str) {
+        if self.prefs.active_endpoint_id.as_deref() == Some(id) {
+            self.last_error = Some("Switch to another endpoint before removing this one.".into());
+            return;
+        }
+        let Some(pos) = self.prefs.endpoints.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let removed = self.prefs.endpoints.remove(pos);
+        if let Some(reference) = removed.secret.as_deref() {
+            if !self
+                .prefs
+                .endpoints
+                .iter()
+                .any(|e| e.secret.as_deref() == Some(reference))
+            {
+                let _ = remove_secret_reference(self.secrets.as_ref(), reference);
+            }
+        }
+        self.save_prefs();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn import_verge(&mut self) {
+        let Some(src) = self.import_source.clone() else {
+            self.last_error = Some("Clash Verge directory not found.".into());
+            return;
+        };
+        let paths = self.paths.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.last_error = None;
+        self.notice = Some("Importing from Clash Verge...".into());
+        self.runtime_handle.spawn_blocking(move || {
+            use rclash_backend::{ClashVergeImporter, ProfileStore};
+            let store = ProfileStore::new(paths.clone());
+            let had_profiles = !store.load_index().profiles.is_empty();
+            match ClashVergeImporter::import_from_dir(&src, &paths) {
+                Ok(report) => {
+                    let mut prefs = prefs;
+                    report.imported_settings.apply_to(&mut prefs, had_profiles);
+                    prefs.managed_mode_enabled = true;
+                    prefs.tun_enabled = true;
+                    prefs.sysproxy_enabled = true;
+                    if let Err(err) = prefs.save_atomic(&paths.preferences_file()) {
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::Action {
+                                message: None,
+                                error: Some(err.to_string()),
+                                refresh: false,
+                            },
+                        );
+                        return;
+                    }
+                    let index = rclash_backend::profile_sync::open_library(&ProfileStore::new(
+                        paths.clone(),
+                    ))
+                    .or_else(|_| store.try_load_index())
+                    .map_err(|e| e.to_string());
+                    emit(&tx, &waker, Event::Prefs(Box::new(prefs)));
+                    let msg = if report.imported_profiles.is_empty() {
+                        format!(
+                            "No new profiles imported ({} skipped)",
+                            report.warnings.len()
+                        )
+                    } else {
+                        format!(
+                            "Imported {} profiles, {} overrides, {} GeoDB",
+                            report.imported_profiles.len(),
+                            report.imported_overrides.len(),
+                            report.imported_geodb.len()
+                        )
+                    };
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::Profiles {
+                            index,
+                            message: Some(msg),
+                        },
+                    );
+                }
+                Err(err) => emit(
+                    &tx,
+                    &waker,
+                    Event::Action {
+                        message: None,
+                        error: Some(err.to_string()),
+                        refresh: false,
+                    },
+                ),
+            }
+        });
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn import_verge(&mut self) {
+        self.last_error = Some("Clash Verge import is only available on desktop.".into());
+    }
+
+    pub fn save_prefs_with_notice(&mut self, message: &str) {
+        self.save_prefs();
+        self.notice = Some(message.to_owned());
+    }
+
+    pub fn shutdown(&mut self) {
+        self.save_prefs();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let Some(managed) = self.managed.take() {
+            let _ = self.runtime_handle.block_on(async move {
+                tokio::time::timeout(Duration::from_secs(6), managed.stop_managed()).await
+            });
+        }
+    }
+}

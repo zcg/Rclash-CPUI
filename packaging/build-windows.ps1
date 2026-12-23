@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = "Stop"
 $RootDir = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $DistDir = Join-Path $RootDir "dist\windows"
-$StageDir = Join-Path $DistDir "Rclash"
+$StageDir = Join-Path $DistDir "Rclash-CPUI"
 $ProfileName = if ($Fast) { "release-local" } else { "release" }
 
 function Find-Python {
@@ -57,7 +57,7 @@ function Assert-ConcordBuildToolchain {
 
 Write-Host "[Rclash Windows] Root: $RootDir (profile: $ProfileName)"
 if (-not $DryRun) {
-    cargo build --locked --profile $ProfileName --manifest-path (Join-Path $RootDir "Cargo.toml") -p rclash_app -p rclash_script_runner -p rclash_service
+    cargo build --locked --profile $ProfileName --manifest-path (Join-Path $RootDir "Cargo.toml") -p rclash-app-cpui -p rclash_script_runner -p rclash_service
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed" }
 }
 
@@ -69,7 +69,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "geodb") | Out-Nu
 Copy-Item (Join-Path $RootDir "assets\brand\Anton-OFL.txt") $StageDir
 if (-not $DryRun) {
     $BinOutDir = Join-Path $RootDir "target\$ProfileName"
-    Copy-Item (Join-Path $BinOutDir "rclash_app.exe") (Join-Path $StageDir "rclash_app.exe")
+    Copy-Item (Join-Path $BinOutDir "rclash-cpui.exe") (Join-Path $StageDir "rclash-cpui.exe")
     Copy-Item (Join-Path $BinOutDir "rclash_script_runner.exe") (Join-Path $StageDir "rclash_script_runner.exe")
     Copy-Item (Join-Path $BinOutDir "rclash_service.exe") (Join-Path $StageDir "rclash_service.exe")
 }
@@ -104,7 +104,7 @@ if ($env:RCLASH_GEODB_DIR -and (Test-Path $env:RCLASH_GEODB_DIR)) {
 }
 
 if (-not $DryRun) {
-    $ZipPath = Join-Path $DistDir "Rclash-windows-x86_64.zip"
+    $ZipPath = Join-Path $DistDir "Rclash-CPUI-windows-x86_64.zip"
     if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath
     $Packages = @($ZipPath)
@@ -115,9 +115,9 @@ if (-not $DryRun) {
         }
         if (-not $MakeNSIS) { throw "Install NSIS 3 (choco install nsis) or use -ZipOnly." }
         $Metadata = cargo metadata --locked --format-version 1 --no-deps --manifest-path (Join-Path $RootDir "Cargo.toml") | ConvertFrom-Json
-        $Version = ($Metadata.packages | Where-Object name -eq "rclash_app").version
-        if (-not $Version) { throw "Cannot read rclash_app version" }
-        $SetupPath = Join-Path $DistDir "Rclash-windows-x86_64-setup.exe"
+        $Version = ($Metadata.packages | Where-Object name -eq "rclash-app-cpui").version
+        if (-not $Version) { throw "Cannot read rclash-app-cpui version" }
+        $SetupPath = Join-Path $DistDir "Rclash-CPUI-windows-x86_64-setup.exe"
         & $MakeNSIS.Source "/DVERSION=$Version" "/DSTAGE_DIR=$StageDir" "/DOUT_PATH=$SetupPath" `
             (Join-Path $RootDir "packaging\windows\rclash.nsi")
         if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }

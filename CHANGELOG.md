@@ -1,5 +1,11 @@
 # 版本记录
 
+## 未发布 · CPUI 迁移
+
+- 五端界面统一改写为 CPUI 0.4.3（CPU 渲染立即模式），删除 `gpui`、`rune`、`vendor/mark-ui` 与 `crates/rclash_rune` 依赖；新增 Android / iOS 入口与打包骨架，桌面保留宽屏侧栏、移动端使用底部导航。
+- 项目显示名统一为 `Rclash-CPUI`（`rclash-cpui` 可执行文件、`Rclash-CPUI.app`、`io.rclash.cpui.desktop` 等），与原版 Rclash 独立并存。
+- 新增 Rust 内核嵌入式宿主接口与评估文档（issue #14），通过 Cargo feature 实验性启用；默认构建保持子进程模式不变。
+
 ## 0.2.8-beta.2
 
 本次测试版加入订阅自动更新和链式代理，改进下载失败提示。正式版用户不会自动收到测试版。
@@ -9,7 +15,7 @@
 - **下载与连接** 改进 Windows TLS 握手重置等错误的提示，标明请求阶段和线路。优先使用当前本地代理端口，对瞬时中断有限重试。订阅抓取方式与内核、Geo 数据库更新分开处理。
 - **Linux**（#13）统一应用窗口与桌面图标标识，修正内存统计使用的页大小和安装包中的 systemd 服务路径。
 
-**链式代理限制**　暂不支持动态 Provider、含启用的 JavaScript 覆写的链路预览及其他内核。测速显示控制器返回的延迟，无法据此确认每一跳。桌面安装包继续使用 GPUI。
+**链式代理限制**　暂不支持动态 Provider、含启用的 JavaScript 覆写的链路预览及其他内核。测速显示控制器返回的延迟，无法据此确认每一跳。Rclash-CPUI 桌面与移动界面已迁移至 CPUI，旧的 GPUI / Rune 实现与依赖已移除；产品以独立名称 `Rclash-CPUI`、独立数据目录与安装标识与原版 Rclash 并存。
 
 ## 0.2.8-beta.1
 

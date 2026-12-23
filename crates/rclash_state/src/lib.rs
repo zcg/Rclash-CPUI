@@ -1,4 +1,4 @@
-//! State shared by the desktop and Rune clients.
+//! UI-agnostic state shared by the CPUI desktop and mobile clients.
 pub mod delay;
 mod diagnostics;
 pub mod managed;

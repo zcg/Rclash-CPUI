@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist/linux"
-APP_DIR="${DIST_DIR}/Rclash.AppDir"
+APP_DIR="${DIST_DIR}/Rclash-CPUI.AppDir"
 DRY_RUN=false
 TAR_ONLY=false
 CARGO_PROFILE="release"
@@ -21,7 +21,7 @@ done
 echo "[Rclash Linux] Root: ${ROOT_DIR} (profile: ${CARGO_PROFILE})"
 if [[ "$DRY_RUN" == "false" ]]; then
   cargo build --locked --profile "${CARGO_PROFILE}" --manifest-path "${ROOT_DIR}/Cargo.toml" \
-    -p rclash_app -p rclash_script_runner -p rclash_service
+    -p rclash-app-cpui -p rclash_script_runner -p rclash_service
 fi
 
 rm -rf "${APP_DIR}"
@@ -38,10 +38,10 @@ cp "${ROOT_DIR}/assets/brand/rclash-icon-512.png" "${APP_DIR}/usr/share/icons/hi
 cp "${ROOT_DIR}/assets/brand/rclash-app-icon-light.svg" "${APP_DIR}/usr/share/icons/hicolor/scalable/apps/rclash.svg"
 
 if [[ "$DRY_RUN" == "false" ]]; then
-  cp "${ROOT_DIR}/target/${CARGO_PROFILE}/rclash_app" "${APP_DIR}/usr/bin/rclash_app"
+  cp "${ROOT_DIR}/target/${CARGO_PROFILE}/rclash-cpui" "${APP_DIR}/usr/bin/rclash-cpui"
   cp "${ROOT_DIR}/target/${CARGO_PROFILE}/rclash_script_runner" "${APP_DIR}/usr/bin/rclash_script_runner"
   cp "${ROOT_DIR}/target/${CARGO_PROFILE}/rclash_service" "${APP_DIR}/usr/bin/rclash_service"
-  chmod +x "${APP_DIR}/usr/bin/rclash_app" \
+  chmod +x "${APP_DIR}/usr/bin/rclash-cpui" \
            "${APP_DIR}/usr/bin/rclash_script_runner" \
            "${APP_DIR}/usr/bin/rclash_service"
   "${APP_DIR}/usr/bin/rclash_service" --print-install-unit --unit-binary /usr/lib/rclash/rclash_service > "${APP_DIR}/usr/lib/systemd/system/rclash-service.service"
@@ -65,14 +65,14 @@ if [[ -n "${RCLASH_GEODB_DIR:-}" && -d "${RCLASH_GEODB_DIR}" ]]; then
 fi
 
 if [[ "$DRY_RUN" == "false" ]]; then
-  for file in rclash_app rclash_service rclash_script_runner sidecar/concord; do
+  for file in rclash-cpui rclash_service rclash_script_runner sidecar/concord; do
     test -x "$APP_DIR/usr/bin/$file"
   done
   for file in Concord-LICENSE Concord-THIRD_PARTY_NOTICES.md Anton-OFL.txt LICENSE-MIT LICENSE-APACHE; do
     test -s "$APP_DIR/usr/bin/$file"
   done
   test -d "$APP_DIR/usr/bin/geodb"
-  tar -C "${DIST_DIR}" -czf "${DIST_DIR}/Rclash-linux-x86_64.tar.gz" "Rclash.AppDir"
+  tar -C "${DIST_DIR}" -czf "${DIST_DIR}/Rclash-CPUI-linux-x86_64.tar.gz" "Rclash-CPUI.AppDir"
 fi
 
 if [[ "$DRY_RUN" == "false" && "$TAR_ONLY" == "false" ]]; then
@@ -87,7 +87,7 @@ if [[ "$DRY_RUN" == "false" && "$TAR_ONLY" == "false" ]]; then
   # Keep helpers and the sidecar next to the real executable, off the global PATH.
   cp -a "${APP_DIR}/usr/bin/." pkg/usr/lib/rclash/
   cp -a "${APP_DIR}/usr/share" pkg/usr/
-  ln -s ../lib/rclash/rclash_app pkg/usr/bin/rclash_app
+  ln -s ../lib/rclash/rclash-cpui pkg/usr/bin/rclash-cpui
   cp -a "$APP_DIR/usr/lib/systemd" pkg/usr/lib/
   ln -sfn ../../share/rclash/geodb pkg/usr/lib/rclash/geodb
 
@@ -100,7 +100,7 @@ Architecture: amd64
 Section: net
 Priority: optional
 Maintainer: Rclash <2716190547@users.noreply.github.com>
-Description: Desktop proxy client built with Rust and GPUI
+Description: Desktop proxy client built with Rust and CPUI
 EOF
   deps="$(dpkg-shlibdeps -O pkg/usr/lib/rclash/rclash_* pkg/usr/lib/rclash/sidecar/concord)"
   version="$("${ROOT_DIR}/scripts/version.sh")"
@@ -110,10 +110,10 @@ EOF
     echo "Version: $deb_version"
     echo "Depends: ${deps#shlibs:Depends=}, libvulkan1"
   } > pkg/DEBIAN/control
-  deb="$DIST_DIR/Rclash-linux-x86_64.deb"
+  deb="$DIST_DIR/Rclash-CPUI-linux-x86_64.deb"
   dpkg-deb --root-owner-group -Zxz --build pkg "$deb"
   dpkg-deb -x "$deb" extracted
-  test -x extracted/usr/bin/rclash_app
+  test -x extracted/usr/bin/rclash-cpui
   test -d extracted/usr/lib/rclash/geodb
   test -x extracted/usr/lib/rclash/sidecar/concord
   test -x extracted/usr/lib/rclash/rclash_service

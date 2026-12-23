@@ -5,13 +5,13 @@
   <img src="assets/brand/rclash-app-icon-light-1024.png" alt="Rclash Logo" width="112" height="112">
 </picture>
 
-# Rclash
+# Rclash-CPUI
 
-**用 Rust 和 GPUI 构建的轻量桌面代理客户端**
+**用 Rust 和 CPUI 构建的轻量跨平台代理客户端（桌面 + Android/iOS）**
 
 [![Release](https://img.shields.io/github/v/release/2716190547/Rclash?label=Release&color=3D6599&style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.100.0-AD583B?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
-[![GPUI](https://img.shields.io/badge/UI-GPUI-3D6599?style=flat-square)](https://www.gpui.rs/)
+[![CPUI](https://img.shields.io/badge/UI-CPUI-3D6599?style=flat-square)](https://cpui.io/)
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-537566?style=flat-square)](LICENSE-MIT)
 
@@ -19,7 +19,7 @@
 
 </div>
 
-在概览页看出口、测延迟、换节点。想知道某个请求为什么走了这条线路？在「连接」里搜索域名，就能查看命中的规则和实际代理链路。关闭主窗口后，Rclash 继续在托盘运行。
+在概览页看出口、测延迟、换节点。想知道某个请求为什么走了这条线路？在「连接」里搜索域名，就能查看命中的规则和实际代理链路。关闭主窗口后，Rclash-CPUI 继续在托盘运行。
 
 | 浅色 · 展开侧栏 | 深色 · 折叠侧栏 |
 | :---: | :---: |
@@ -33,9 +33,9 @@
 
 | 平台 | 安装包 | 使用方法 |
 | --- | --- | --- |
-| macOS · Apple Silicon | `macos-arm64.dmg`、`macos-arm64.zip` | 打开 DMG 或解压 ZIP，将 `Rclash.app` 拖入「应用程序」。应用使用 ad-hoc 签名，尚未公证。 |
-| Windows · x86_64 | `windows-x86_64-setup.exe`、`windows-x86_64.zip` | 运行安装器后从开始菜单启动，或完整解压 ZIP 后运行 `rclash_app.exe`。程序未签名；开启 TUN 时按提示通过 UAC 安装内置系统服务。 |
-| Linux · x86_64 | `linux-x86_64.deb`、`linux-x86_64.tar.gz` | Debian / Ubuntu 可用 `sudo apt install ./Rclash-*.deb` 安装。也可解压 tar.gz 后运行 `Rclash.AppDir/usr/bin/rclash_app`。 |
+| macOS · Apple Silicon | `macos-arm64.dmg`、`macos-arm64.zip` | 打开 DMG 或解压 ZIP，将 `Rclash-CPUI.app` 拖入「应用程序」。应用使用 ad-hoc 签名，尚未公证。 |
+| Windows · x86_64 | `windows-x86_64-setup.exe`、`windows-x86_64.zip` | 运行安装器后从开始菜单启动，或完整解压 ZIP 后运行 `rclash-cpui.exe`。程序未签名；开启 TUN 时按提示通过 UAC 安装内置系统服务。 |
+| Linux · x86_64 | `linux-x86_64.deb`、`linux-x86_64.tar.gz` | Debian / Ubuntu 可用 `sudo apt install ./Rclash-*.deb` 安装。也可解压 tar.gz 后运行 `Rclash-CPUI.AppDir/usr/bin/rclash-cpui`。 |
 
 可用格式以所选版本的附件为准。Windows 和 Linux 用户请使用 v0.2.2 或更新版本，避免 v0.2.0 的启动闪退问题。
 
@@ -43,15 +43,11 @@ App 默认跟随系统语言，支持 12 种界面语言，也可以在「设置
 
 ### 应用更新
 
-旧版用户请先手动升级。自 v0.2.2 起，正式版默认在启动 30 秒后检查更新，之后每 6 小时检查一次。可在「设置 → 关于与诊断」关闭自动更新或手动检查。
-
-macOS Apple Silicon 和 Windows 默认安装版会在后台下载并校验更新。准备好后，概览右上角和设置页的版本旁会出现「安装更新」。窄窗口中，概览只显示下载图标。点击后，Rclash 会安装更新并自动重启。托管代理会短暂重启，恢复失败时会尝试回滚。暂时不安装也可以，下次启动会重新验证已下载的更新。
-
-Windows 便携版和 Linux 可在「关于与诊断」查看新版下载入口。
+Rclash-CPUI 与上游 Rclash 使用独立的数据目录、安装标识与发布产物，不会覆盖原版 Rclash。当前 CPUI 版本以手动下载安装为主，界面内的一键自动更新将在后续版本启用。
 
 ## 快速上手
 
-请自备订阅链接或 Clash YAML 配置。Rclash 不提供节点。
+请自备订阅链接或 Clash YAML 配置。Rclash-CPUI 不提供节点。
 
 1. 首次使用时，如果「概览」检测到 Clash Verge、Clash Verge Rev 或 FlClash，点击对应的「一键导入」即可。也可以在「配置与端点 → 配置与覆写」添加订阅或新建本地配置。
 2. 点击「立即启动托管内核」。如果概览已显示「已连接」，直接进入「代理」页测速并选择节点。
@@ -59,7 +55,7 @@ Windows 便携版和 Linux 可在「关于与诊断」查看新版下载入口�
 
 **使用便携版或未自动识别？** 在「配置与端点 → 配置与覆写」点击「选择目录…」。选择包含 `profiles.yaml` 的 Clash Verge 数据目录，或包含 `database.sqlite` 和 `profiles/` 的 FlClash 数据目录。选中目录后自动导入。
 
-导入会复制订阅和本地 YAML，原客户端可继续运行。首次导入优先选中原客户端的当前配置，并在「导入报告」中列出跳过项。已有配置时保留 Rclash 当前选择。导入不会启动内核或切换系统代理、TUN。
+导入会复制订阅和本地 YAML，原客户端可继续运行。首次导入优先选中原客户端的当前配置，并在「导入报告」中列出跳过项。已有配置时保留当前选择。导入不会启动内核或切换系统代理、TUN。
 
 - **Clash Verge / Rev** 支持迁移 Merge、JavaScript 和规则等覆写。新旧版并存时优先检测 Rev，也可手动选择旧版目录。
 - **FlClash** 保留普通订阅地址和本地配置。自定义配置、加密订阅、额外脚本及应用内附加规则不随配置迁移。
@@ -74,7 +70,7 @@ Windows 便携版和 Linux 可在「关于与诊断」查看新版下载入口�
 
 ## 如何降低常驻占用
 
-Rust 和 GPUI 直接绘制 GPU 加速的桌面界面，无需随应用分发 Chromium。Tokio 在后台处理内核通信和订阅更新，界面根据当前页面决定要接收哪些数据。
+Rust 和 CPUI 以 CPU 渲染立即模式绘制界面，无需 GPU 或 Chromium；同一套视图适配桌面宽屏侧栏与移动端窄屏底部导航。Tokio 在后台处理内核通信和订阅更新，界面根据当前页面决定要接收哪些数据。
 
 | 使用场景 | 客户端做了什么 |
 | --- | --- |
@@ -86,7 +82,7 @@ Rust 和 GPUI 直接绘制 GPU 加速的桌面界面，无需随应用分发 Chr
 
 ## 开发与发布
 
-[工具链](rust-toolchain.toml)固定为 Rust 1.100.0。界面复用 [Mark UI](vendor/mark-ui) 控件，配色与尺寸见[设计规范](docs/design/design-system.md)。首次打包会通过 [release-core.py](scripts/release-core.py) 下载并校验固定版本的 Concord 源码。各平台构建依赖见[发布工作流](.github/workflows/release.yml)。
+[工具链](rust-toolchain.toml)固定为 Rust 1.100.0。界面基于 CPUI 0.4.3 控件，配色与尺寸见[设计规范](docs/design/design-system.md)；五端架构见 [CPUI 迁移说明](docs/specs/rust-rune.md)，Android/iOS 打包骨架位于 `packaging/mobile/`。首次打包会通过 [release-core.py](scripts/release-core.py) 下载并校验固定版本的 Concord 源码。各平台构建依赖见[发布工作流](.github/workflows/release.yml)。
 
 | macOS | Windows (PowerShell) | Linux |
 | --- | --- | --- |

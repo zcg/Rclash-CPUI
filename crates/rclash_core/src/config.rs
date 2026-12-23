@@ -483,13 +483,22 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
+    /// Build data/config directories under an explicit root. Used by mobile
+    /// hosts that must inject their sandbox path instead of probing desktop dirs.
+    pub fn portable(root: PathBuf) -> Self {
+        Self {
+            config_dir: root.clone(),
+            data_dir: root,
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn resolve() -> Self {
         #[cfg(target_os = "macos")]
         {
             let base = dirs::data_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("Rclash");
+                .join("Rclash-CPUI");
             Self {
                 config_dir: base.clone(),
                 data_dir: base,
@@ -499,7 +508,7 @@ impl AppPaths {
         {
             let base = dirs::config_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("Rclash");
+                .join("Rclash-CPUI");
             Self {
                 config_dir: base.clone(),
                 data_dir: base,
@@ -509,10 +518,10 @@ impl AppPaths {
         {
             let config_dir = dirs::config_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("rclash");
+                .join("rclash-cpui");
             let data_dir = dirs::data_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
-                .join("rclash");
+                .join("rclash-cpui");
             Self {
                 config_dir,
                 data_dir,

@@ -1,196 +1,5 @@
-use gpui::{point, px, Decorations, TitlebarOptions, Window, WindowDecorations};
+//! Platform helpers that do not depend on any UI toolkit.
 use std::sync::atomic::{AtomicBool, Ordering};
-
-pub const DEFAULT_UI_FONT: &str = ".SystemUIFont";
-
-pub const DEFAULT_MONO_FONT: &str = if cfg!(target_os = "macos") {
-    ".AppleSystemUIFontMonospaced"
-} else if cfg!(target_os = "windows") {
-    "Consolas"
-} else {
-    "DejaVu Sans Mono"
-};
-
-pub const SHORTCUT_MODIFIER: &str = if cfg!(target_os = "macos") {
-    "cmd"
-} else {
-    "secondary"
-};
-
-pub const MODIFIER_SYMBOL: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
-
-pub fn shortcut_hint(key: &str) -> String {
-    format!("{MODIFIER_SYMBOL}{key}")
-}
-
-pub fn titlebar_options(title: &str, traffic_light_y: f32) -> Option<TitlebarOptions> {
-    if cfg!(target_os = "macos") {
-        Some(TitlebarOptions {
-            title: Some(title.to_string().into()),
-            appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(traffic_light_y))),
-        })
-    } else if cfg!(target_os = "windows") {
-        Some(TitlebarOptions {
-            title: Some(title.to_string().into()),
-            appears_transparent: true,
-            traffic_light_position: None,
-        })
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn compact_traffic_lights(window: &Window) {
-    use objc2_app_kit::{NSView, NSWindowButton};
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-    if window.is_fullscreen() {
-        return;
-    }
-    let Ok(handle) = HasWindowHandle::window_handle(window) else {
-        return;
-    };
-    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
-        return;
-    };
-    // SAFETY: GPUI lends the live NSView on the main thread for this callback.
-    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    let Some(native) = view.window() else {
-        return;
-    };
-    let [Some(close), Some(minimize), Some(zoom)] = [
-        NSWindowButton::CloseButton,
-        NSWindowButton::MiniaturizeButton,
-        NSWindowButton::ZoomButton,
-    ]
-    .map(|kind| native.standardWindowButton(kind)) else {
-        return;
-    };
-
-    // GPUI preserves the spacing between the live buttons on subsequent layouts.
-    let frame = close.frame();
-    let step = frame.size.width + f64::from(crate::tokens::MACOS_TRAFFIC_LIGHT_GAP);
-    let mut origin = frame.origin;
-    for button in [minimize, zoom] {
-        origin.x += step;
-        if button.frame().origin != origin {
-            button.setFrameOrigin(origin);
-        }
-    }
-}
-
-pub fn window_decorations() -> Option<WindowDecorations> {
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
-        None
-    } else {
-        Some(WindowDecorations::Server)
-    }
-}
-
-pub fn should_render_client_window_controls(
-    is_macos: bool,
-    is_windows: bool,
-    decorations: Decorations,
-    is_fullscreen: bool,
-) -> bool {
-    if is_fullscreen || is_macos {
-        return false;
-    }
-    is_windows || matches!(decorations, Decorations::Client { .. })
-}
-
-pub fn window_uses_client_controls(window: &Window) -> bool {
-    should_render_client_window_controls(
-        cfg!(target_os = "macos"),
-        cfg!(target_os = "windows"),
-        window.window_decorations(),
-        window.is_fullscreen(),
-    )
-}
-
-pub fn window_uses_linux_csd(window: &Window) -> bool {
-    !cfg!(target_os = "macos")
-        && !cfg!(target_os = "windows")
-        && matches!(window.window_decorations(), Decorations::Client { .. })
-}
-
-#[cfg(target_os = "windows")]
-pub struct SingleInstanceGuard(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(target_os = "windows")]
-impl Drop for SingleInstanceGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.0);
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-    use windows_sys::Win32::System::Threading::CreateMutexW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, FindWindowExW, PostMessageW, ASFW_ANY, HWND_MESSAGE, WM_APP,
-    };
-
-    const WM_TRAY_SHOW_WINDOW: u32 = WM_APP + 2;
-
-    let name: Vec<u16> = OsStr::new("Local\\RclashSingleInstanceMutex")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-    if handle.is_null() {
-        return Some(SingleInstanceGuard(std::ptr::null_mut()));
-    }
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // A residual Run entry must not bring a silent logon task to the foreground.
-        if std::env::args_os().any(|arg| arg == "--autostart") {
-            unsafe { CloseHandle(handle) };
-            return None;
-        }
-        let class_name: Vec<u16> = OsStr::new("RclashTrayMsgClass")
-            .encode_wide()
-            .chain(Some(0))
-            .collect();
-        unsafe {
-            let tray_hwnd = FindWindowExW(
-                HWND_MESSAGE,
-                std::ptr::null_mut(),
-                class_name.as_ptr(),
-                std::ptr::null(),
-            );
-            if !tray_hwnd.is_null() {
-                let _ = AllowSetForegroundWindow(ASFW_ANY);
-                let _ = PostMessageW(tray_hwnd, WM_TRAY_SHOW_WINDOW, 0, 0);
-            }
-            CloseHandle(handle);
-        }
-        return None;
-    }
-    Some(SingleInstanceGuard(handle))
-}
-
-#[cfg(not(target_os = "windows"))]
-pub struct SingleInstanceGuard;
-
-#[cfg(not(target_os = "windows"))]
-pub fn acquire_single_instance_lock() -> Option<SingleInstanceGuard> {
-    Some(SingleInstanceGuard)
-}
-
-static SCREEN_ASLEEP: AtomicBool = AtomicBool::new(false);
 
 pub fn is_screen_asleep() -> bool {
     SCREEN_ASLEEP.load(Ordering::Relaxed)
@@ -532,7 +341,7 @@ fn macos_launch_agent_path() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|home| {
         home.join("Library")
             .join("LaunchAgents")
-            .join("io.rclash.desktop.plist")
+            .join("io.rclash.cpui.desktop.plist")
     })
 }
 
@@ -553,7 +362,7 @@ fn build_macos_launch_agent_plist(exe_path: &std::path::Path) -> String {
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>io.rclash.desktop</string>
+    <string>io.rclash.cpui.desktop</string>
     <key>ProgramArguments</key>
     <array>
         <string>{escaped}</string>
@@ -573,7 +382,7 @@ fn build_macos_launch_agent_plist(exe_path: &std::path::Path) -> String {
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("autostart").join("rclash.desktop"))
+    dirs::config_dir().map(|dir| dir.join("autostart").join("rclash-cpui.desktop"))
 }
 
 #[cfg(target_os = "windows")]
@@ -703,10 +512,10 @@ mod tests {
     #[test]
     fn macos_launch_agent_plist_escapes_path_and_sets_autostart_arg() {
         let plist = build_macos_launch_agent_plist(Path::new(
-            "/Applications/R&D/Rclash.app/Contents/MacOS/rclash_app",
+            "/Applications/R&D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui",
         ));
-        assert!(plist.contains("io.rclash.desktop"));
-        assert!(plist.contains("/Applications/R&amp;D/Rclash.app/Contents/MacOS/rclash_app"));
+        assert!(plist.contains("io.rclash.cpui.desktop"));
+        assert!(plist.contains("/Applications/R&amp;D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui"));
         assert!(plist.contains("<string>--autostart</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
     }

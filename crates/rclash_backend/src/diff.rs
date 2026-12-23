@@ -16,7 +16,7 @@ pub struct DiffPreview {
     pub removed_lines: usize,
 }
 
-/// Computes a unified diff compatible with `gpui_component::diff::DiffFile::parse`,
+/// Computes a unified diff compatible with the CPUI diff viewer parser,
 /// capping preview output at `MAX_PREVIEW_HUNKS` (500) hunks and flagging large inputs.
 pub fn compute_yaml_diff(base_yaml: &str, runtime_yaml: &str) -> DiffPreview {
     // Bound both sides before invoking the diff algorithm, including a single huge line.

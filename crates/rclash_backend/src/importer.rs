@@ -540,7 +540,7 @@ fn parse_verge_settings(doc: &serde_yaml_ng::Value, report: &mut ImportReport) {
             {
                 report.skipped_items.push(SkippedImportItem {
                     feature: "Verge CSS Injection".into(),
-                    reason: "Rclash uses native GPUI themes instead of WebView CSS".into(),
+                    reason: "Rclash-CPUI uses native CPUI themes instead of WebView CSS".into(),
                 });
             }
         }

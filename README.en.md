@@ -5,13 +5,12 @@
   <img src="assets/brand/rclash-app-icon-light-1024.png" alt="Rclash Logo" width="112" height="112">
 </picture>
 
-# Rclash
-
-**A lightweight desktop proxy client built with Rust and GPUI.**
+# Rclash-CPUI
+**A lightweight cross-platform proxy client built with Rust and CPUI (desktop + Android/iOS).**
 
 [![Release](https://img.shields.io/github/v/release/2716190547/Rclash?label=Release&color=3D6599&style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
 [![Rust](https://img.shields.io/badge/Rust-1.100.0-AD583B?logo=rust&logoColor=white&style=flat-square)](rust-toolchain.toml)
-[![GPUI](https://img.shields.io/badge/UI-GPUI-3D6599?style=flat-square)](https://www.gpui.rs/)
+[![CPUI](https://img.shields.io/badge/UI-CPUI-3D6599?style=flat-square)](https://cpui.io/)
 [![Platforms](https://img.shields.io/badge/macOS%20%7C%20Windows%20%7C%20Linux-485260?style=flat-square)](https://github.com/2716190547/Rclash/releases/latest)
 [![License](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-537566?style=flat-square)](LICENSE-MIT)
 
@@ -19,7 +18,7 @@
 
 </div>
 
-Check your outbound IP, measure latency, and switch nodes from Home. To see why a request took a particular route, look up its domain in Connections and inspect the matched rule and proxy chain. Close the main window and Rclash keeps running in the system tray.
+Check your outbound IP, measure latency, and switch nodes from Home. To see why a request took a particular route, look up its domain in Connections and inspect the matched rule and proxy chain. Close the main window and Rclash-CPUI keeps running in the system tray.
 
 | Light · Expanded sidebar | Dark · Collapsed sidebar |
 | :---: | :---: |
@@ -33,9 +32,9 @@ Get the package for your platform from [GitHub Releases](https://github.com/2716
 
 | Platform | File ending | Installation |
 | --- | --- | --- |
-| macOS · Apple Silicon | `macos-arm64.dmg`, `macos-arm64.zip` | Open the DMG or extract the ZIP and drag `Rclash.app` into Applications. The app has an ad-hoc signature and has not been notarized. |
-| Windows · x86_64 | `windows-x86_64-setup.exe`, `windows-x86_64.zip` | Run the installer and launch Rclash from Start, or extract the entire ZIP and run `rclash_app.exe`. The app is unsigned. Enabling TUN installs the bundled Windows service via UAC. |
-| Linux · x86_64 | `linux-x86_64.deb`, `linux-x86_64.tar.gz` | On Debian or Ubuntu, run `sudo apt install ./Rclash-*.deb`. Alternatively, extract the tar.gz and run `Rclash.AppDir/usr/bin/rclash_app`. |
+| macOS · Apple Silicon | `macos-arm64.dmg`, `macos-arm64.zip` | Open the DMG or extract the ZIP and drag `Rclash-CPUI.app` into Applications. The app has an ad-hoc signature and has not been notarized. |
+| Windows · x86_64 | `windows-x86_64-setup.exe`, `windows-x86_64.zip` | Run the installer and launch Rclash from Start, or extract the entire ZIP and run `rclash-cpui.exe`. The app is unsigned. Enabling TUN installs the bundled Windows service via UAC. |
+| Linux · x86_64 | `linux-x86_64.deb`, `linux-x86_64.tar.gz` | On Debian or Ubuntu, run `sudo apt install ./Rclash-*.deb`. Alternatively, extract the tar.gz and run `Rclash-CPUI.AppDir/usr/bin/rclash-cpui`. |
 
 Available formats vary by release. On Windows and Linux, use v0.2.2 or later to avoid the startup crash in v0.2.0.
 
@@ -43,15 +42,11 @@ Rclash follows your system language by default. Choose any of the 12 languages u
 
 ### App updates
 
-If you use an older version, upgrade manually first. Starting with v0.2.2, official builds check for updates 30 seconds after launch and every six hours thereafter. Use **Settings → About & Diagnostics** to turn off automatic updates or check manually.
-
-On Apple Silicon Macs and default Windows installations, Rclash downloads and verifies updates in the background. Once ready, **Install update** appears at the top right of Home and next to the app version in Settings. In narrow windows, Home shows only the download icon. Select it to install and restart Rclash. The managed proxy restarts briefly. If recovery fails, Rclash attempts to restore the previous version. You can wait to install. Rclash rechecks the saved package on the next launch.
-
-Portable Windows and Linux builds show a download link under **About & Diagnostics**.
+Rclash-CPUI uses its own data directory, application id and release artifacts, so it can be installed alongside upstream Rclash without overwriting it. Automatic in-app updates are not enabled in this CPUI build yet; use the release packages manually for now.
 
 ## Quick start
 
-Bring a subscription URL or Clash YAML configuration. Rclash does not supply proxy nodes.
+Bring a subscription URL or Clash YAML configuration. Rclash-CPUI does not supply proxy nodes.
 
 1. On first use, click **Import from Clash Verge** or **Import from FlClash** on Home if detected. You can also add a subscription or create a local profile under **Profiles → Profiles & Overrides**.
 2. Click **Start Managed Core**. Once Home shows **Connected**, open **Proxies**, test latency, and select a node.
@@ -74,7 +69,7 @@ Rclash copies subscriptions and local YAML files while the other client keeps ru
 
 ## How Rclash reduces background work
 
-Rust and GPUI draw a GPU-accelerated desktop interface without bundling Chromium. Tokio handles core communication and subscription updates in the background. The active page determines which data the app requests.
+Rust and CPUI draw a CPU-rendered immediate-mode interface without a GPU or Chromium; one view layer adapts to desktop sidebars and mobile bottom navigation. Tokio handles core communication and subscription updates in the background. The active page determines which data the app requests.
 
 | View | Resource use |
 | --- | --- |
@@ -86,7 +81,7 @@ Home shows app and core memory separately. Actual usage depends on the rule set,
 
 ## Development and releases
 
-The [toolchain](rust-toolchain.toml) pins Rust 1.100.0. The UI uses [Mark UI](vendor/mark-ui) components and follows the [design system](docs/design/design-system.md). The first build uses [release-core.py](scripts/release-core.py) to download and verify the pinned Concord source archive. The [release workflow](.github/workflows/release.yml) lists platform dependencies.
+The [toolchain](rust-toolchain.toml) pins Rust 1.100.0. The UI uses CPUI 0.4.3 components and follows the [design system](docs/design/design-system.md); mobile packaging skeletons live in `packaging/mobile/`. The first build uses [release-core.py](scripts/release-core.py) to download and verify the pinned Concord source archive. The [release workflow](.github/workflows/release.yml) lists platform dependencies.
 
 | macOS | Windows (PowerShell) | Linux |
 | --- | --- | --- |

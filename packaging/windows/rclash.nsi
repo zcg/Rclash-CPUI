@@ -1,11 +1,11 @@
 Unicode true
-Name "Rclash"
+Name "Rclash-CPUI"
 OutFile "${OUT_PATH}"
-InstallDir "$LOCALAPPDATA\Programs\Rclash"
+InstallDir "$LOCALAPPDATA\Programs\Rclash-CPUI"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Rclash"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Rclash-CPUI"
 !define MUI_ICON "rclash.ico"
 !define MUI_UNICON "rclash.ico"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
@@ -15,7 +15,7 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\rclash_app.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\rclash-cpui.exe"
 !define MUI_FINISHPAGE_RUN_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -25,12 +25,12 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "Rclash requires 64-bit Windows."
+    MessageBox MB_OK|MB_ICONSTOP "Rclash-CPUI requires 64-bit Windows."
     Abort
   ${EndIf}
 FunctionEnd
 
-Section "Rclash"
+Section "Rclash-CPUI"
   ClearErrors
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*"
@@ -44,11 +44,11 @@ Section "Rclash"
   ${GetOptions} $0 "/RCLASHSTAGE" $1
   IfErrors +2
     Return
-  CreateShortcut "$SMPROGRAMS\Rclash.lnk" "$INSTDIR\rclash_app.exe"
-  CreateShortcut "$DESKTOP\Rclash.lnk" "$INSTDIR\rclash_app.exe"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Rclash"
+  CreateShortcut "$SMPROGRAMS\Rclash-CPUI.lnk" "$INSTDIR\rclash-cpui.exe"
+  CreateShortcut "$DESKTOP\Rclash-CPUI.lnk" "$INSTDIR\rclash-cpui.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Rclash-CPUI"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\rclash_app.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\rclash-cpui.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
@@ -56,19 +56,19 @@ Section "Rclash"
 SectionEnd
 
 Section "Uninstall"
-  IfFileExists "$INSTDIR\rclash_app.exe" 0 +2
-    ExecWait '"$INSTDIR\rclash_app.exe" --remove-autostart'
+  IfFileExists "$INSTDIR\rclash-cpui.exe" 0 +2
+    ExecWait '"$INSTDIR\rclash-cpui.exe" --remove-autostart'
   ClearErrors
-  Delete "$INSTDIR\rclash_app.exe"
+  Delete "$INSTDIR\rclash-cpui.exe"
   Delete "$INSTDIR\rclash_script_runner.exe"
   Delete "$INSTDIR\rclash_service.exe"
   Delete "$INSTDIR\sidecar\concord.exe"
   IfErrors 0 +3
-    MessageBox MB_OK|MB_ICONSTOP "Close Rclash from the system tray and retry uninstalling."
+    MessageBox MB_OK|MB_ICONSTOP "Close Rclash-CPUI from the system tray and retry uninstalling."
     Abort
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rclash"
-  Delete "$SMPROGRAMS\Rclash.lnk"
-  Delete "$DESKTOP\Rclash.lnk"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rclash-CPUI"
+  Delete "$SMPROGRAMS\Rclash-CPUI.lnk"
+  Delete "$DESKTOP\Rclash-CPUI.lnk"
   RMDir "$INSTDIR\sidecar"
   Delete "$INSTDIR\geodb\Country.mmdb"
   Delete "$INSTDIR\geodb\geoip.dat"

@@ -1,9 +1,7 @@
 [workspace]
 members = [
-    "vendor/mark-ui",
     "crates/rclash_core",
     "crates/rclash_state",
-    "crates/rclash_rune",
     "crates/rclash_backend",
     "crates/rclash_app",
     "crates/rclash_script_runner",
@@ -27,27 +25,6 @@ debug = false
 [profile.dev.package.ring]
 opt-level = 2
 
-[profile.dev.package.image]
-opt-level = 2
-
-[profile.dev.package.png]
-opt-level = 2
-
-[profile.dev.package.flate2]
-opt-level = 2
-
-[profile.dev.package.resvg]
-opt-level = 2
-
-[profile.dev.package.tiny-skia]
-opt-level = 2
-
-[profile.dev.package.usvg]
-opt-level = 2
-
-[profile.dev.package.taffy]
-opt-level = 2
-
 [profile.dev.package.serde_yaml_ng]
 opt-level = 1
 
@@ -69,12 +46,6 @@ opt-level = 2
 strip = "debuginfo"
 
 [workspace.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "4434ae9f6e82bdee833be66cec7bae3db52e33b3", default-features = false }
-gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11", "windows-manifest"] }
-gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
-gpui-component = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "tree-sitter-yaml", "tree-sitter-javascript", "tree-sitter-diff"] }
-gpui-base = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
-gpui-kit-assets = { version = "=0.13.0", default-features = false, features = ["gpui-pre"] }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -98,10 +69,6 @@ rustls-pemfile = "2.2"
 rustls-pki-types = "1"
 webpki-roots = "1.0"
 
-tray-icon = { version = "=0.28.0", default-features = false }
-muda = { version = "=0.22.2", default-features = false }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
-usvg = "0.49"
 serde_yaml_ng = "0.10"
 similar = "2.7"
 boa_engine = "0.22"
@@ -110,3 +77,5 @@ ring = "0.17"
 hex = "0.4"
 libc = "0.2"
 flate2 = "1.1"
+cpui = "0.4.3"
+cpui-desktop = "0.4.3"

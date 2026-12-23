@@ -1,4 +1,4 @@
-// GPUI loads the window icon from resource ID 1.
+// Window icon and version resource for the CPUI executable.
 1 ICON "rclash.ico"
 
 
@@ -12,10 +12,10 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "Rclash"
+            VALUE "FileDescription", "Rclash-CPUI"
             VALUE "FileVersion", VERSION_TEXT
-            VALUE "OriginalFilename", "rclash_app.exe"
-            VALUE "ProductName", "Rclash"
+            VALUE "OriginalFilename", "rclash-cpui.exe"
+            VALUE "ProductName", "Rclash-CPUI"
             VALUE "ProductVersion", VERSION_TEXT
         END
     END

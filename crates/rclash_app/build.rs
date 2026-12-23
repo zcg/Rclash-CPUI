@@ -16,7 +16,7 @@ fn main() {
     ];
     embed_resource::compile_for(
         resource,
-        ["rclash_app"],
+        ["rclash-cpui"],
         embed_resource::ParamsMacrosAndIncludeDirs(defines, [icons]),
     )
     .manifest_required()

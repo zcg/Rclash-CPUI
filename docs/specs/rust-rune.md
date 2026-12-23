@@ -1,74 +1,36 @@
-# Rclash 统一客户端规格
+# CPUI 五端架构（替代旧 GPUI / Rune 方案）
 
-[迁移任务表](rust-rune-tasks.md) · [桌面架构基线](../plans/rclash-architecture.md) · [领域术语](../../GLOSSARY.md) · [设计规范](../design/design-system.md)
+> 状态：已实施。旧 GPUI 桌面实现、`vendor/mark-ui` 与 `crates/rclash_rune` 已删除；产品名为 **Rclash-CPUI**，与仍在维护的原版 Rclash 并存（独立数据目录、App ID `io.rclash.cpui.desktop` / `io.rclash.cpui`）。
 
-**目标**　macOS、Windows、Linux、Android、iOS 从同一个 Rust workspace 构建。五端共用一套业务逻辑、一套 Rune 页面和一套配置语义。窗口尺寸决定布局，操作系统决定可用的系统能力。本文为迁移规划，当前正式客户端仍使用 GPUI。
+## 结构
 
-## 1. 要解决的问题
+- `crates/rclash_core`：模型、配置（`AppPaths::resolve` / `portable`）、主题调色板、i18n、`CoreBackend` trait；不依赖任何 UI。
+- `crates/rclash_state`：诊断/规则快照与共享状态辅助。
+- `crates/rclash_backend`：HTTP/WS 控制器客户端、`CoreBackend` 实现、订阅/覆盖管线、桌面端 `core_supervisor`/TUN/系统代理/导入/更新安装器。桌面子系统通过 `cfg(any(macos, windows, linux))` 与移动端隔离。
+- `crates/rclash_app`（Cargo 包 `rclash-app-cpui`，二进制 `rclash-cpui`）：CPUI 0.4.3 实现。
+  - `client.rs`：UI 线程状态 + Tokio 后台运行时；所有后台结果经 `Event` 通道与 `cpui::Waker` 回到 `drain_events`。
+  - `managed.rs`：桌面托管内核生命周期（配置覆写 → 沙箱校验 → `CoreSupervisor` → 端口就绪 → 失败回滚）；移动端返回 `Unsupported`。
+  - `app.rs`：`cpui::App` 实现、托盘（`cpui-desktop`）、单实例、主题/语言热切换、关闭到托盘。
+  - `views/`：`shell`（宽屏侧栏 / 窄屏底部导航）、首页、代理、配置/端点/编辑、连接、规则、日志、设置。
+  - `mobile.rs`：Android `android_main` 与 iOS `rclash_cpui_main` 导出，宿主注入 `AppPaths::portable`。
+- `crates/rclash_service`：受保护的系统服务与 IPC；新增 issue #14 的内嵌内核宿主接口（可选 feature，见 `docs/plans/embedded-rust-kernels.md`）。
+- `crates/rclash_script_runner`：独立 JS 覆盖脚本执行器。
 
-今天的 [CoreBackend](../../crates/rclash_core/src/traits.rs) 已统一节点、规则和实时数据接口，但 [AppStore](../../crates/rclash_app/src/state.rs) 把业务操作、GPUI 通知、桌面托盘和内核生命周期放在一起。直接另写一个手机应用会让选节点、刷新订阅、配置回滚等行为逐渐分叉。桌面版还依赖子进程和提权服务，不能让这些依赖随着共享代码进入移动包。
+## 平台边界
 
-## 2. 用户场景
+- 桌面（macOS / Windows / Linux）：完整功能——托管内核、托盘、单实例、开机启动、更新、Clash Verge 导入、脚本执行器。
+- 移动（Android / iOS）：同一套 CPUI 视图与状态层；仅保留远程控制器端点、配置/编辑/预览与移动布局。不链接 `cpui-desktop`，不编译子进程/TUN/提权/更新/托盘逻辑。Android 入口 `packaging/mobile/android`（Gradle + cargo-ndk，`dev.cpui.CpuiActivity`），iOS 入口 `packaging/mobile/ios`（XcodeGen + `build-rust.sh`），Bundle 使用独立的 Rclash-CPUI 标识。
+- 移动端目前通过远程 Clash 兼容控制器工作；原生 VPN（`VpnService` / `NETunnelProvider`）宿主与 DNS/流量统计属于后续移动打包工作，接口已在 `managed.rs`/`client.rs` 预留。
 
-1. 我在手机上导入订阅或本地 YAML 后，能看到与桌面相同的分组、规则和节点选择结果。遇到不支持的覆写时能知道原因。
-2. 我从任一页面切换节点或 Routing Mode，首页、节点列表和可用的系统入口显示同一结果，操作失败能恢复已确认的状态。
-3. 我连接远程 Core Endpoint 时，能清楚分辨远程内核在线与本机 VPN 已连接，避免误以为设备流量已经被接管。
-4. 我在手机上启动 VPN 后能锁屏、切换网络、离开应用，再次打开时看到系统实际状态。授权被拒绝或撤销时有明确提示。
-5. 我在平板分屏或桌面缩放时，当前页面、选中项、搜索词和未提交编辑仍然保留。
-6. 我查看大量连接、规则和日志时能搜索并打开详情。离开页面后客户端停止无关的高频刷新。
-7. 我升级桌面客户端后能继续使用现有订阅、覆写、托盘、系统代理、TUN 和更新流程，也能安全退回旧版本。
+## 设计约束
 
-## 3. 代码归属
+- 立即模式：一帧可能执行两次，回调内只改状态，不执行幂等性未保证的副作用。
+- 主题：`PaletteSpec::resolve_with_custom` 与 `network_colors()` 映射到 CPUI `Theme`；支持跟随系统 / 浅色 / 深色、调色板、缩放与减少动效。
+- 响应式：可用宽度 < 780 或移动平台切换为底部四主入口（首页 / 代理 / 配置 / 设置），次级页面（连接 / 规则 / 日志）从页面顶部返回或首页快捷入口进入。
+- 数据订阅：连接/流量/内存/日志流按 generation 校验，断开或切换内核后旧流自动失效。
 
-| 边界 | 唯一职责 | 迁移办法 |
-| --- | --- | --- |
-| [rclash_core](../../crates/rclash_core/src) | 模型、CoreBackend、能力、偏好和配置格式、国际化、主题算法 | 保留契约。宿主注入 AppPaths，移动端不走桌面目录回退 |
-| rclash_state（新增） | 当前会话、用户操作、请求结果、页面数据与订阅策略 | 从 AppStore 按功能提取。依赖 Rust 模型与服务接口，不引入 GPUI、Rune 或宿主对象 |
-| [rclash_backend](../../crates/rclash_backend/src) | 端点通信、订阅、配置处理、数据节流和内核适配 | 按目标隔离桌面模块及依赖。进程、系统代理、提权、更新和脚本运行器只供桌面使用 |
-| rclash_rune（新增） | 共用页面、组件、布局、导航和事件绑定 | 一个应用库加薄入口。先在库内共享组件，保留品牌资产和设计令牌，避免五份页面 |
-| 桌面宿主 | 窗口、托盘、开机启动、更新和 Managed Core 生命周期 | 逐项剥离 GPUI 类型，复用现有 service、script runner 和打包脚本 |
-| Android / iOS 宿主 | 授权、系统隧道、原生通知、密钥存储、跨进程通信 | Android 由 VpnService 托管内核，iOS 由 Packet Tunnel Extension 托管。宿主只转换平台事件和执行系统操作 |
-| [rclash_app](../../crates/rclash_app)（过渡期） | 现有 GPUI 窗口与渲染 | 每迁完一项业务就改为调用共享实现。最后一个桌面平台切换并通过回退验收后移除 |
+## 验证与发布
 
-参考 Rplayer 的 Rune 锁定版本 `4434ae9`、移动入口和目标依赖配置，保持独立构建，不要求本机存在 Rplayer 仓库。新增 crate 以实际共用边界为准。平台条件编译集中在入口、宿主及目标依赖声明中。
-
-## 4. 共享行为契约
-
-### 会话、操作和能力
-
-- 页面提交用户意图。共享状态层决定操作能否执行，异步执行后只接纳当前会话的结果，组件从状态读取数据。托盘和通知操作复用同一个命令处理逻辑。
-- CoreBackend 继续负责查询、操作和数据流。宿主单独负责启动、停止、权限、恢复和读取实际接管状态。切换查看的远程端点不得隐式启停本机隧道。
-- [BackendCapabilities](../../crates/rclash_core/src/capabilities.rs) 约束端点操作，宿主能力约束本机动作。需要双方支持的命令取交集，界面和执行入口共用同一判断。区分平台不支持、尚未授权、正在处理和执行失败。
-- 选节点时区分待确认和已生效的选择。成功后持久化并按需刷新出口，失败后重新同步。处理连续选节点和旧端点迟到响应，禁止旧结果覆盖新会话。与目前先保存选择的差异单独提交并记录。
-- 窗口关闭或移动 UI 挂起时释放页面订阅，保留必要的托盘速率或系统通知。恢复时先取宿主状态与快照，再按页面重新订阅。UI 销毁不触发 VPN 停止。
-
-### 配置和数据
-
-- 保持现有偏好、Profile 索引、YAML 和 Active Profile 标识兼容。复用 ProfileStore、YAML Merge 和 ConfigValidator，平台提供路径、运行参数与实际校验方式。校验或应用失败时保留上次可用配置及选择，不覆盖原始 Profile。
-- 移动端遇到启用的 JS Override 时阻止该配置激活，标明不支持的项并允许用户显式处理。不得静默跳过覆写或把桌面脚本直接放入 VPN 进程。
-- 移动端只向服务或扩展提供运行所需数据。凭据由平台安全存储保护，共享容器中限制访问并原子更新。日志、测试记录和通知不得泄露订阅地址、令牌或完整配置。
-
-### 界面与适配
-
-| 功能 | 宽屏 | 窄屏 |
-| --- | --- | --- |
-| 概览、代理、配置、设置 | 侧栏与多列内容 | 首页、节点、配置、设置四个主入口 |
-| 连接、规则、日志 | 独立页面与表格 | 分别从首页、配置、设置进入列表和详情 |
-| 系统控制 | 按能力显示系统代理、TUN、托盘和内核管理 | 按能力显示本机 VPN、授权及恢复状态 |
-
-同一页面保留一个数据源和操作入口。按可用宽度替换导航与表格的呈现方式，兼容手机横屏、平板分屏、桌面窄窗、触控、键盘、系统字体缩放和安全区。遵循现有主题、国际化和减弱动效偏好。
-
-## 5. 验收边界
-
-1. **共享业务**　用同一组模拟 CoreBackend 响应和临时数据目录回放操作，比较可见状态、持久化结果和调用次数。用现有 [UI 场景](../../crates/rclash_app/tests/ui_seams) 对照旧版行为，迁移后保留与框架无关的场景。
-2. **后端契约**　复用 [集成场景](../../crates/rclash_backend/tests/integration) 覆盖传输、订阅、覆写回退、流量与连接。对相同输入区分内核语义差异与平台差异。
-3. **界面**　同一数据集分别走窄屏、分屏和宽屏，核对操作、焦点、返回路径和状态保留。用同机同负载比较长列表、前台刷新、后台内存和 CPU。
-4. **宿主**　区分构建成功、安装启动、真机接管、恢复及可分发。远程控制成功或模拟器展示页面仅能覆盖相应场景。设备不足时保留未验证项。
-
-## 6. 范围和风险
-
-首轮聚焦五个原生平台。Web 管理面板、跨设备同步、移动端任意下载内核、移动脚本沙箱、独立跨项目组件库均暂缓。统一代码不要求设备间共享用户数据。
-
-[锁定的 Concord](../../scripts/release-core.py) 提供 [Android 嵌入接口](https://github.com/concord-net/concord/blob/0b9ec3d6200428f03647bda4de7a534878021aa7/.agents/embedding.md)，iOS 的 packetFlow 对接、扩展资源预算和签名需要先验证。遇阻时保留共用 UI 与远程控制，单独记录内核取舍。分发前核对 Concord GPL、Rplayer AGPL 代码复用权属、商店规则与签名条件。
-
-各桌面系统独立切换。试验包使用隔离数据，保留旧版安装包及可恢复的数据副本。遵守 [项目运行约定](../../AGENTS.md)，旧代理在线时完成准备，不让两套宿主同时接管系统流量。发生回归时按平台恢复旧版，确认进程和代理端口连通。
+- `cargo fmt -p <包名>` 按包格式化，避免触及已删除的 vendor 目录。
+- 桌面打包脚本和 CI 已更名为 `rclash-app-cpui` / `rclash-cpui` / `Rclash-CPUI`；发布脚本输出名称同步更新。
+- 待完成项：在内嵌内核上游提供库入口后接通 `rclash_service::embedded`；移动端原生 VPN 宿主、签名与商店配置。

@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist/macos"
-APP_BUNDLE="${DIST_DIR}/Rclash.app"
+APP_BUNDLE="${DIST_DIR}/Rclash-CPUI.app"
 DRY_RUN=false
 INSTALL=false
 NO_DMG=false
@@ -48,7 +48,7 @@ fi
 echo "[Rclash macOS] Root: ${ROOT_DIR} (profile: ${CARGO_PROFILE})"
 if [[ "$DRY_RUN" == "false" ]]; then
   cargo build --locked --profile "${CARGO_PROFILE}" --manifest-path "${ROOT_DIR}/Cargo.toml" \
-    -p rclash_app -p rclash_script_runner -p rclash_service
+    -p rclash-app-cpui -p rclash_script_runner -p rclash_service
 fi
 
 rm -rf "${APP_BUNDLE}"
@@ -89,7 +89,7 @@ elif [[ -f "${FALLBACK_ICNS}" ]]; then
 fi
 
 if [[ "$DRY_RUN" == "false" ]]; then
-  for bin in rclash_app rclash_script_runner rclash_service; do
+  for bin in rclash-cpui rclash_script_runner rclash_service; do
     src="${ROOT_DIR}/target/${CARGO_PROFILE}/${bin}"
     dst="${APP_BUNDLE}/Contents/MacOS/${bin}"
     if [[ "$CARGO_PROFILE" == "release-local" ]]; then
@@ -111,31 +111,31 @@ if [[ "$DRY_RUN" == "false" ]]; then
   codesign --force --deep --sign - "${APP_BUNDLE}"
   echo "[Rclash macOS] Ad-hoc signed ${APP_BUNDLE}"
   if [[ "$INSTALL" == "false" || "$NO_DMG" == "false" ]]; then
-    ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${DIST_DIR}/Rclash-macos.zip"
+    ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${DIST_DIR}/Rclash-CPUI-macos.zip"
   fi
 fi
 
 if [[ "$DRY_RUN" == "false" && "$NO_DMG" == "false" ]] && command -v hdiutil >/dev/null 2>&1; then
-  hdiutil create -volname "Rclash" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DIST_DIR}/Rclash-macos.dmg"
+  hdiutil create -volname "Rclash-CPUI" -srcfolder "${APP_BUNDLE}" -ov -format UDZO "${DIST_DIR}/Rclash-CPUI-macos.dmg"
 fi
 
 if [[ "$DRY_RUN" == "false" && "$INSTALL" == "true" ]]; then
-  TARGET_APP="/Applications/Rclash.app"
-  PREFS_FILE="${HOME}/Library/Application Support/Rclash/preferences.toml"
+  TARGET_APP="/Applications/Rclash-CPUI.app"
+  PREFS_FILE="${HOME}/Library/Application Support/Rclash-CPUI/preferences.toml"
   ACTIVE_PORT=""
-  if [[ -r "$PREFS_FILE" ]] && pgrep -x rclash_app >/dev/null && grep -q '^managed_mode_enabled = true$' "$PREFS_FILE"; then
+  if [[ -r "$PREFS_FILE" ]] && pgrep -x rclash-cpui >/dev/null && grep -q '^managed_mode_enabled = true$' "$PREFS_FILE"; then
     port="$(awk '$1 == "managed_mixed_port" {print $3; exit}' "$PREFS_FILE")"
     if [[ "$port" =~ ^[0-9]+$ ]] && nc -z -w 1 127.0.0.1 "$port" 2>/dev/null; then
       ACTIVE_PORT="$port"
     fi
   fi
-  osascript -e 'quit app "Rclash"' 2>/dev/null || true
+  osascript -e 'quit app "Rclash-CPUI"' 2>/dev/null || true
   for _ in $(seq 1 10); do
-    pgrep -x rclash_app >/dev/null 2>&1 || break
+    pgrep -x rclash-cpui >/dev/null 2>&1 || break
     sleep 0.2
   done
-  if pgrep -x rclash_app >/dev/null 2>&1; then
-    pkill -x rclash_app 2>/dev/null || true
+  if pgrep -x rclash-cpui >/dev/null 2>&1; then
+    pkill -x rclash-cpui 2>/dev/null || true
     sleep 0.3
   fi
   rm -rf "${TARGET_APP}"
@@ -156,7 +156,7 @@ if [[ "$DRY_RUN" == "false" && "$INSTALL" == "true" ]]; then
       sleep 0.3
     done
     for attempt in $(seq 1 80); do
-      if pgrep -x rclash_app >/dev/null; then
+      if pgrep -x rclash-cpui >/dev/null; then
         if [[ -z "$ACTIVE_PORT" ]] || nc -z -w 1 127.0.0.1 "$ACTIVE_PORT" 2>/dev/null; then
           echo "[Rclash macOS] Relaunched ${TARGET_APP}${ACTIVE_PORT:+ on 127.0.0.1:$ACTIVE_PORT}"
           break

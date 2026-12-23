@@ -34,9 +34,9 @@ export RCLASH_CONCORD_FAST=1
 command -v hdiutil >/dev/null
 ./packaging/build-macos.sh --full-release
 check_source
-app=dist/macos/Rclash.app
+app=dist/macos/Rclash-CPUI.app
 codesign --verify --deep --strict "$app"
-for bin in MacOS/{rclash_app,rclash_service,rclash_script_runner} Resources/sidecar/concord; do
+for bin in MacOS/{rclash-cpui,rclash_service,rclash_script_runner} Resources/sidecar/concord; do
   lipo -verify_arch arm64 "$app/Contents/$bin"
 done
 
@@ -44,8 +44,8 @@ prefix="Rclash-$tag-macos-arm64"
 (
   cd dist/macos
   for ext in dmg zip; do
-    test -s "Rclash-macos.$ext"
-    cp "Rclash-macos.$ext" "$prefix.$ext"
+    test -s "Rclash-CPUI-macos.$ext"
+    cp "Rclash-CPUI-macos.$ext" "$prefix.$ext"
   done
   notes="$(printf '%s\n' "$RCLASH_UPDATE_PUBLIC_KEY"; shasum -a 256 "$prefix.dmg" "$prefix.zip")"
   gh release create "$tag" --repo "$repo" --draft --target "$sha" --title "Rclash $tag" \

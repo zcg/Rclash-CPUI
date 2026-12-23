@@ -1,32 +1,26 @@
 [package]
-name = "rclash_app"
+name = "rclash-app-cpui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-mark-ui = { path = "../../vendor/mark-ui", version = "=0.1.2" }
 rclash_core = { path = "../rclash_core" }
 rclash_state = { path = "../rclash_state" }
 rclash_backend = { path = "../rclash_backend" }
-gpui.workspace = true
-gpui_platform.workspace = true
-gpui-component.workspace = true
-gpui-base.workspace = true
-gpui-kit-assets.workspace = true
+cpui.workspace = true
 tokio.workspace = true
 async-channel.workspace = true
 futures.workspace = true
-image.workspace = true
-usvg.workspace = true
 percent-encoding.workspace = true
 dirs.workspace = true
 tempfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tray-icon.workspace = true
-muda.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+cpui-desktop.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"
@@ -34,10 +28,6 @@ objc2 = "0.6"
 block2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["block2", "NSLocale", "NSNotification", "NSOperation", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSButton", "NSControl", "NSResponder", "NSRunningApplication", "NSView", "NSWindow", "NSWorkspace"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-tray-icon = { version = "=0.28.0", default-features = false, features = ["ksni"] }
-muda = { version = "=0.22.2", default-features = false, features = ["snapshot"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
@@ -50,8 +40,12 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 [build-dependencies]
 embed-resource = "3"
 
-[dev-dependencies]
-rclash_service = { path = "../rclash_service" }
-gpui = { workspace = true, features = ["test-support"] }
-gpui-component = { workspace = true, features = ["test-support"] }
-gpui_platform = { workspace = true, features = ["test-support"] }
+
+[[bin]]
+name = "rclash-cpui"
+path = "src/main.rs"
+
+[lib]
+name = "rclash_app"
+crate-type = ["rlib", "cdylib", "staticlib"]
+path = "src/lib.rs"

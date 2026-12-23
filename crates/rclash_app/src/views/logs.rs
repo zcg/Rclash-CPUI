@@ -1,268 +1,89 @@
-use gpui::prelude::*;
-use gpui::*;
-use gpui_component::input::{Input, InputState};
-use rclash_core::buffers::LOG_BUFFER_CAP;
-use rclash_core::i18n::I18nStrings;
+use super::t;
+use crate::app::RclashApp;
+use cpui::Ui;
 use rclash_core::models::LogLevel;
-use std::ops::Range;
 
-use crate::platform;
-use crate::state::AppStore;
-use crate::theme::ThemeColors;
-use crate::tokens as tk;
-use crate::views::components::{
-    render_empty_state, render_page_header, render_primary_button, render_secondary_button,
-    render_segment, render_segmented,
-};
-use crate::views::{card, motion, pill, ui_rem, with_tooltip};
+fn level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Silent => "silent",
+        LogLevel::Error => "error",
+        LogLevel::Warning => "warning",
+        LogLevel::Info => "info",
+        LogLevel::Debug => "debug",
+    }
+}
 
-pub fn render_logs(
-    store_entity: &Entity<AppStore>,
-    search_input: &Entity<InputState>,
-    layout: super::PageLayout,
-    theme: &ThemeColors,
-    i18n: &'static I18nStrings,
-    cx: &App,
-) -> AnyElement {
-    let store = store_entity.read(cx);
-    let active_level = store.log_level;
-    let reduce_motion = store.preferences.reduce_motion;
-    let paused = store.log_paused();
-    let copied = store.logs_copied_feedback;
-    let log_store = store_entity.clone();
-    let total_buffered = store.log_buffer.len();
-    let count = store.visible_logs().len();
-    let theme_clone = theme.clone();
-
-    let store_pause = store_entity.clone();
-    let store_clear = store_entity.clone();
-    let store_copy = store_entity.clone();
-
-    let level_idx = match active_level {
+fn level_rank(level: LogLevel) -> u8 {
+    match level {
         LogLevel::Silent => 0,
         LogLevel::Error => 1,
         LogLevel::Warning => 2,
         LogLevel::Info => 3,
         LogLevel::Debug => 4,
-    };
+    }
+}
 
-    let stacked = layout.narrow;
-    let actions = div()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(ui_rem(tk::GAP_COMPACT))
-        .child(
-            div()
-                .font_family(platform::DEFAULT_MONO_FONT)
-                .text_size(ui_rem(tk::TEXT_SMALL))
-                .text_color(theme.text_muted)
-                .child(format!("{count} / {total_buffered} ({LOG_BUFFER_CAP})")),
-        )
-        .child(if paused {
-            with_tooltip(
-                render_primary_button(
-                    "logs-pause-btn",
-                    i18n.logs_resume,
-                    theme,
-                    move |_, _, cx| {
-                        store_pause.update(cx, |s, cx| s.toggle_log_pause(cx));
-                    },
-                ),
-                i18n.logs_resume_tip,
-                None,
-                theme.tooltip_colors(),
-            )
-            .into_any_element()
-        } else {
-            with_tooltip(
-                render_secondary_button(
-                    "logs-pause-btn",
-                    i18n.logs_pause,
-                    theme,
-                    move |_, _, cx| {
-                        store_pause.update(cx, |s, cx| s.toggle_log_pause(cx));
-                    },
-                ),
-                i18n.logs_pause_tip,
-                None,
-                theme.tooltip_colors(),
-            )
-            .into_any_element()
-        })
-        .child(if copied {
-            motion::fade_in_value(
-                div().child(render_secondary_button(
-                    "logs-copy-btn",
-                    i18n.logs_copied,
-                    theme,
-                    move |_, _, _| {},
-                )),
-                "logs-copied-anim",
-                reduce_motion,
-            )
-        } else {
-            with_tooltip(
-                render_secondary_button(
-                    "logs-copy-btn",
-                    i18n.logs_copy_redacted,
-                    theme,
-                    move |_, _, cx| {
-                        let text = store_copy.update(cx, |s, cx| {
-                            s.logs_copied_feedback = true;
-                            cx.notify();
-                            s.redacted_visible_logs()
-                        });
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    },
-                ),
-                i18n.logs_copy_redacted_tip,
-                None,
-                theme.tooltip_colors(),
-            )
-            .into_any_element()
-        })
-        .child(with_tooltip(
-            render_secondary_button("logs-clear-btn", i18n.logs_clear, theme, move |_, _, cx| {
-                store_clear.update(cx, |s, cx| s.clear_logs(cx));
-            }),
-            i18n.logs_clear_tip,
-            None,
-            theme.tooltip_colors(),
-        ));
-    div()
-        .flex_1()
-        .min_h_0()
-        .p(ui_rem(layout.pad))
-        .flex()
-        .flex_col()
-        .gap(ui_rem(tk::GAP_TOOLBAR))
-        .child(render_page_header(
-            i18n.nav_logs,
-            Some(actions.into_any_element()),
-            theme,
-        ))
-        .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(ui_rem(tk::GAP_COMPACT))
-                // Level segmented control
-                .child(
-                    render_segmented("seg-log-level", Some(level_idx), 5, reduce_motion, theme)
-                        .when(stacked, |el| el.w_full())
-                        .children(
-                            [
-                                (LogLevel::Silent, i18n.logs_level_silent),
-                                (LogLevel::Error, i18n.logs_level_error),
-                                (LogLevel::Warning, i18n.logs_level_warning),
-                                (LogLevel::Info, i18n.logs_level_info),
-                                (LogLevel::Debug, i18n.logs_level_debug),
-                            ]
-                            .into_iter()
-                            .map(|(lvl, label)| {
-                                let active = active_level == lvl;
-                                let s_c = store_entity.clone();
-                                let segment = render_segment(
-                                    format!("log-level-{}", lvl as usize),
-                                    label,
-                                    active,
-                                    theme,
-                                    move |_, _, cx| {
-                                        s_c.update(cx, |s, cx| s.set_log_level(lvl, cx));
-                                    },
-                                );
-                                layout.fit_segment(segment, label, theme)
-                            }),
-                        ),
-                )
-                .child(
-                    div()
-                        .when(!stacked, |el| el.flex_1())
-                        .min_w(ui_rem(140.0))
-                        .when(!stacked, |el| el.max_w(ui_rem(320.0)))
-                        .when(stacked, |el| el.w_full().flex_shrink_0().flex_grow(0.))
-                        .child(Input::new(search_input)),
-                ),
-        )
-        // Log stream
-        .child(
-            card(theme)
-                .debug_selector(|| "log-card".into())
-                .w_full()
-                .flex_1()
-                .min_h_0()
-                .p(ui_rem(tk::GAP_COMPACT))
-                .overflow_hidden()
-                .child(if count == 0 {
-                    render_empty_state("icons/terminal.svg", i18n.logs_empty, theme)
-                        .into_any_element()
-                } else {
-                    uniform_list(
-                        "logs-virtual-list",
-                        count,
-                        move |range: Range<usize>, _window, cx| {
-                            let entries = log_store.read(cx).visible_logs();
-                            range
-                                .take_while(|&ix| ix < entries.len())
-                                .map(|ix| {
-                                    let entry = &entries[ix];
-                                    let (l_bg, l_fg) = match entry.level {
-                                        LogLevel::Error => (
-                                            theme_clone.health_error.opacity(0.15),
-                                            theme_clone.health_error,
-                                        ),
-                                        LogLevel::Warning => (
-                                            theme_clone.health_reconnecting.opacity(0.15),
-                                            theme_clone.health_reconnecting,
-                                        ),
-                                        LogLevel::Info => {
-                                            (theme_clone.control_selection_bg(), theme_clone.accent)
-                                        }
-                                        _ => (theme_clone.control_bg(), theme_clone.text_muted),
-                                    };
-                                    div()
-                                        .when(ix == 0, |el| {
-                                            el.debug_selector(|| "log-first-row".into())
-                                        })
-                                        .w_full()
-                                        .h(ui_rem(tk::TABLE_ROW_H))
-                                        .px(ui_rem(tk::GAP_INLINE))
-                                        .border_b_1()
-                                        .border_color(theme_clone.hairline())
-                                        .flex()
-                                        .items_center()
-                                        .gap(ui_rem(tk::GAP_COMPACT))
-                                        .child(
-                                            div()
-                                                .w(ui_rem(tk::LOG_LEVEL_W))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .child(pill(
-                                                    l_bg,
-                                                    l_fg,
-                                                    entry.level.as_mihomo_str().to_uppercase(),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .font_family(platform::DEFAULT_MONO_FONT)
-                                                .text_size(ui_rem(tk::TEXT_BODY))
-                                                .text_color(theme_clone.text_primary)
-                                                .truncate()
-                                                .child(entry.payload.clone()),
-                                        )
-                                        .into_any_element()
-                                })
-                                .collect()
-                        },
-                    )
-                    .size_full()
-                    .into_any_element()
-                }),
-        )
-        .into_any_element()
+pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
+    let zh = app.is_zh();
+    let theme = ui.theme();
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.text_input(&mut app.client.logs_search)
+            .placeholder(t(zh, "Search logs...", "搜索日志..."))
+            .w_fill();
+        let options = [
+            (LogLevel::Error, level_label(LogLevel::Error)),
+            (LogLevel::Warning, level_label(LogLevel::Warning)),
+            (LogLevel::Info, level_label(LogLevel::Info)),
+            (LogLevel::Debug, level_label(LogLevel::Debug)),
+        ];
+        let mut level = app.client.logs_level;
+        if ui.select(&mut level, &options).w(110.0).changed() {
+            app.client.logs_level = level;
+        }
+        if ui
+            .button(if app.client.logs_paused {
+                t(zh, "Resume", "继续")
+            } else {
+                t(zh, "Pause", "暂停")
+            })
+            .small()
+            .clicked()
+        {
+            app.client.logs_paused = !app.client.logs_paused;
+        }
+        if ui.button(t(zh, "Clear", "清空")).small().clicked() {
+            app.client.logs.clear();
+        }
+    });
+    let min = level_rank(app.client.logs_level);
+    let query = app.client.logs_search.trim().to_lowercase();
+    let logs: Vec<_> = app
+        .client
+        .logs
+        .iter()
+        .filter(|entry| level_rank(entry.level) <= min && level_rank(entry.level) >= 1)
+        .filter(|entry| query.is_empty() || entry.payload.to_lowercase().contains(&query))
+        .cloned()
+        .collect();
+    ui.text(format!("{} {}", logs.len(), t(zh, "entries", "条")))
+        .text_sm()
+        .muted();
+    ui.scroll().w_fill().fill().stick_to_end().children(|ui| {
+        ui.column().w_fill().gap(2).children(|ui| {
+            if logs.is_empty() {
+                ui.empty(t(zh, "No log entries", "暂无日志"));
+            }
+            for entry in logs.iter().rev().take(1000) {
+                let color = match entry.level {
+                    LogLevel::Error => theme.danger,
+                    LogLevel::Warning => theme.warning,
+                    _ => theme.foreground,
+                };
+                ui.text(format!("[{}] {}", level_label(entry.level), entry.payload))
+                    .text_sm()
+                    .mono()
+                    .text_color(color);
+            }
+        });
+    });
 }

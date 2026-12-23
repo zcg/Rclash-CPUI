@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=Rclash
-Comment=Desktop proxy client built with Rust and GPUI
-Exec=rclash_app
+Name=Rclash-CPUI
+Comment=Desktop proxy client built with Rust and CPUI
+Exec=rclash-cpui
 Icon=rclash
 Terminal=false
 Categories=Network;Utility;
-StartupWMClass=rclash
+StartupWMClass=rclash-cpui

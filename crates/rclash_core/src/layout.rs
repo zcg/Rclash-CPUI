@@ -1,4 +1,4 @@
-//! Application dimensions shared by the GPUI and Rune layouts.
+//! Application dimensions shared by the CPUI desktop and mobile layouts.
 pub const WINDOW_MIN_W: f32 = 400.0;
 pub const NARROW_PAGE_W: f32 = 480.0;
 pub const NARROW_CONTENT_PAD: f32 = 16.0;

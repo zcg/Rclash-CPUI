@@ -21,9 +21,9 @@ const RENAME_RETRIES: u32 = 60;
 
 const PREFIX: &str = ".rclash-update-";
 const EXE: &str = if cfg!(windows) {
-    "rclash_app.exe"
+    "rclash-cpui.exe"
 } else {
-    "Contents/MacOS/rclash_app"
+    "Contents/MacOS/rclash-cpui"
 };
 const HELPER: &str = if cfg!(windows) {
     "helper.exe"
@@ -47,7 +47,7 @@ fn installation() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         let root = exe.ancestors().nth(EXE.split('/').count())?;
-        if root.ends_with("Rclash.app") && exe == root.join(EXE) {
+        if root.ends_with("Rclash-CPUI.app") && exe == root.join(EXE) {
             return Some(root.to_owned());
         }
         return None;
@@ -340,7 +340,7 @@ fn cleanup_windows_install(backup: &Path, version: &str) {
     use std::os::windows::process::CommandExt;
     // Match the NSIS uninstaller. Retain any extra user files in the backup.
     for file in [
-        "rclash_app.exe",
+        "rclash-cpui.exe",
         "rclash_script_runner.exe",
         "rclash_service.exe",
         "Uninstall.exe",
@@ -358,7 +358,7 @@ fn cleanup_windows_install(backup: &Path, version: &str) {
         let _ = Command::new(PathBuf::from(system).join("System32/reg.exe"))
             .args([
                 "add",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rclash",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Rclash-CPUI",
                 "/v",
                 "DisplayVersion",
                 "/d",

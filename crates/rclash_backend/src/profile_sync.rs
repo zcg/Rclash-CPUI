@@ -239,7 +239,7 @@ impl SubscriptionDownload {
             }
             SubscriptionTask::Add(name) => {
                 let Some(secrets) = self.secrets else {
-                    // Preserve the legacy desktop index format for GPUI.
+                    // Preserve the legacy desktop index format when no secret vault is available.
                     return Ok(self
                         .fetched
                         .create_profile(store, index, &name, &source, user_agent)?

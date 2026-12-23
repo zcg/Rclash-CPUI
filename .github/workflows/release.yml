@@ -46,11 +46,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
-            source: linux/Rclash-linux-x86_64
+            source: linux/Rclash-CPUI-linux-x86_64
             platform: linux-x86_64
             formats: .tar.gz .deb
           - os: windows-latest
-            source: windows/Rclash-windows-x86_64
+            source: windows/Rclash-CPUI-windows-x86_64
             platform: windows-x86_64
             formats: .zip -setup.exe
     runs-on: ${{ matrix.os }}

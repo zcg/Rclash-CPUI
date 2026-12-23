@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
 
 const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE: PCWSTR = w!("Rclash");
+const VALUE: PCWSTR = w!("Rclash-CPUI");
 
 // Serialize startup migration with Settings. An explicit toggle always wins, even
 // when the startup worker has not yet been scheduled.
@@ -95,9 +95,9 @@ fn enable() -> Result<(), String> {
 
 fn with_task<T>(action: impl FnOnce(&ITaskFolder, &BSTR, &str) -> WinResult<T>) -> WinResult<T> {
     let sid = current_sid()?;
-    let name = BSTR::from(format!("Rclash-{sid}"));
+    let name = BSTR::from(format!("Rclash-CPUI-{sid}"));
     unsafe {
-        // GPUI may already own the calling thread's apartment.
+        // The UI event loop may already own the calling thread's apartment.
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if init != RPC_E_CHANGED_MODE {
             init.ok()?;
