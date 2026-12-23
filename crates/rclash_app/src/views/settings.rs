@@ -19,15 +19,22 @@ fn section<R>(ui: &mut Ui<'_>, title: &str, f: impl FnOnce(&mut Ui<'_>) -> R) ->
 }
 
 fn field(ui: &mut Ui<'_>, label: &str, f: impl FnOnce(&mut Ui<'_>)) {
-    ui.row()
-        .w_fill()
-        .gap(16)
-        .items_center()
-        .py(4)
-        .children(|ui| {
-            ui.text(label).text_sm().muted().w(170.0);
+    if ui.available_width() < 520.0 {
+        ui.column().w_fill().gap(6).py(4).children(|ui| {
+            ui.text(label).text_sm().muted();
             f(ui);
         });
+    } else {
+        ui.row()
+            .w_fill()
+            .gap(16)
+            .items_center()
+            .py(4)
+            .children(|ui| {
+                ui.text(label).text_sm().muted().w(170.0);
+                f(ui);
+            });
+    }
 }
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
@@ -245,8 +252,9 @@ fn geodb(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .text_sm()
         .muted();
         let statuses = app.client.geodb_statuses.clone();
+        let geodb_columns = if ui.available_width() < 520.0 { 1 } else { 2 };
         ui.column().w_fill().gap(10).children(|ui| {
-            for chunk in statuses.chunks(2) {
+            for chunk in statuses.chunks(geodb_columns) {
                 ui.row().w_fill().gap(12).children(|ui| {
                     for asset in chunk {
                         ui.row()
@@ -299,34 +307,38 @@ fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         ))
         .text_sm()
         .muted();
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.text(t(zh, "Service status", "服务状态"))
-                .text_sm()
-                .muted()
-                .w(170.0);
-            if app.client.service_running {
-                ui.badge(t(zh, "Installed", "已安装")).success();
-            } else {
-                ui.badge(t(zh, "Not installed", "未安装"));
-            }
-            ui.spacer();
-            if ui
-                .button(t(zh, "Install service", "安装服务"))
-                .primary()
-                .loading(app.client.service_busy)
-                .clicked()
-            {
-                app.client.install_service();
-            }
-            if ui
-                .button(t(zh, "Uninstall", "卸载服务"))
-                .outline()
-                .disabled(app.client.service_busy)
-                .clicked()
-            {
-                app.client.uninstall_service();
-            }
-        });
+        ui.row()
+            .w_fill()
+            .gap(12)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                ui.text(t(zh, "Service status", "服务状态"))
+                    .text_sm()
+                    .muted();
+                if app.client.service_running {
+                    ui.badge(t(zh, "Installed", "已安装")).success();
+                } else {
+                    ui.badge(t(zh, "Not installed", "未安装"));
+                }
+                ui.spacer();
+                if ui
+                    .button(t(zh, "Install service", "安装服务"))
+                    .primary()
+                    .loading(app.client.service_busy)
+                    .clicked()
+                {
+                    app.client.install_service();
+                }
+                if ui
+                    .button(t(zh, "Uninstall", "卸载服务"))
+                    .outline()
+                    .disabled(app.client.service_busy)
+                    .clicked()
+                {
+                    app.client.uninstall_service();
+                }
+            });
     });
 }
 

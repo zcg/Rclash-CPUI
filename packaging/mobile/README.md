@@ -21,6 +21,7 @@ cd packaging/mobile/android
 - 应用数据目录默认使用 Android `internal_data_path()`（可用环境变量 `RCLASH_CPUI_DATA_DIR` 覆盖）。
 - 首次启动默认打开「配置 → 端点」页，填入远程 Clash 兼容控制器地址即可使用。
 - 发布签名：在 `packaging/mobile/android/keystore.properties` 配置 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`（不要提交该文件）。
+- 已在本机 MuMu 模拟器（x86_64）安装并启动 `app-debug.apk` 验证：首页、配置页、设置页与底部导航显示正常。debug 包在模拟器上偏慢属正常现象，体验请使用 `assembleRelease` 构建。
 
 ## iOS
 

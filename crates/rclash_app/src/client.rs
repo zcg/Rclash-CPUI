@@ -725,6 +725,8 @@ impl Client {
         self.service_probes = ServiceProbeEntry::defaults();
         self.spawn_snapshot(generation, backend.clone());
         self.spawn_telemetry(generation, backend);
+        self.refresh_exit_ip();
+        self.probe_service_statuses(None);
     }
 
     fn spawn_snapshot(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
