@@ -642,7 +642,17 @@ impl Client {
             if let Some(old) = previous_managed {
                 managed::stop(&old).await;
             }
-            let result = managed::start(&paths, &index, &profile, &prefs).await;
+            let result = match tokio::time::timeout(
+                Duration::from_secs(45),
+                managed::start(&paths, &index, &profile, &prefs),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(rclash_core::CoreError::Transport(
+                    "Timed out starting the managed core".into(),
+                )),
+            };
             match result {
                 Ok(managed) => {
                     let backend = Arc::clone(&managed) as Arc<dyn CoreBackend>;
@@ -679,10 +689,12 @@ impl Client {
     }
 
     pub fn stop_managed(&mut self) {
+        self.generation += 1;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
             self.health = Health::ManagedStopping;
-            self.generation += 1;
+            self.backend = None;
+            let generation = self.generation;
             let tx = self.tx.clone();
             let waker = self.waker.clone();
             let runtime = self.runtime_handle.clone();
@@ -692,13 +704,16 @@ impl Client {
                     &tx,
                     &waker,
                     Event::Connect {
-                        generation: 0,
+                        generation,
                         backend: None,
                         managed: None,
                         error: None,
                     },
                 );
             });
+            self.prefs.managed_mode_enabled = false;
+            self.save_prefs();
+            return;
         }
         self.backend = None;
         self.health = Health::Disconnected;
@@ -868,6 +883,7 @@ impl Client {
                 }
                 Event::TunRestart { error } => {
                     self.tun_busy = false;
+                    self.health = Health::Disconnected;
                     match error {
                         Some(err) => self.last_error = Some(err),
                         None => self.start_managed(),
@@ -944,7 +960,7 @@ impl Client {
                             self.managed = Some(managed);
                         }
                         self.attach_backend(generation, backend);
-                    } else if generation == 0 {
+                    } else if generation == self.generation && self.backend.is_none() {
                         self.health = Health::Disconnected;
                     }
                 }
@@ -1897,17 +1913,30 @@ impl Client {
             "TUN disabled; restarting core...".into()
         });
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let Some(managed) = self.managed.take() {
-            self.health = Health::ManagedStopping;
-            self.generation += 1;
-            self.backend = None;
-            self.tun_busy = true;
-            let tx = self.tx.clone();
-            let waker = self.waker.clone();
-            self.runtime_handle.spawn(async move {
-                managed::stop(&managed).await;
-                emit(&tx, &waker, Event::TunRestart { error: None });
-            });
+        {
+            if matches!(self.health, Health::ManagedStarting) {
+                self.prefs.tun_enabled = !enabled;
+                self.save_prefs();
+                self.last_error = Some("Core is still starting; try again once connected.".into());
+                return;
+            }
+            if let Some(managed) = self.managed.take() {
+                self.health = Health::ManagedStopping;
+                self.generation += 1;
+                self.backend = None;
+                self.tun_busy = true;
+                let tx = self.tx.clone();
+                let waker = self.waker.clone();
+                self.runtime_handle.spawn(async move {
+                    managed::stop(&managed).await;
+                    emit(&tx, &waker, Event::TunRestart { error: None });
+                });
+            } else {
+                self.prefs.tun_enabled = !enabled;
+                self.save_prefs();
+                self.last_error =
+                    Some("TUN requires the managed core. Start the managed core first.".into());
+            }
         }
     }
 
