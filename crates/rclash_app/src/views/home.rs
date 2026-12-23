@@ -190,23 +190,23 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 if changed && enabled && current != app.client.config.mode {
                     app.client.set_routing_mode(current);
                 }
-                let can_sys = is_desktop()
-                    && app.client.capabilities.can_control_sysproxy
-                    && app.client.backend.is_some();
-                let mut sys = app.client.prefs.sysproxy_enabled;
-                ui.switch(&mut sys, t(zh, "System proxy", "系统代理"))
-                    .disabled(!can_sys || app.client.sysproxy_busy);
-                if sys != app.client.prefs.sysproxy_enabled {
-                    app.client.toggle_system_proxy();
-                }
-                let can_tun = is_desktop()
-                    && app.client.capabilities.can_control_tun
-                    && app.client.backend.is_some();
-                let mut tun = app.client.prefs.tun_enabled;
-                ui.switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
-                    .disabled(!can_tun || app.client.tun_busy);
-                if tun != app.client.prefs.tun_enabled {
-                    app.client.toggle_tun();
+                if is_desktop() {
+                    let can_sys = app.client.capabilities.can_control_sysproxy
+                        && app.client.backend.is_some();
+                    let mut sys = app.client.prefs.sysproxy_enabled;
+                    ui.switch(&mut sys, t(zh, "System proxy", "系统代理"))
+                        .disabled(!can_sys || app.client.sysproxy_busy);
+                    if sys != app.client.prefs.sysproxy_enabled {
+                        app.client.toggle_system_proxy();
+                    }
+                    let can_tun =
+                        app.client.capabilities.can_control_tun && app.client.backend.is_some();
+                    let mut tun = app.client.prefs.tun_enabled;
+                    ui.switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
+                        .disabled(!can_tun || app.client.tun_busy);
+                    if tun != app.client.prefs.tun_enabled {
+                        app.client.toggle_tun();
+                    }
                 }
             });
     });

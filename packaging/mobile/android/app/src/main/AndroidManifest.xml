@@ -3,6 +3,7 @@
 
     <application
         android:label="Rclash-CPUI"
+        android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="false">
 
         <!-- CPUI's own activity: the plain NativeActivity gets keys but no composed text. -->
