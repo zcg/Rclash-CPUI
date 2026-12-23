@@ -358,6 +358,7 @@ pub struct Client {
     pub total_down: u64,
     pub lightweight: bool,
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     exit_task: Option<tokio::task::JoinHandle<()>>,
     last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -489,6 +490,7 @@ impl Client {
             total_down: 0,
             lightweight: false,
             telemetry_task: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             exit_task: None,
             last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1131,6 +1133,11 @@ impl Client {
                     }
                 }
                 Event::Profiles { index, message } => {
+                    if self.notice.as_deref().is_some_and(|n| {
+                        n.starts_with("Downloading ") || n.starts_with("Refreshing ")
+                    }) {
+                        self.notice = None;
+                    }
                     match index {
                         Ok(index) => {
                             self.profile_index = index;

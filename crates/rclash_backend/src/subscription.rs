@@ -6,6 +6,7 @@ use hyper::client::conn::http1;
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use rclash_core::config::{ProfileIndex, SubscriptionProxyMode};
 use rclash_core::models::{Profile, ProfileKind, SubscriptionUserinfo};
 use rclash_core::CoreError;
@@ -59,7 +60,12 @@ fn failure(stage: &str, error: &(dyn std::error::Error + 'static)) -> CoreError 
                 .raw_os_error()
                 .map(|value| format!(" (OS {value})"))
                 .unwrap_or_default();
-            let message = format!("{stage}: {:?}{code}", io.kind());
+            let detail = io.to_string();
+            let message = if detail.is_empty() || detail == format!("{:?}", io.kind()) {
+                format!("{stage}: {:?}{code}", io.kind())
+            } else {
+                format!("{stage}: {detail}{code}")
+            };
             return match io.kind() {
                 std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::TimedOut => {
                     CoreError::InterruptedDownload(message)
@@ -220,6 +226,87 @@ pub async fn probe_url_via_proxy(
         .unwrap_or(ProxyProbeOutcome::Failed)
 }
 
+/// Queries JSON DNS-over-HTTPS against verified endpoints (`1.1.1.1/dns-query`
+/// with `application/dns-json` and `dns.alidns.com/resolve`).
+async fn doh_resolve(host: &str, port: u16) -> Vec<std::net::SocketAddr> {
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let encoded = utf8_percent_encode(host, NON_ALPHANUMERIC).to_string();
+    for (url, socket) in [
+        (
+            format!("https://1.1.1.1/dns-query?name={encoded}&type=A"),
+            "1.1.1.1:443",
+        ),
+        (
+            format!("https://dns.alidns.com/resolve?name={encoded}&type=A"),
+            "223.5.5.5:443",
+        ),
+    ] {
+        if let Ok(Ok(Some(ips))) =
+            tokio::time::timeout(Duration::from_secs(8), doh_query(&url, socket)).await
+        {
+            let filtered: Vec<std::net::SocketAddr> = ips
+                .into_iter()
+                .map(|ip| std::net::SocketAddr::new(ip, port))
+                .collect();
+            if !filtered.is_empty() {
+                return filtered;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Performs one DNS-over-HTTPS request over a direct IP connection so it never
+/// depends on `get_response` (avoids recursion and system DNS).
+async fn doh_query(url: &str, socket: &str) -> Result<Option<Vec<std::net::IpAddr>>, CoreError> {
+    let parsed = parse_url(url)?;
+    let stream = TcpStream::connect(socket)
+        .await
+        .map_err(|e| failure("DoH TCP", &e))?;
+    let (mut sender, target) = handshake(&parsed, stream, false).await?;
+    let response = sender
+        .send_request(build_request(
+            Method::GET,
+            &target,
+            &parsed,
+            "clash.meta/Rclash",
+        )?)
+        .await
+        .map_err(|e| failure("DoH HTTP", &e))?;
+    if response.status().as_u16() != 200 {
+        return Ok(None);
+    }
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(frame) = timeout(STALL_TIMEOUT, body.frame())
+        .await
+        .map_err(|_| CoreError::Transport("DoH body stalled".into()))?
+    {
+        let frame = frame.map_err(|e| failure("DoH body", &e))?;
+        if let Some(data) = frame.data_ref() {
+            bytes.extend_from_slice(data);
+        }
+    }
+    Ok(parse_doh_json(&bytes))
+}
+
+fn parse_doh_json(body: &[u8]) -> Option<Vec<std::net::IpAddr>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if value.get("Status")?.as_u64()? != 0 {
+        return None;
+    }
+    let answers = value.get("Answer")?.as_array()?;
+    Some(
+        answers
+            .iter()
+            .filter(|a| a.get("type").and_then(|t| t.as_u64()) == Some(1))
+            .filter_map(|a| a.get("data")?.as_str()?.parse().ok())
+            .collect(),
+    )
+}
+
 /// Sends a GET and returns once the response headers arrive, or fails after `STALL_TIMEOUT`.
 pub(crate) async fn get_response(
     url: &str,
@@ -234,10 +321,20 @@ pub(crate) async fn get_response(
                 .await
                 .map_err(|e| failure("Proxy TCP", &e))?,
             None => {
-                let addresses = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-                    .await
-                    .map_err(|err| failure("DNS", &err))?
-                    .collect::<Vec<_>>();
+                let resolved = tokio::net::lookup_host((parsed.host.as_str(), parsed.port)).await;
+                let mut addresses: Vec<std::net::SocketAddr> = match resolved {
+                    Ok(iter) => iter.collect(),
+                    Err(_) => Vec::new(),
+                };
+                if addresses.is_empty() {
+                    addresses = doh_resolve(&parsed.host, parsed.port).await;
+                }
+                if addresses.is_empty() {
+                    return Err(CoreError::Transport(format!(
+                        "DNS lookup failed for {}",
+                        parsed.host
+                    )));
+                }
                 TcpStream::connect(addresses.as_slice())
                     .await
                     .map_err(|err| failure("TCP", &err))?
@@ -352,10 +449,11 @@ pub async fn fetch_url(
             | (FetchRoute::ViaProxy, SubscriptionProxyMode::Direct) => continue,
             (FetchRoute::Direct, _) => None,
             (FetchRoute::ViaProxy, _) if proxy.is_some() => proxy,
-            _ => {
-                failures.push("ViaProxy: no local HTTP proxy port".to_owned());
+            (FetchRoute::ViaProxy, SubscriptionProxyMode::ViaProxy) => {
+                failures.push("ViaProxy: no proxy address available".to_owned());
                 break;
             }
+            (FetchRoute::ViaProxy, _) => break,
         };
         loop {
             let attempt = fetch_following_redirects(url, ua, address, route);
@@ -738,5 +836,12 @@ mod tests {
         .await;
         let _ = server.await;
         assert!(matches!(out, ProxyProbeOutcome::Ok(ms) if ms >= 1));
+    }
+
+    #[tokio::test]
+    async fn doh_fallback_resolves_real_domain() {
+        let addrs = doh_resolve("dns.alidns.com", 443).await;
+        assert!(!addrs.is_empty(), "DoH fallback must return IPs");
+        assert!(addrs.iter().all(|a| a.port() == 443));
     }
 }
