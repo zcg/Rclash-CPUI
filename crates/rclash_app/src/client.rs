@@ -615,13 +615,13 @@ impl Client {
     fn spawn_telemetry(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        let mut traffic = backend.subscribe_traffic().fuse();
-        let mut memory = backend.subscribe_memory().fuse();
-        let mut connections = backend.subscribe_connections().fuse();
-        let mut logs = backend.subscribe_logs(LogLevel::Debug).fuse();
-        let mut ticker = tokio::time::interval(Duration::from_secs(2));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         self.runtime_handle.spawn(async move {
+            let mut traffic = backend.subscribe_traffic().fuse();
+            let mut memory = backend.subscribe_memory().fuse();
+            let mut connections = backend.subscribe_connections().fuse();
+            let mut logs = backend.subscribe_logs(LogLevel::Debug).fuse();
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let (mut to, mut mo, mut co, mut lo) = (true, true, true, true);
             while to || mo || co || lo {
                 tokio::select! {
@@ -645,7 +645,9 @@ impl Client {
                         Some(Err(_)) => {}
                         None => lo = false,
                     },
-                    _ = ticker.tick() => {}
+                    _ = ticker.tick() => {
+                        emit(&tx, &waker, Event::Action { message: None, error: None, refresh: true });
+                    }
                 }
             }
         });

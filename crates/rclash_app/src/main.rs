@@ -7,18 +7,6 @@ use rclash_core::config::{AppPaths, Preferences};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn main() -> Result<(), cpui::Error> {
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|a| a == "--update-helper")
-    {
-        if let Err(err) = rclash_app::updater::run_helper() {
-            rclash_app::updater::log_event("helper", format!("fatal error: {err}"));
-            eprintln!("Updater: {err}");
-            std::process::exit(1);
-        }
-        return Ok(());
-    }
-
     let paths = AppPaths::resolve();
     if std::env::args().any(|a| a == "--import-verge") {
         let Some(src) = rclash_backend::ClashVergeImporter::detect_source_dir() else {

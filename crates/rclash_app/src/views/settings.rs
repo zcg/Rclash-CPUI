@@ -281,22 +281,6 @@ fn general(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if app.client.prefs.tray_enabled != before {
                 app.client.save_prefs();
             }
-            let before = app.client.prefs.auto_update;
-            ui.switch(
-                &mut app.client.prefs.auto_update,
-                t(zh, "Automatic updates", "自动更新"),
-            );
-            if app.client.prefs.auto_update != before {
-                app.client.save_prefs();
-            }
-            let before = app.client.prefs.beta_updates;
-            ui.switch(
-                &mut app.client.prefs.beta_updates,
-                t(zh, "Beta updates", "接收测试版更新"),
-            );
-            if app.client.prefs.beta_updates != before {
-                app.client.save_prefs();
-            }
         } else {
             ui.text(t(
                 zh,

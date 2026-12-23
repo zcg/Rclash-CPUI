@@ -1,5 +1,3 @@
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-pub mod app_update;
 pub mod client;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod core_supervisor;

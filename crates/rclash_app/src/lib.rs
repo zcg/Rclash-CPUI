@@ -9,8 +9,6 @@ pub mod client;
 pub mod managed;
 pub mod platform;
 pub mod theme;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-pub mod updater;
 pub mod views;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
