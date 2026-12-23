@@ -167,6 +167,9 @@ pub enum Event {
         error: Option<String>,
         running: bool,
     },
+    TunRestart {
+        error: Option<String>,
+    },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
@@ -782,6 +785,13 @@ impl Client {
                 Event::ServiceProbe { id, status } => {
                     if let Some(entry) = self.service_probes.iter_mut().find(|p| p.id == id) {
                         entry.status = status;
+                    }
+                }
+                Event::TunRestart { error } => {
+                    self.tun_busy = false;
+                    match error {
+                        Some(err) => self.last_error = Some(err),
+                        None => self.start_managed(),
                     }
                 }
                 Event::ServiceStatus { running } => {
@@ -1794,9 +1804,17 @@ impl Client {
             "TUN disabled; restarting core...".into()
         });
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.managed.is_some() {
-            self.stop_managed();
-            self.start_managed();
+        if let Some(managed) = self.managed.take() {
+            self.health = Health::ManagedStopping;
+            self.generation += 1;
+            self.backend = None;
+            self.tun_busy = true;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            self.runtime_handle.spawn(async move {
+                managed::stop(&managed).await;
+                emit(&tx, &waker, Event::TunRestart { error: None });
+            });
         }
     }
 
