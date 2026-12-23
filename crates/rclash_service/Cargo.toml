@@ -5,6 +5,13 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Issue #14: opt-in in-process Rust kernel hosting. Default builds are unchanged.
+embedded-meow = []
+embedded-clash-rs = []
+embedded-concord = []
+
 [dependencies]
 rclash_core = { path = "../rclash_core" }
 tokio = { workspace = true, features = ["process"] }

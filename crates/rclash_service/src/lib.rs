@@ -1,8 +1,12 @@
+pub mod embedded;
 pub mod installer;
 pub mod ipc;
 pub mod recovery;
 pub mod security;
 
+pub use embedded::{
+    available_engines, launch, EmbeddedEngine, EmbeddedError, EmbeddedHandle, EmbeddedLaunch,
+};
 #[cfg(windows)]
 pub use installer::windows_manage::{
     install_windows_service, sync_windows_core_binary, uninstall_windows_service,
