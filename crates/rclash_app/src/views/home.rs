@@ -391,7 +391,7 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
             return;
         }
         let avail = ui.available_width();
-        let columns = (((avail + 10.0) / 300.0).floor() as usize).clamp(1, 4);
+        let columns = (((avail + 10.0) / 240.0).floor() as usize).clamp(1, 5);
         for chunk in names.chunks(columns) {
             ui.row().w_fill().gap(10).children(|ui| {
                 for name in chunk {
