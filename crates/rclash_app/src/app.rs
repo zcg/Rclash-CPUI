@@ -208,6 +208,7 @@ impl RclashApp {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn show_main(&mut self, app: &mut AppControl<'_>) {
+        self.client.exit_lightweight();
         if app.windows().contains(&Window::MAIN) {
             app.show_window(Window::MAIN);
             app.focus_window(Window::MAIN);
@@ -323,6 +324,7 @@ impl App for RclashApp {
     fn close_requested(&mut self, _window: Window) -> bool {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.tray.is_some() {
+            self.client.enter_lightweight();
             crate::platform::reclaim_memory();
             return true;
         }

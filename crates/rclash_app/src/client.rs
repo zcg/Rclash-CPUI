@@ -336,6 +336,8 @@ pub struct Client {
     pub started_at: Instant,
     pub total_up: u64,
     pub total_down: u64,
+    pub lightweight: bool,
+    telemetry_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -459,6 +461,8 @@ impl Client {
             started_at: Instant::now(),
             total_up: 0,
             total_down: 0,
+            lightweight: false,
+            telemetry_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -730,10 +734,13 @@ impl Client {
         self.spawn_snapshot(generation, backend);
     }
 
-    fn spawn_telemetry(&self, generation: u64, backend: Arc<dyn CoreBackend>) {
+    fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        if let Some(task) = self.telemetry_task.take() {
+            task.abort();
+        }
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
+        self.telemetry_task = Some(self.runtime_handle.spawn(async move {
             let mut traffic = backend.subscribe_traffic().fuse();
             let mut memory = backend.subscribe_memory().fuse();
             let mut connections = backend.subscribe_connections().fuse();
@@ -768,7 +775,51 @@ impl Client {
                     }
                 }
             }
-        });
+        }));
+    }
+
+    pub fn enter_lightweight(&mut self) {
+        if self.lightweight {
+            return;
+        }
+        self.lightweight = true;
+        if let Some(task) = self.telemetry_task.take() {
+            task.abort();
+        }
+        self.connections.clear();
+        self.connection_rows.clear();
+        self.connection_rows.shrink_to_fit();
+        self.logs.clear();
+        self.logs.shrink_to_fit();
+        self.traffic.clear();
+        self.traffic.shrink_to_fit();
+        self.delays.clear();
+        self.testing_groups.clear();
+        self.testing_nodes.clear();
+        self.preview = None;
+        self.preview_open = false;
+        self.rules = RuleSnapshot::default();
+        self.rule_providers.clear();
+        self.proxy_providers.clear();
+        self.conn_search.clear();
+        self.logs_search.clear();
+        self.rules_search.clear();
+        self.proxies_search.clear();
+        self.conn_selected = None;
+    }
+
+    pub fn exit_lightweight(&mut self) {
+        if !self.lightweight {
+            return;
+        }
+        self.lightweight = false;
+        if let Some(backend) = self.backend.clone() {
+            let generation = self.generation;
+            self.spawn_snapshot(generation, backend.clone());
+            self.spawn_telemetry(generation, backend);
+            self.refresh_exit_ip();
+            self.probe_service_statuses(None);
+        }
     }
 
     pub fn drain_events(&mut self) {
@@ -887,7 +938,7 @@ impl Client {
                     if let Some(err) = error {
                         self.last_error = Some(err);
                     }
-                    if refresh {
+                    if refresh && !self.lightweight {
                         self.refresh();
                     }
                 }
