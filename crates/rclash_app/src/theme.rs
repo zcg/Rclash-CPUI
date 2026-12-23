@@ -25,18 +25,19 @@ pub fn cpui_theme(
     theme.border = color(spec.border);
     theme.border_strong = color(spec.accent);
     theme.accent = color(spec.accent);
-    theme.accent_hover = color(spec.accent).mix(Color::hex(0xffffff), 0.08);
-    theme.accent_active = color(spec.accent).mix(Color::hex(0x000000), 0.08);
+    theme.accent_hover = color(spec.accent).mix(Color::hex(0xffffff), 0.16);
+    theme.accent_active = color(spec.accent).mix(Color::hex(0x000000), 0.18);
     theme.accent_foreground = Color::hex(0xffffff);
     theme.secondary = color(spec.card_bg());
     theme.secondary_foreground = color(spec.text_primary);
+    theme.shadow = Color::hex(0x000000).alpha(if dark { 0.35 } else { 0.10 });
     theme.danger = color(net.delay_slow);
     theme.success = color(net.delay_fast);
     theme.warning = color(net.delay_medium);
     theme.ring = color(spec.accent);
     theme.selection = color(spec.accent).alpha(0.25);
     let size = (theme.font_size * zoom.clamp(0.8, 1.5)).clamp(10.0, 24.0);
-    let theme = theme.with_font_size(size);
+    let theme = theme.with_font_size(size).with_radius(8.0);
     let _ = reduce_motion;
     theme
 }

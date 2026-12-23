@@ -1,4 +1,4 @@
-use super::t;
+use super::{card, format_bytes, t};
 use crate::app::RclashApp;
 use cpui::Ui;
 use rclash_core::config::{CoreChannel, CoreEngine, SupportedLocale, ThemeMode};
@@ -10,32 +10,32 @@ fn is_desktop() -> bool {
 }
 
 fn section<R>(ui: &mut Ui<'_>, title: &str, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
-    let theme = ui.theme();
-    ui.column()
-        .w_fill()
-        .gap(10)
-        .p(14)
-        .rounded(10)
-        .bg(theme.surface)
-        .children(|ui| {
-            ui.text(title).font_bold();
-            f(ui)
-        })
+    card(ui, |ui| {
+        ui.text(title).text_size(16.0).font_bold();
+        f(ui)
+    })
 }
 
 fn field(ui: &mut Ui<'_>, label: &str, f: impl FnOnce(&mut Ui<'_>)) {
-    ui.row().w_fill().gap(12).items_center().children(|ui| {
-        ui.text(label).text_sm().muted().w(150.0);
-        f(ui);
-    });
+    ui.row()
+        .w_fill()
+        .gap(16)
+        .items_center()
+        .py(4)
+        .children(|ui| {
+            ui.text(label).text_sm().muted().w(170.0);
+            f(ui);
+        });
 }
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(12).children(|ui| {
+        ui.column().w_fill().gap(20).children(|ui| {
             appearance(app, ui, zh);
             runtime(app, ui, zh);
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            geodb(app, ui, zh);
             general(app, ui, zh);
             about(app, ui, zh);
         });
@@ -51,7 +51,7 @@ fn appearance(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 (ThemeMode::Dark, t(zh, "Dark", "深色")),
             ];
             let mut mode = app.client.prefs.theme_mode;
-            if ui.select(&mut mode, &options).w(180.0).changed() {
+            if ui.select(&mut mode, &options).w(200.0).changed() {
                 app.client.prefs.theme_mode = mode;
                 app.client.save_prefs();
             }
@@ -63,7 +63,7 @@ fn appearance(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .map(|id| ((*id).to_owned(), (*id).to_owned()))
                 .collect();
             let mut selected = current.clone();
-            if ui.select(&mut selected, &options).w(180.0).changed() && selected != current {
+            if ui.select(&mut selected, &options).w(200.0).changed() && selected != current {
                 app.client.prefs.palette = selected;
                 app.client.save_prefs();
             }
@@ -74,14 +74,14 @@ fn appearance(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .map(|l| (*l, format!("{l:?}")))
                 .collect();
             let mut current = app.client.prefs.effective_locale();
-            if ui.select(&mut current, &options).w(180.0).changed() {
+            if ui.select(&mut current, &options).w(200.0).changed() {
                 app.client.prefs.locale = Some(current);
                 app.client.save_prefs();
             }
         });
         field(ui, t(zh, "UI scale", "界面缩放"), |ui| {
             let mut zoom = app.client.prefs.ui_zoom;
-            ui.slider(&mut zoom, 0.8..=1.5).step(0.05).w(220.0);
+            ui.slider(&mut zoom, 0.8..=1.5).step(0.05).w(260.0);
             if (zoom - app.client.prefs.ui_zoom).abs() > f32::EPSILON {
                 app.client.prefs.ui_zoom = zoom;
                 app.client.save_prefs();
@@ -107,7 +107,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 (RoutingMode::Direct, t(zh, "Direct", "直连")),
             ];
             let mut mode = app.client.prefs.routing_mode;
-            if ui.select(&mut mode, &options).w(180.0).changed() {
+            if ui.select(&mut mode, &options).w(200.0).changed() {
                 app.client.prefs.routing_mode = mode;
                 app.client.save_prefs();
             }
@@ -119,7 +119,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                     .map(|e| (*e, e.display_name().to_owned()))
                     .collect();
                 let mut engine = app.client.prefs.core_engine;
-                if ui.select(&mut engine, &options).w(180.0).changed() {
+                if ui.select(&mut engine, &options).w(200.0).changed() {
                     app.client.prefs.core_engine = engine;
                     app.client.save_prefs();
                 }
@@ -131,7 +131,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                     (CoreChannel::Custom, t(zh, "Custom binary", "自定义二进制")),
                 ];
                 let mut channel = app.client.prefs.core_channel;
-                if ui.select(&mut channel, &options).w(180.0).changed() {
+                if ui.select(&mut channel, &options).w(200.0).changed() {
                     app.client.prefs.core_channel = channel;
                     app.client.save_prefs();
                 }
@@ -159,7 +159,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             );
             field(ui, t(zh, "Mixed port", "混合端口"), |ui| {
                 let mut port = app.client.prefs.managed_mixed_port;
-                if ui.number_input(&mut port, 1024..=65535).w(140.0).changed() {
+                if ui.number_input(&mut port, 1024..=65535).w(160.0).changed() {
                     app.client.prefs.managed_mixed_port = port;
                     app.client.save_prefs();
                 }
@@ -178,7 +178,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                     (LogLevel::Debug, "debug"),
                 ];
                 let mut level = app.client.prefs.managed_log_level;
-                if ui.select(&mut level, &options).w(180.0).changed() {
+                if ui.select(&mut level, &options).w(200.0).changed() {
                     app.client.prefs.managed_log_level = level;
                     app.client.save_prefs();
                 }
@@ -191,6 +191,62 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .changed()
             {
                 app.client.save_prefs();
+            }
+        });
+    });
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn geodb(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let theme = ui.theme();
+    section(ui, t(zh, "GeoDB resources", "GeoDB 资源"), |ui| {
+        ui.text(t(
+            zh,
+            "Country.mmdb, geoip.dat, geosite.dat and ASN.mmdb are copied from the bundled resources on startup and can be refreshed here.",
+            "Country.mmdb、geoip.dat、geosite.dat 与 ASN.mmdb 会在启动时从随包资源初始化，也可以在这里更新。",
+        ))
+        .text_sm()
+        .muted();
+        let statuses = app.client.geodb_statuses.clone();
+        ui.column().w_fill().gap(10).children(|ui| {
+            for chunk in statuses.chunks(2) {
+                ui.row().w_fill().gap(12).children(|ui| {
+                    for asset in chunk {
+                        ui.row()
+                            .w_fill()
+                            .p(12)
+                            .gap(8)
+                            .items_center()
+                            .rounded(10)
+                            .bg(theme.background)
+                            .bordered()
+                            .children(|ui| {
+                                ui.text(asset.name.as_str()).w_fill();
+                                if asset.exists {
+                                    ui.text(format_bytes(asset.size_bytes))
+                                        .text_sm()
+                                        .mono()
+                                        .muted();
+                                } else {
+                                    ui.badge(t(zh, "Missing", "缺失")).danger();
+                                }
+                            });
+                    }
+                });
+            }
+        });
+        ui.row().w_fill().justify_end().children(|ui| {
+            if ui
+                .button(if app.client.geodb_busy {
+                    t(zh, "Updating...", "更新中...")
+                } else {
+                    t(zh, "Update GeoDB", "更新 GeoDB")
+                })
+                .primary()
+                .loading(app.client.geodb_busy)
+                .clicked()
+            {
+                app.client.update_geodb();
             }
         });
     });
@@ -225,8 +281,6 @@ fn general(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if app.client.prefs.tray_enabled != before {
                 app.client.save_prefs();
             }
-        }
-        if is_desktop() {
             let before = app.client.prefs.auto_update;
             ui.switch(
                 &mut app.client.prefs.auto_update,
@@ -243,15 +297,12 @@ fn general(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if app.client.prefs.beta_updates != before {
                 app.client.save_prefs();
             }
-        }
-        if !is_desktop() {
-            ui.text(
-                t(
-                    zh,
-                    "Mobile uses remote endpoints or the native VPN host; local core subprocesses, tray, and auto-update are desktop-only.",
-                    "移动端通过远程端点或原生 VPN 宿主工作；本地内核子进程、托盘与自动更新仅在桌面端提供。",
-                ),
-            )
+        } else {
+            ui.text(t(
+                zh,
+                "Mobile uses remote endpoints or the native VPN host; local core subprocesses, tray, and auto-update are desktop-only.",
+                "移动端通过远程端点或原生 VPN 宿主工作；本地内核子进程、托盘与自动更新仅在桌面端提供。",
+            ))
             .text_sm()
             .muted();
         }

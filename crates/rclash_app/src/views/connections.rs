@@ -13,7 +13,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         ConnectionStatusFilter::All => 2,
     };
     let mut index = status_index;
-    ui.row().w_fill().gap(8).children(|ui| {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text_input(&mut app.client.conn_search)
             .placeholder(t(
                 zh,
@@ -84,7 +84,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         return;
     }
     ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(4).children(|ui| {
+        ui.column().w_fill().gap(10).children(|ui| {
             for row in rows.iter().take(500) {
                 let key = row.key();
                 let selected = app.client.conn_selected.as_ref() == Some(&key);
@@ -94,11 +94,9 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 } else {
                     m.host.to_string()
                 };
-                ui.column()
-                    .w_fill()
-                    .gap(4)
-                    .p(8)
-                    .rounded(6)
+                ui.card()
+                    .p(14)
+                    .gap(8)
                     .bg(if selected { theme.muted } else { theme.surface })
                     .children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {

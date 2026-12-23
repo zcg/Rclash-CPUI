@@ -26,7 +26,7 @@ fn level_rank(level: LogLevel) -> u8 {
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
         ui.text_input(&mut app.client.logs_search)
             .placeholder(t(zh, "Search logs...", "搜索日志..."))
             .w_fill();
@@ -69,7 +69,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         .text_sm()
         .muted();
     ui.scroll().w_fill().fill().stick_to_end().children(|ui| {
-        ui.column().w_fill().gap(2).children(|ui| {
+        ui.column().w_fill().gap(4).p(4).children(|ui| {
             if logs.is_empty() {
                 ui.empty(t(zh, "No log entries", "暂无日志"));
             }

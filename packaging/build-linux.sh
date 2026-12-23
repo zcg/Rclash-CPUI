@@ -56,10 +56,11 @@ if [[ "$DRY_RUN" == "false" ]]; then
   fi
 fi
 
-if [[ -n "${RCLASH_GEODB_DIR:-}" && -d "${RCLASH_GEODB_DIR}" ]]; then
+GEODB_SRC="${RCLASH_GEODB_DIR:-${ROOT_DIR}/assets/geodb}"
+if [[ -d "${GEODB_SRC}" ]]; then
   for f in Country.mmdb geoip.dat geosite.dat ASN.mmdb; do
-    if [[ -f "${RCLASH_GEODB_DIR}/${f}" ]]; then
-      cp "${RCLASH_GEODB_DIR}/${f}" "${APP_DIR}/usr/share/rclash/geodb/${f}"
+    if [[ -f "${GEODB_SRC}/${f}" && -s "${GEODB_SRC}/${f}" ]]; then
+      cp "${GEODB_SRC}/${f}" "${APP_DIR}/usr/share/rclash/geodb/${f}"
     fi
   done
 fi

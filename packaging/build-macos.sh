@@ -31,18 +31,19 @@ if [[ -z "${CARGO_PROFILE}" ]]; then
   fi
 fi
 
+GEODB_SRC="${RCLASH_GEODB_DIR:-${ROOT_DIR}/assets/geodb}"
 geodb_files=()
-if [[ -n "${RCLASH_GEODB_DIR:-}" ]]; then
+if [[ -d "${GEODB_SRC}" ]]; then
   for name in Country.mmdb geoip.dat geosite.dat ASN.mmdb; do
-    file="${RCLASH_GEODB_DIR}/${name}"
+    file="${GEODB_SRC}/${name}"
     if [[ -f "$file" && -s "$file" ]]; then
       geodb_files+=("$file")
     fi
   done
-  if [[ ${#geodb_files[@]} -eq 0 ]]; then
-    echo "[Rclash macOS] No supported non-empty GeoDB files in RCLASH_GEODB_DIR: ${RCLASH_GEODB_DIR}" >&2
-    exit 1
-  fi
+fi
+if [[ -n "${RCLASH_GEODB_DIR:-}" && ${#geodb_files[@]} -eq 0 ]]; then
+  echo "[Rclash macOS] No supported non-empty GeoDB files in RCLASH_GEODB_DIR: ${RCLASH_GEODB_DIR}" >&2
+  exit 1
 fi
 
 echo "[Rclash macOS] Root: ${ROOT_DIR} (profile: ${CARGO_PROFILE})"
@@ -58,7 +59,7 @@ mkdir -p "${APP_BUNDLE}/Contents/MacOS" \
          "${APP_BUNDLE}/Contents/Resources/geodb"
 if [[ ${#geodb_files[@]} -gt 0 ]]; then
   cp -- "${geodb_files[@]}" "${APP_BUNDLE}/Contents/Resources/geodb/"
-  echo "[Rclash macOS] Bundled ${#geodb_files[@]} GeoDB files from ${RCLASH_GEODB_DIR}"
+  echo "[Rclash macOS] Bundled ${#geodb_files[@]} GeoDB files from ${GEODB_SRC}"
 fi
 
 cp "${ROOT_DIR}/packaging/macos/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"

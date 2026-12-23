@@ -52,8 +52,8 @@ pub use external_backend::{ExternalCoreBackend, StreamPlan, StreamViewMode};
 pub use geodb::{GeoDbAssetSpec, GeoDbFileStatus, GeoDbManager, GEODB_ASSETS};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use importer::{
-    default_clash_verge_dirs, ClashVergeImporter, ImportReport, ImportedCoreSettings,
-    SkippedImportItem,
+    default_clash_verge_dirs, detect_flclash_dir, import_profiles, ClashVergeImporter,
+    ImportReport, ImportedCoreSettings, SkippedImportItem,
 };
 pub use override_pipeline::{
     apply_yaml_merge, ConfigValidator, OverridePipeline, PipelineOutcome, RuntimeInjection,

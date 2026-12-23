@@ -38,76 +38,86 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     }
 }
 
-fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool, theme: cpui::Theme) {
+fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool, _theme: cpui::Theme) {
     ui.scroll().w_fill().fill().children(|ui| {
         ui.column().w_fill().gap(10).children(|ui| {
             // Create / import
-            ui.column()
-                .w_fill()
-                .gap(8)
-                .p(12)
-                .rounded(10)
-                .bg(theme.surface)
-                .children(|ui| {
-                    ui.text(t(zh, "New profile", "新建配置")).font_bold();
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.client.new_profile_name)
-                            .placeholder(t(zh, "Local profile name", "本地配置名称"))
-                            .w_fill();
-                        if ui
-                            .button(t(zh, "Create local", "新建本地"))
-                            .primary()
-                            .clicked()
-                        {
-                            app.client.create_local_profile();
-                        }
-                    });
-                    if let Some(src) = app.client.import_source.clone() {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(format!("Clash Verge: {}", src.display()))
-                                .text_sm()
-                                .muted()
-                                .w_fill();
-                            if ui
-                                .button(t(zh, "Import from Clash Verge", "从 Clash Verge 导入"))
-                                .small()
-                                .clicked()
-                            {
-                                app.client.import_verge();
-                            }
-                        });
-                    }
-                    if let Some(report) = &app.client.last_import_report {
-                        ui.text(format!(
-                            "Imported {} profiles",
-                            report.imported_profiles.len()
-                        ))
-                        .text_sm()
-                        .muted();
+            ui.card().p(18).gap(12).children(|ui| {
+                ui.text(t(zh, "New profile", "新建配置")).font_bold();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text_input(&mut app.client.new_profile_name)
+                        .placeholder(t(zh, "Local profile name", "本地配置名称"))
+                        .w_fill();
+                    if ui
+                        .button(t(zh, "Create local", "新建本地"))
+                        .primary()
+                        .clicked()
+                    {
+                        app.client.create_local_profile();
                     }
                 });
+                let sources: Vec<(&str, &'static str, std::path::PathBuf)> = [
+                    (
+                        "Clash Verge",
+                        t(zh, "Import from Clash Verge", "从 Clash Verge 导入"),
+                        app.client.import_source.clone(),
+                    ),
+                    (
+                        "FlClash",
+                        t(zh, "Import from FlClash", "从 FlClash 导入"),
+                        app.client.flclash_source.clone(),
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(name, label, src)| src.map(|src| (name, label, src)))
+                .collect();
+                if !sources.is_empty() {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(t(zh, "Import from another client", "从其他客户端导入"))
+                            .text_sm()
+                            .muted();
+                        for (name, label, src) in sources {
+                            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                                ui.text(format!("{name}: {}", src.display()))
+                                    .text_sm()
+                                    .muted()
+                                    .w_fill();
+                                if ui.button(label).clicked() {
+                                    if name == "FlClash" {
+                                        app.client.import_flclash();
+                                    } else {
+                                        app.client.import_verge();
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                if let Some(report) = &app.client.last_import_report {
+                    ui.text(format!(
+                        "Imported {} profiles",
+                        report.imported_profiles.len()
+                    ))
+                    .text_sm()
+                    .muted();
+                }
+            });
 
             // Subscription
-            ui.column()
-                .w_fill()
-                .gap(8)
-                .p(12)
-                .rounded(10)
-                .bg(theme.surface)
-                .children(|ui| {
-                    ui.text(t(zh, "Add subscription", "添加订阅")).font_bold();
-                    ui.row().w_fill().gap(8).children(|ui| {
-                        ui.text_input(&mut app.client.sub_name)
-                            .placeholder(t(zh, "Name", "名称"))
-                            .w(if narrow { 110.0 } else { 180.0 });
-                        ui.text_input(&mut app.client.sub_url)
-                            .placeholder(t(zh, "Subscription URL", "订阅链接"))
-                            .w_fill();
-                        if ui.button(t(zh, "Add", "添加")).primary().clicked() {
-                            app.client.add_subscription();
-                        }
-                    });
+            ui.card().p(18).gap(12).children(|ui| {
+                ui.text(t(zh, "Add subscription", "添加订阅")).font_bold();
+                ui.row().w_fill().gap(8).children(|ui| {
+                    ui.text_input(&mut app.client.sub_name)
+                        .placeholder(t(zh, "Name", "名称"))
+                        .w(if narrow { 110.0 } else { 180.0 });
+                    ui.text_input(&mut app.client.sub_url)
+                        .placeholder(t(zh, "Subscription URL", "订阅链接"))
+                        .w_fill();
+                    if ui.button(t(zh, "Add", "添加")).primary().clicked() {
+                        app.client.add_subscription();
+                    }
                 });
+            });
 
             // Profile list
             let profiles = app.client.profile_index.profiles.clone();
@@ -129,92 +139,80 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool, the
                     || (app.client.profile_index.active_profile_id.is_none()
                         && app.client.profile_index.profiles.first().map(|p| &p.id)
                             == Some(&profile.id));
-                ui.column()
-                    .w_fill()
-                    .gap(6)
-                    .p(12)
-                    .rounded(10)
-                    .bg(theme.surface)
-                    .children(|ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(&profile.name).font_bold().w_fill();
-                            ui.badge(kind_label(&profile, zh));
-                            if active {
-                                ui.badge(t(zh, "Active", "已启用")).success();
-                            }
-                        });
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            if !active
-                                && ui
-                                    .button(t(zh, "Activate", "启用"))
-                                    .small()
-                                    .primary()
-                                    .clicked()
-                            {
-                                app.client.activate_profile(&profile.id);
-                            }
-                            if ui.button(t(zh, "Edit", "编辑")).small().clicked() {
-                                app.client.open_editor(profile.id.clone());
-                            }
-                            if matches!(profile.kind, ProfileKind::Subscription { .. })
-                                && ui
-                                    .button(t(zh, "Refresh subscription", "刷新订阅"))
-                                    .small()
-                                    .clicked()
-                            {
-                                app.client.refresh_subscription(profile.id.clone());
-                            }
-                            if ui
-                                .button(t(zh, "Delete", "删除"))
-                                .small()
-                                .danger()
-                                .clicked()
-                            {
-                                app.client.delete_profile(&profile.id);
-                            }
-                        });
+                ui.card().p(16).gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&profile.name).font_bold().w_fill();
+                        ui.badge(kind_label(&profile, zh));
+                        if active {
+                            ui.badge(t(zh, "Active", "已启用")).success();
+                        }
                     });
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if !active
+                            && ui
+                                .button(t(zh, "Activate", "启用"))
+                                .small()
+                                .primary()
+                                .clicked()
+                        {
+                            app.client.activate_profile(&profile.id);
+                        }
+                        if ui.button(t(zh, "Edit", "编辑")).small().clicked() {
+                            app.client.open_editor(profile.id.clone());
+                        }
+                        if matches!(profile.kind, ProfileKind::Subscription { .. })
+                            && ui
+                                .button(t(zh, "Refresh subscription", "刷新订阅"))
+                                .small()
+                                .clicked()
+                        {
+                            app.client.refresh_subscription(profile.id.clone());
+                        }
+                        if ui
+                            .button(t(zh, "Delete", "删除"))
+                            .small()
+                            .danger()
+                            .clicked()
+                        {
+                            app.client.delete_profile(&profile.id);
+                        }
+                    });
+                });
             }
         });
     });
 }
 
-fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, theme: cpui::Theme) {
+fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, _theme: cpui::Theme) {
     ui.scroll().w_fill().fill().children(|ui| {
         ui.column().w_fill().gap(10).children(|ui| {
-            ui.column()
-                .w_fill()
-                .gap(8)
-                .p(12)
-                .rounded(10)
-                .bg(theme.surface)
-                .children(|ui| {
-                    ui.text(t(zh, "Add remote endpoint", "添加远程端点"))
-                        .font_bold();
-                    ui.text(t(
-                        zh,
-                        "Connect to a Clash-compatible controller over HTTP(S).",
-                        "通过 HTTP(S) 连接兼容 Clash 的控制接口。",
-                    ))
-                    .text_sm()
-                    .muted();
-                    ui.text_input(&mut app.client.endpoint_name)
-                        .placeholder(t(zh, "Display name (optional)", "显示名称（可选）"))
-                        .w_fill();
-                    ui.text_input(&mut app.client.endpoint_url)
-                        .placeholder("http://127.0.0.1:9090")
-                        .w_fill();
-                    ui.text_input(&mut app.client.endpoint_secret)
-                        .placeholder(t(zh, "Controller secret (optional)", "控制器密钥（可选）"))
-                        .w_fill();
-                    if ui
-                        .button(t(zh, "Add and connect", "添加并连接"))
-                        .primary()
-                        .clicked()
-                    {
-                        app.client.add_endpoint();
-                    }
-                });
+            ui.card().p(18).gap(12).children(|ui| {
+                ui.text(t(zh, "Add remote endpoint", "添加远程端点"))
+                    .font_bold();
+                ui.text(t(
+                    zh,
+                    "Connect to a Clash-compatible controller over HTTP(S).",
+                    "通过 HTTP(S) 连接兼容 Clash 的控制接口。",
+                ))
+                .text_sm()
+                .muted();
+                ui.text_input(&mut app.client.endpoint_name)
+                    .placeholder(t(zh, "Display name (optional)", "显示名称（可选）"))
+                    .w_fill();
+                ui.text_input(&mut app.client.endpoint_url)
+                    .placeholder("http://127.0.0.1:9090")
+                    .w_fill();
+                ui.text_input(&mut app.client.endpoint_secret)
+                    .placeholder(t(zh, "Controller secret (optional)", "控制器密钥（可选）"))
+                    .w_fill();
+                if ui
+                    .button(t(zh, "Add and connect", "添加并连接"))
+                    .primary()
+                    .clicked()
+                {
+                    app.client.add_endpoint();
+                }
+            });
 
             let endpoints = app.client.prefs.endpoints.clone();
             if endpoints.is_empty() {
@@ -233,49 +231,43 @@ fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, theme: cpui::Th
                 let active =
                     app.client.prefs.active_endpoint_id.as_deref() == Some(endpoint.id.as_str());
                 let connected = active && app.client.health == crate::client::Health::Connected;
-                ui.column()
-                    .w_fill()
-                    .gap(6)
-                    .p(12)
-                    .rounded(10)
-                    .bg(theme.surface)
-                    .children(|ui| {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(&endpoint.name).font_bold().w_fill();
-                            if connected {
-                                ui.badge(t(zh, "Connected", "已连接")).success();
-                            } else if active {
-                                ui.badge(t(zh, "Active", "当前")).primary();
-                            }
-                        });
-                        ui.text(endpoint_url(&endpoint)).text_sm().muted();
-                        ui.row().w_fill().gap(6).children(|ui| {
-                            if !connected
-                                && ui
-                                    .button(t(zh, "Connect", "连接"))
-                                    .small()
-                                    .primary()
-                                    .clicked()
-                            {
-                                app.client.connect_endpoint(&endpoint.id);
-                            }
-                            if !active
-                                && ui
-                                    .button(t(zh, "Remove", "移除"))
-                                    .small()
-                                    .danger()
-                                    .clicked()
-                            {
-                                app.client.remove_endpoint(&endpoint.id);
-                            }
-                        });
+                ui.card().p(16).gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(&endpoint.name).font_bold().w_fill();
+                        if connected {
+                            ui.badge(t(zh, "Connected", "已连接")).success();
+                        } else if active {
+                            ui.badge(t(zh, "Active", "当前")).primary();
+                        }
                     });
+                    ui.text(endpoint_url(&endpoint)).text_sm().muted();
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if !connected
+                            && ui
+                                .button(t(zh, "Connect", "连接"))
+                                .small()
+                                .primary()
+                                .clicked()
+                        {
+                            app.client.connect_endpoint(&endpoint.id);
+                        }
+                        if !active
+                            && ui
+                                .button(t(zh, "Remove", "移除"))
+                                .small()
+                                .danger()
+                                .clicked()
+                        {
+                            app.client.remove_endpoint(&endpoint.id);
+                        }
+                    });
+                });
             }
         });
     });
 }
 
-fn editor_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, theme: cpui::Theme) {
+fn editor_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, _theme: cpui::Theme) {
     if app.client.editor_profile_id.is_none() {
         ui.column().w_fill().p(16).gap(8).children(|ui| {
             ui.empty(t(zh, "No profile open", "未打开配置"));
@@ -318,31 +310,25 @@ fn editor_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, theme: cpui::Theme
         }
         if app.client.preview_open {
             if let Some(preview) = app.client.preview.clone() {
-                ui.column()
-                    .w_fill()
-                    .gap(6)
-                    .p(12)
-                    .rounded(10)
-                    .bg(theme.surface)
-                    .children(|ui| {
-                        ui.row().w_fill().items_center().children(|ui| {
-                            ui.text(t(zh, "Pipeline preview", "管线预览"))
-                                .font_bold()
-                                .w_fill();
-                            if ui.button(t(zh, "Hide", "隐藏")).small().clicked() {
-                                app.client.preview_open = false;
-                            }
-                        });
-                        if preview.success {
-                            ui.badge(t(zh, "Configuration valid", "配置有效")).success();
-                        } else {
-                            ui.alert(preview.error.clone().unwrap_or_else(|| "Rejected".into()))
-                                .danger();
-                        }
-                        for line in preview.console_logs.iter().take(20) {
-                            ui.text(line).text_sm().mono().muted();
+                ui.card().p(16).gap(10).children(|ui| {
+                    ui.row().w_fill().items_center().children(|ui| {
+                        ui.text(t(zh, "Pipeline preview", "管线预览"))
+                            .font_bold()
+                            .w_fill();
+                        if ui.button(t(zh, "Hide", "隐藏")).small().clicked() {
+                            app.client.preview_open = false;
                         }
                     });
+                    if preview.success {
+                        ui.badge(t(zh, "Configuration valid", "配置有效")).success();
+                    } else {
+                        ui.alert(preview.error.clone().unwrap_or_else(|| "Rejected".into()))
+                            .danger();
+                    }
+                    for line in preview.console_logs.iter().take(20) {
+                        ui.text(line).text_sm().mono().muted();
+                    }
+                });
             }
         }
     });

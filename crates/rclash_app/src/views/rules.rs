@@ -40,18 +40,19 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     .muted();
 
     ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(4).children(|ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
             if rows.is_empty() {
                 ui.empty(t(zh, "No rules", "暂无规则"));
             }
             for rule in rows {
                 ui.row()
                     .w_fill()
-                    .gap(8)
+                    .p(12)
+                    .gap(10)
                     .items_center()
-                    .p(6)
-                    .rounded(6)
+                    .rounded(10)
                     .bg(theme.surface)
+                    .bordered()
                     .children(|ui| {
                         ui.badge(rule.rule_type.as_str());
                         ui.text(rule.payload.as_str()).text_sm().mono().w_fill();

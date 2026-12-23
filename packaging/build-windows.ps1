@@ -94,13 +94,20 @@ if (-not $DryRun -and -not $SkipConcord) {
     if ($LASTEXITCODE -ne 0) { throw "Concord build failed" }
 }
 
-if ($env:RCLASH_GEODB_DIR -and (Test-Path $env:RCLASH_GEODB_DIR)) {
+$GeoDbDir = $env:RCLASH_GEODB_DIR
+if (-not $GeoDbDir -or -not (Test-Path $GeoDbDir)) {
+    $GeoDbDir = Join-Path $RootDir "assets\geodb"
+}
+if ($GeoDbDir -and (Test-Path $GeoDbDir)) {
     foreach ($f in @("Country.mmdb", "geoip.dat", "geosite.dat", "ASN.mmdb")) {
-        $src = Join-Path $env:RCLASH_GEODB_DIR $f
-        if (Test-Path $src) {
+        $src = Join-Path $GeoDbDir $f
+        if ((Test-Path $src) -and ((Get-Item $src).Length -gt 0)) {
             Copy-Item $src (Join-Path $StageDir "geodb\$f")
         }
     }
+    Write-Host "[Rclash Windows] Bundled GeoDB files from $GeoDbDir"
+} else {
+    Write-Warning "No GeoDB directory found; set RCLASH_GEODB_DIR or place files in assets/geodb"
 }
 
 if (-not $DryRun) {

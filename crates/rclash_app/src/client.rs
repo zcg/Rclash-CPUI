@@ -15,6 +15,8 @@ use rclash_backend::profile_sync::{
 };
 use rclash_backend::streams::ConnectionsTracker;
 use rclash_backend::{ExternalCoreBackend, ProfileStore};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use rclash_backend::{GeoDbFileStatus, GeoDbManager};
 use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::{
     ConnectionKey, ConnectionRow, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
@@ -105,6 +107,11 @@ pub enum Event {
         result: rclash_backend::PipelineOutcome,
     },
     Prefs(Box<Preferences>),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    GeoDb {
+        result: Result<(), String>,
+        statuses: Vec<GeoDbFileStatus>,
+    },
 }
 
 /// Minimal encrypted-at-rest style file vault for subscription URLs / controller
@@ -227,6 +234,11 @@ pub struct Client {
     pub endpoint_url: String,
     pub endpoint_secret: String,
     pub import_source: Option<PathBuf>,
+    pub flclash_source: Option<PathBuf>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub geodb_statuses: Vec<GeoDbFileStatus>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub geodb_busy: bool,
     pub new_profile_name: String,
     pub editor_name: String,
     pub last_import_report: Option<rclash_backend::ImportReport>,
@@ -269,6 +281,12 @@ impl Client {
         let import_source = rclash_backend::ClashVergeImporter::detect_source_dir();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         let import_source: Option<PathBuf> = None;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let flclash_source = rclash_backend::detect_flclash_dir();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let flclash_source: Option<PathBuf> = None;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let geodb_statuses = GeoDbManager::new(paths.clone()).statuses();
         Self {
             runtime_handle,
             _runtime: runtime,
@@ -328,6 +346,11 @@ impl Client {
             endpoint_url: String::new(),
             endpoint_secret: String::new(),
             import_source,
+            flclash_source,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            geodb_statuses,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            geodb_busy: false,
             new_profile_name: String::new(),
             editor_name: String::new(),
             last_import_report: None,
@@ -371,10 +394,16 @@ impl Client {
             // Autostart keeps running in the tray without showing the window.
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.prefs.managed_mode_enabled && self.profile_index.active_profile_or_first().is_some()
         {
-            self.start_managed();
-            return;
+            let manager = GeoDbManager::new(self.paths.clone());
+            let _ = manager.initialize_from_bundled(None);
+            self.geodb_statuses = manager.statuses();
+            if self.prefs.managed_mode_enabled
+                && self.profile_index.active_profile_or_first().is_some()
+            {
+                self.start_managed();
+                return;
+            }
         }
         self.connect_saved_endpoint();
     }
@@ -480,6 +509,9 @@ impl Client {
         let prefs = self.prefs.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let geodb = GeoDbManager::new(paths.clone());
+        let _ = geodb.initialize_from_bundled(None);
+        self.geodb_statuses = geodb.statuses();
         self.runtime_handle.spawn(async move {
             if let Some(old) = previous_managed {
                 managed::stop(&old).await;
@@ -624,6 +656,18 @@ impl Client {
             match event {
                 Event::Prefs(prefs) => {
                     self.prefs = *prefs;
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Event::GeoDb { result, statuses } => {
+                    self.geodb_busy = false;
+                    self.geodb_statuses = statuses;
+                    match result {
+                        Ok(()) => {
+                            self.notice = Some("GeoDB updated".into());
+                            self.last_error = None;
+                        }
+                        Err(err) => self.last_error = Some(format!("GeoDB: {err}")),
+                    }
                 }
                 Event::Connect {
                     generation,
@@ -1292,18 +1336,32 @@ impl Client {
             self.last_error = Some("Clash Verge directory not found.".into());
             return;
         };
+        self.import_from_source(src, "Clash Verge");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn import_flclash(&mut self) {
+        let Some(src) = self.flclash_source.clone() else {
+            self.last_error = Some("FlClash directory not found.".into());
+            return;
+        };
+        self.import_from_source(src, "FlClash");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn import_from_source(&mut self, src: PathBuf, label: &'static str) {
         let paths = self.paths.clone();
         let prefs = self.prefs.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.last_error = None;
-        self.notice = Some("Importing from Clash Verge...".into());
+        self.notice = Some(format!("Importing from {label}..."));
         self.runtime_handle.spawn_blocking(move || {
-            use rclash_backend::{ClashVergeImporter, ProfileStore};
+            use rclash_backend::{import_profiles, ProfileStore};
             let store = ProfileStore::new(paths.clone());
             let had_profiles = !store.load_index().profiles.is_empty();
-            match ClashVergeImporter::import_from_dir(&src, &paths) {
-                Ok(report) => {
+            match import_profiles(&src, &paths) {
+                Ok((report, index)) => {
                     let mut prefs = prefs;
                     report.imported_settings.apply_to(&mut prefs, had_profiles);
                     prefs.managed_mode_enabled = true;
@@ -1321,11 +1379,6 @@ impl Client {
                         );
                         return;
                     }
-                    let index = rclash_backend::profile_sync::open_library(&ProfileStore::new(
-                        paths.clone(),
-                    ))
-                    .or_else(|_| store.try_load_index())
-                    .map_err(|e| e.to_string());
                     emit(&tx, &waker, Event::Prefs(Box::new(prefs)));
                     let msg = if report.imported_profiles.is_empty() {
                         format!(
@@ -1344,7 +1397,7 @@ impl Client {
                         &tx,
                         &waker,
                         Event::Profiles {
-                            index,
+                            index: Ok(index),
                             message: Some(msg),
                         },
                     );
@@ -1362,9 +1415,43 @@ impl Client {
         });
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    pub fn update_geodb(&mut self) {
+        if self.geodb_busy {
+            return;
+        }
+        let manager = GeoDbManager::new(self.paths.clone());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        let proxy = if self.health == Health::Connected {
+            Some(format!("127.0.0.1:{}", self.prefs.managed_mixed_port))
+        } else {
+            None
+        };
+        self.geodb_busy = true;
+        self.notice = Some("Updating GeoDB...".into());
+        self.runtime_handle.spawn(async move {
+            let result = manager
+                .update_all_default(
+                    proxy.as_deref(),
+                    rclash_core::config::SubscriptionProxyMode::AutoFallback,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| err.to_string());
+            let statuses = manager.statuses();
+            emit(&tx, &waker, Event::GeoDb { result, statuses });
+        });
+    }
+
     #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn import_verge(&mut self) {
         self.last_error = Some("Clash Verge import is only available on desktop.".into());
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    pub fn import_flclash(&mut self) {
+        self.last_error = Some("FlClash import is only available on desktop.".into());
     }
 
     pub fn save_prefs_with_notice(&mut self, message: &str) {

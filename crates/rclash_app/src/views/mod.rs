@@ -22,6 +22,11 @@ pub fn t<'a>(zh: bool, en: &'a str, zh_s: &'a str) -> &'a str {
     }
 }
 
+/// Standard raised card with the relaxed padding shared by every page.
+pub fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    ui.card().p(18).gap(14).children(f)
+}
+
 pub fn nav_label(page: NavPage, zh: bool) -> &'static str {
     match page {
         NavPage::Home => t(zh, "Home", "首页"),
@@ -76,7 +81,7 @@ fn notices(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     if let Some(err) = app.client.last_error.clone() {
         let closed = ui
-            .alert(err)
+            .alert(err.clone())
             .title(t(zh, "Operation failed", "操作失败"))
             .danger()
             .closable()
@@ -93,9 +98,11 @@ fn notices(app: &mut RclashApp, ui: &mut Ui<'_>) {
     }
     if app.client.health == Health::Error {
         if let Some(err) = app.client.health_error.clone() {
-            ui.alert(err)
-                .title(t(zh, "Connection error", "连接错误"))
-                .danger();
+            if app.client.last_error.as_deref() != Some(err.as_str()) {
+                ui.alert(err)
+                    .title(t(zh, "Connection error", "连接错误"))
+                    .danger();
+            }
         }
     }
 }
@@ -104,17 +111,19 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
     ui.column()
-        .w(196)
+        .w(216)
         .h_fill()
-        .p(12)
-        .gap(3)
+        .px(16)
+        .pt(20)
+        .pb(16)
+        .gap(6)
         .bg(theme.surface)
         .children(|ui| {
-            ui.heading(crate::app::APP_NAME);
+            ui.text(crate::app::APP_NAME).text_size(20.0).font_bold();
             ui.text(t(zh, "Proxy control panel", "代理控制面板"))
                 .text_sm()
                 .muted();
-            ui.column().w_fill().pt(10).gap(2).children(|ui| {
+            ui.column().w_fill().pt(16).gap(4).children(|ui| {
                 let mut page = app.client.page;
                 for nav in NavPage::ALL {
                     ui.sidebar_item(&mut page, nav, nav_label(nav, zh))
@@ -124,14 +133,13 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     app.client.page = page;
                 }
             });
-            ui.column().w_fill().pt(8).gap(4).children(|ui| {
-                ui.text(format!(
-                    "{}: {}",
-                    t(zh, "Status", "状态"),
-                    status_label(app.client.health, zh)
-                ))
-                .text_sm()
-                .muted();
+            ui.spacer();
+            ui.card().p(12).gap(4).children(|ui| {
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    ui.text(t(zh, "Status", "状态")).text_sm().muted();
+                    ui.spacer();
+                    ui.badge(status_label(app.client.health, zh));
+                });
                 if let Some(version) = &app.client.version {
                     ui.text(format!("Core {}", version.version))
                         .text_sm()
@@ -150,13 +158,13 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let current = app.client.page.primary();
     ui.row()
         .w_fill()
-        .p(6)
-        .gap(4)
+        .p(8)
+        .gap(6)
         .bg(theme.surface)
         .children(|ui| {
             for nav in NavPage::PRIMARY {
                 let label = nav_label(nav, zh);
-                let button = ui.button(label).w_fill().small();
+                let button = ui.button(label).w_fill();
                 let clicked = if current == nav {
                     button.primary().clicked()
                 } else {
@@ -172,21 +180,33 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
 pub fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
     let page = app.client.page;
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        if narrow && !NavPage::PRIMARY.contains(&page) {
-            if ui
-                .button(format!("< {}", t(zh, "Back", "返回")))
-                .ghost()
-                .clicked()
-            {
-                app.client.page = page.primary();
+    ui.row()
+        .w_fill()
+        .gap(10)
+        .items_center()
+        .pb(2)
+        .children(|ui| {
+            if narrow && !NavPage::PRIMARY.contains(&page) {
+                if ui
+                    .button(format!("< {}", t(zh, "Back", "返回")))
+                    .ghost()
+                    .clicked()
+                {
+                    app.client.page = page.primary();
+                }
             }
-        }
-        ui.heading(nav_label(page, zh));
-        ui.text(format!("· {}", status_label(app.client.health, zh)))
-            .muted()
-            .text_sm();
-    });
+            ui.text(nav_label(page, zh)).text_size(22.0).font_bold();
+            ui.spacer();
+            let badge = ui.badge(status_label(app.client.health, zh));
+            match app.client.health {
+                Health::Connected => badge.success(),
+                Health::Error => badge.danger(),
+                Health::Connecting | Health::ManagedStarting | Health::ManagedStopping => {
+                    badge.warning()
+                }
+                Health::Disconnected => badge,
+            };
+        });
 }
 
 pub fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
@@ -194,8 +214,8 @@ pub fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     ui.column()
         .fill()
         .h_fill()
-        .p(if narrow { 12 } else { 18 })
-        .gap(10)
+        .p(if narrow { 16 } else { 24 })
+        .gap(18)
         .bg(theme.background)
         .children(|ui| {
             page_header(app, ui, narrow);
