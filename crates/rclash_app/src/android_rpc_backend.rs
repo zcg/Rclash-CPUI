@@ -771,7 +771,6 @@ pub struct AndroidRpcBackend {
     log_level_gate: Arc<std::sync::atomic::AtomicU8>,
     log_paused: Arc<AtomicBool>,
     proxy_events: tokio::sync::broadcast::Sender<()>,
-    proxy_cache: Arc<Mutex<ProxiesSnapshot>>,
 }
 
 impl AndroidRpcBackend {
@@ -801,12 +800,6 @@ impl AndroidRpcBackend {
         let memory = Arc::new(Fanout::new());
         let conns = Arc::new(Fanout::new());
         let logs = Arc::new(Fanout::new());
-        let proxy_cache = Arc::new(Mutex::new(ProxiesSnapshot {
-            groups: Vec::new(),
-            nodes: BTreeMap::new(),
-        }));
-        let proxy_groups_raw: Arc<Mutex<Value>> =
-            Arc::new(Mutex::new(json!({"groups": [], "nodes": []})));
         let conn_map: Arc<Mutex<HashMap<String, ConnectionRecord>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -986,8 +979,6 @@ impl AndroidRpcBackend {
         {
             let rpc_c = Arc::clone(&rpc);
             let alive_c = Arc::clone(&alive);
-            let cache_c = Arc::clone(&proxy_cache);
-            let raw_c = Arc::clone(&proxy_groups_raw);
             let ptx = proxy_events.clone();
             handle.spawn(async move {
                 while dirty_rx.recv().await.is_some() {
@@ -996,54 +987,20 @@ impl AndroidRpcBackend {
                         break;
                     }
                     while dirty_rx.try_recv().is_ok() {}
-                    let groups = rpc_c.call("proxy.groups", json!({})).await;
-                    let states = rpc_c.call("proxy.states", json!({})).await;
-                    if let (Ok(g), Ok(s)) = (groups, states) {
-                        let snap = build_proxies_snapshot(&g, &s);
-                        if let Ok(mut c) = cache_c.lock() {
-                            *c = snap;
-                        }
-                        if let Ok(mut raw) = raw_c.lock() {
-                            *raw = g;
-                        }
-                        let _ = ptx.send(());
-                    }
+                    let _ = ptx.send(());
                 }
             });
         }
         {
             let dirty_tx_stream = dirty_tx.clone();
-            handle.spawn({
-                let rpc_c = Arc::clone(&rpc);
-                let raw_init = Arc::clone(&proxy_groups_raw);
-                async move {
-                    if let Ok(g) = rpc_c.call("proxy.groups", json!({})).await {
-                        if let Ok(mut raw) = raw_init.lock() {
-                            *raw = g;
-                        }
-                        let _ = dirty_tx.send(());
-                    }
-                }
-            });
-            let raw_c = Arc::clone(&proxy_groups_raw);
             spawn_persistent_stream(
                 &handle,
                 &rpc,
                 "proxy.watch",
                 json!({"credit": 64}),
                 Arc::clone(&alive),
-                move |items, snap, _| {
-                    if let Ok(mut raw) = raw_c.lock() {
-                        if let Some(snap) = snap {
-                            if snap.get("groups").is_some() {
-                                *raw = snap.clone();
-                            }
-                        }
-                        for delta in items {
-                            apply_proxy_delta(&mut raw, delta);
-                        }
-                        let _ = dirty_tx_stream.send(());
-                    }
+                move |_, _, _| {
+                    let _ = dirty_tx_stream.send(());
                 },
             );
         }
@@ -1060,7 +1017,6 @@ impl AndroidRpcBackend {
             log_level_gate: log_gate_level,
             log_paused: log_pause_flag,
             proxy_events,
-            proxy_cache,
         })
     }
 }
@@ -1084,47 +1040,6 @@ impl Drop for AndroidRpcBackend {
         // Dropping a Tokio runtime from inside a Tokio worker panics; move drop to a plain thread.
         if let Some(rt) = self.rt.take() {
             std::thread::spawn(move || drop(rt));
-        }
-    }
-}
-
-fn apply_proxy_delta(cur: &mut Value, delta: &Value) {
-    if let Some(order) = delta.get("order") {
-        cur["order"] = order.clone();
-    }
-    for key in ["groups", "nodes"] {
-        let Some(new_items) = delta.get(key).and_then(|x| x.as_array()) else {
-            continue;
-        };
-        let mut list = cur
-            .get(key)
-            .and_then(|x| x.as_array())
-            .cloned()
-            .unwrap_or_default();
-        for item in new_items {
-            let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
-            if name.is_empty() {
-                continue;
-            }
-            if let Some(existing) = list
-                .iter_mut()
-                .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(name))
-            {
-                *existing = item.clone();
-            } else {
-                list.push(item.clone());
-            }
-        }
-        cur[key] = Value::Array(list);
-    }
-    if let Some(removed) = delta.get("removed").and_then(|x| x.as_array()) {
-        let gone: Vec<&str> = removed.iter().filter_map(|x| x.as_str()).collect();
-        for key in ["groups", "nodes"] {
-            if let Some(arr) = cur.get_mut(key).and_then(|x| x.as_array_mut()) {
-                arr.retain(|e| {
-                    !gone.contains(&e.get("name").and_then(|n| n.as_str()).unwrap_or(""))
-                });
-            }
         }
     }
 }
@@ -1206,10 +1121,8 @@ impl CoreBackend for AndroidRpcBackend {
 
     fn get_proxies(&self) -> BoxFuture<'_, Result<ProxiesSnapshot, CoreError>> {
         Box::pin(async move {
-            let (groups, states) = futures::try_join!(
-                self.rpc.call("proxy.groups", json!({})),
-                self.rpc.call("proxy.states", json!({}))
-            )?;
+            let groups = self.rpc.call("proxy.groups", json!({})).await?;
+            let states = self.rpc.call("proxy.states", json!({})).await?;
             Ok(build_proxies_snapshot(&groups, &states))
         })
     }
@@ -1424,13 +1337,6 @@ impl CoreBackend for AndroidRpcBackend {
 
 impl AndroidRpcBackend {
     async fn invalidate_proxy_cache(&self) -> Result<(), CoreError> {
-        let (groups, states) = futures::try_join!(
-            self.rpc.call("proxy.groups", json!({})),
-            self.rpc.call("proxy.states", json!({}))
-        )?;
-        if let Ok(mut c) = self.proxy_cache.lock() {
-            *c = build_proxies_snapshot(&groups, &states);
-        }
         let _ = self.proxy_events.send(());
         Ok(())
     }
