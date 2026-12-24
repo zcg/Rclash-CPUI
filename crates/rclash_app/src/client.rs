@@ -198,6 +198,8 @@ pub enum Event {
         message: String,
     },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    RestartCoreAfterExit,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
         statuses: Vec<GeoDbFileStatus>,
@@ -370,6 +372,10 @@ pub struct Client {
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     exit_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    core_restart_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    core_restart_attempts: u32,
     last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
@@ -504,6 +510,10 @@ impl Client {
             telemetry_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             exit_task: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            core_restart_task: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            core_restart_attempts: 0,
             last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
@@ -661,6 +671,8 @@ impl Client {
             return;
         };
         self.generation += 1;
+        self.core_restart_task.take().map(|t| t.abort());
+        self.core_restart_attempts = 0;
         let generation = self.generation;
         let previous_managed = self.managed.take();
         self.health = Health::ManagedStarting;
@@ -788,6 +800,10 @@ impl Client {
 
     pub fn stop_managed(&mut self) {
         self.generation += 1;
+        if let Some(task) = self.core_restart_task.take() {
+            task.abort();
+        }
+        self.core_restart_attempts = 0;
         self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
@@ -842,6 +858,19 @@ impl Client {
         self.spawn_snapshot(generation, backend.clone());
         self.spawn_telemetry(generation, backend);
         self.watch_exit(generation);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.prefs.sysproxy_enabled {
+            let paths = self.paths.clone();
+            let port = self.prefs.managed_mixed_port;
+            let bypass = self.prefs.sysproxy_bypass.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                    paths,
+                    std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                );
+                let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+            });
+        }
         self.refresh_exit_ip();
         self.probe_service_statuses(None);
     }
@@ -874,6 +903,38 @@ impl Client {
                     break;
                 }
             }
+        }));
+    }
+
+    /// Recovers from an unexpected managed core exit: clears any system proxy left pointing at
+    /// the dead mixed port, then restarts the core with exponential backoff (max 4 attempts).
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn schedule_core_restart(&mut self) {
+        if let Some(task) = self.core_restart_task.take() {
+            task.abort();
+        }
+        const MAX_ATTEMPTS: u32 = 4;
+        if self.core_restart_attempts >= MAX_ATTEMPTS {
+            self.health_error = Some("内核多次意外退出，已停止自动重启，请检查日志或网络。".into());
+            return;
+        }
+        let attempt = self.core_restart_attempts;
+        self.core_restart_attempts += 1;
+        let delay = Duration::from_millis(500 << attempt.min(3));
+        let paths = self.paths.clone();
+        let was_sysproxy_enabled = self.prefs.sysproxy_enabled;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.core_restart_task = Some(self.runtime_handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            if was_sysproxy_enabled {
+                let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                    paths,
+                    std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                );
+                let _ = proxy.clear_system_proxy();
+            }
+            emit(&tx, &waker, Event::RestartCoreAfterExit);
         }));
     }
 
@@ -1051,14 +1112,27 @@ impl Client {
                     message,
                 } => {
                     if generation == self.generation && matches!(self.health, Health::Connected) {
+                        self.generation += 1;
+                        self.stop_telemetry();
                         self.backend = None;
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         {
+                            if let Some(task) = self.exit_task.take() {
+                                task.abort();
+                            }
                             self.managed = None;
                         }
                         self.health = Health::Error;
                         self.health_error = Some(message.clone());
-                        self.last_error = Some(message);
+                        self.last_error = Some(format!("{message}；正在自动重启内核…"));
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        self.schedule_core_restart();
+                    }
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Event::RestartCoreAfterExit => {
+                    if matches!(self.health, Health::Error) {
+                        self.start_managed();
                     }
                 }
                 Event::TunRestart { error } => {
@@ -2280,6 +2354,9 @@ impl Client {
 
     pub fn shutdown(&mut self) {
         self.generation += 1;
+        if let Some(task) = self.core_restart_task.take() {
+            task.abort();
+        }
         self.stop_telemetry();
         self.save_prefs();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
