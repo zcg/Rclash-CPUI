@@ -867,22 +867,28 @@ impl AndroidRpcBackend {
             handle.spawn(async move {
                 let mut backoff_ms = 200u64;
                 loop {
-                    // Wait while paused or Silent (event-driven: woken immediately on setting change).
+                    // Wait while paused or Silent (event-driven: woken on setting change).
                     while paused.load(Ordering::SeqCst) || lvl.load(Ordering::SeqCst) >= 4 {
-                        if wake_rx.recv().await.is_none() {
-                            return;
+                        match wake_rx.recv().await {
+                            Some(()) => continue,
+                            None => return,
                         }
+                    }
+                    if !alive_log.load(Ordering::SeqCst) || rpc_log.inner.closed.load(Ordering::SeqCst) {
+                        return;
                     }
                     let level_str = match lvl.load(Ordering::SeqCst) {
                         0 => "debug",
                         1 => "info",
                         2 => "warning",
                         3 => "error",
-                        _ => break,
+                        _ => return,
                     };
+                    // `ignoreLogLevel: true` lets the UI's chosen level control the upstream
+                    // gate (Concord's LogGate.floor), independent of the profile's log-level.
                     let params = json!({
                         "level": level_str,
-                        "ignoreLogLevel": false,
+                        "ignoreLogLevel": true,
                         "credit": 32,
                         "maxBatchMs": 100
                     });
@@ -894,17 +900,25 @@ impl AndroidRpcBackend {
                         continue;
                     };
                     backoff_ms = 200;
+                    let mut reopen = false;
                     loop {
                         tokio::select! {
-                            _ = wake_rx.recv() => {
-                                // Setting changed (pause/resume or level change): drop handle (cancels sub) and re-open.
-                                break;
+                            wake = wake_rx.recv() => {
+                                match wake {
+                                    Some(()) => break,
+                                    // Channel closed: stop the task, never spin on wake_rx.
+                                    None => {
+                                        drop(handle);
+                                        return;
+                                    }
+                                }
                             }
                             msg = rx.recv() => {
-                                let Some(msg) = msg else { break };
+                                let Some(msg) = msg else { reopen = true; break };
                                 if msg.get("__snapshot").is_some() { continue; }
                                 rpc_log.send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
                                 if msg.get("resync").and_then(|b| b.as_bool()).unwrap_or(false) {
+                                    reopen = true;
                                     break;
                                 }
                                 if paused.load(Ordering::SeqCst) {
@@ -929,7 +943,7 @@ impl AndroidRpcBackend {
                         }
                     }
                     drop(handle);
-                    if !alive_log.load(Ordering::SeqCst) { return; }
+                    if !alive_log.load(Ordering::SeqCst) || !reopen { return; }
                 }
             });
         }
@@ -1477,14 +1491,17 @@ impl AndroidRpcBackend {
     }
 }
 
-static LOG_WAKE_TX: std::sync::OnceLock<mpsc::UnboundedSender<()>> = std::sync::OnceLock::new();
+static LOG_WAKE_TX: Mutex<Option<mpsc::UnboundedSender<()>>> = Mutex::new(None);
 
 fn log_wake_tx_set(tx: mpsc::UnboundedSender<()>) {
-    let _ = LOG_WAKE_TX.set(tx);
+    if let Ok(mut slot) = LOG_WAKE_TX.lock() {
+        *slot = Some(tx);
+    }
 }
 
 fn notify_log_gate_changed() {
-    if let Some(tx) = LOG_WAKE_TX.get() {
+    let tx = LOG_WAKE_TX.lock().ok().and_then(|slot| slot.clone());
+    if let Some(tx) = tx {
         let _ = tx.send(());
     }
 }
