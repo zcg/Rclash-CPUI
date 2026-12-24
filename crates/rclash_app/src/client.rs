@@ -917,9 +917,16 @@ impl Client {
                 tokio::select! {
                     item = proxy_updates.next(), if po => match item {
                         Some(()) => {
-                            if let Ok(data) = managed::fetch_core(backend.clone()).await {
-                                emit(&tx, &waker, Event::Snapshot { generation, data });
-                            }
+                            // Fetch on a separate task so a slow RPC cannot stall the other
+                            // telemetry streams (which would let their unbounded queues grow).
+                            let backend = backend.clone();
+                            let tx = tx.clone();
+                            let waker = waker.clone();
+                            tokio::spawn(async move {
+                                if let Ok(data) = managed::fetch_core(backend).await {
+                                    emit(&tx, &waker, Event::Snapshot { generation, data });
+                                }
+                            });
                         }
                         None => po = false,
                     },

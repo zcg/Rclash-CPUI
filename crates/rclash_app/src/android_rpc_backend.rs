@@ -44,13 +44,13 @@ struct PendingReq {
 
 struct OpenSubReq {
     reply_tx: oneshot::Sender<Result<Value, CoreError>>,
-    events_tx: mpsc::UnboundedSender<Value>,
+    events_tx: mpsc::Sender<Value>,
 }
 
 struct ClientInner {
     pending: Mutex<HashMap<u64, PendingReq>>,
     stream_reqs: Mutex<HashMap<u64, OpenSubReq>>,
-    subs: Mutex<HashMap<u64, (u64, mpsc::UnboundedSender<Value>)>>,
+    subs: Mutex<HashMap<u64, (u64, mpsc::Sender<Value>)>>,
     closed: AtomicBool,
 }
 
@@ -102,7 +102,7 @@ unsafe extern "C" fn deliver_callback(
                 if let Ok(v) = &result {
                     if let Some(sub_id) = v.get("sub").and_then(|s| s.as_u64()) {
                         if let Some(snap) = v.get("snapshot") {
-                            let _ = req.events_tx.send(json!({"__snapshot": snap}));
+                            let _ = req.events_tx.try_send(json!({"__snapshot": snap}));
                         }
                         if let Ok(mut subs) = client.inner.subs.lock() {
                             subs.insert(sub_id, (id, req.events_tx.clone()));
@@ -117,7 +117,7 @@ unsafe extern "C" fn deliver_callback(
             if let Some(sub_id) = params.get("sub").and_then(|s| s.as_u64()) {
                 if let Ok(subs) = client.inner.subs.lock() {
                     if let Some((_, tx)) = subs.get(&sub_id) {
-                        let _ = tx.send(params.clone());
+                        let _ = tx.try_send(params.clone());
                     }
                 }
             }
@@ -232,7 +232,7 @@ impl RpcClient {
     ) -> Result<(SubHandle, mpsc::UnboundedReceiver<Value>), CoreError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply_tx, reply_rx) = oneshot::channel();
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel(64);
         self.inner
             .stream_reqs
             .lock()
@@ -731,8 +731,10 @@ fn parse_rule_providers(v: &Value) -> Vec<RuleProvider> {
 // AndroidRpcBackend
 // ---------------------------------------------------------------------------
 
+const FANOUT_QUEUE: usize = 32;
+
 struct Fanout<T: Clone> {
-    senders: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<T>>>,
+    senders: Mutex<Vec<tokio::sync::mpsc::Sender<T>>>,
 }
 
 impl<T: Clone> Fanout<T> {
@@ -742,7 +744,7 @@ impl<T: Clone> Fanout<T> {
         }
     }
 
-    fn add(&self, tx: tokio::sync::mpsc::UnboundedSender<T>) {
+    fn add(&self, tx: tokio::sync::mpsc::Sender<T>) {
         if let Ok(mut list) = self.senders.lock() {
             list.retain(|s| !s.is_closed());
             list.push(tx);
@@ -751,7 +753,7 @@ impl<T: Clone> Fanout<T> {
 
     fn emit(&self, item: T) {
         if let Ok(mut list) = self.senders.lock() {
-            list.retain(|tx| tx.send(item.clone()).is_ok());
+            list.retain(|tx| tx.try_send(item.clone()).is_ok());
         }
     }
 }
@@ -1128,7 +1130,7 @@ fn apply_proxy_delta(cur: &mut Value, delta: &Value) {
 }
 
 fn fanout_stream<T: Send + 'static>(
-    rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+    rx: tokio::sync::mpsc::Receiver<T>,
 ) -> BoxStream<'static, Result<T, CoreError>> {
     Box::pin(futures::stream::unfold(rx, |mut rx| async move {
         match rx.recv().await {
@@ -1366,19 +1368,19 @@ impl CoreBackend for AndroidRpcBackend {
     }
 
     fn subscribe_traffic(&self) -> BoxStream<'static, Result<TrafficSample, CoreError>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.traffic.add(tx);
         fanout_stream(rx)
     }
 
     fn subscribe_memory(&self) -> BoxStream<'static, Result<MemorySample, CoreError>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.memory.add(tx);
         fanout_stream(rx)
     }
 
     fn subscribe_connections(&self) -> BoxStream<'static, Result<ConnectionSnapshot, CoreError>> {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.conns.add(tx);
         fanout_stream(rx)
     }
@@ -1393,7 +1395,7 @@ impl CoreBackend for AndroidRpcBackend {
         };
         self.log_level_gate.store(code, Ordering::SeqCst);
         notify_log_gate_changed();
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.logs.add(tx);
         fanout_stream(rx)
     }
