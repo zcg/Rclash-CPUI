@@ -1393,6 +1393,7 @@ impl Client {
             self.config.mode = mode;
             return;
         };
+        self.config.mode = mode;
         self.retry_after = Some((Instant::now() + Duration::from_secs(8), mode));
         self.run_action(true, async move {
             backend

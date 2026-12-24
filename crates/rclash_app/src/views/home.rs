@@ -207,16 +207,13 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         app.client.toggle_system_proxy();
                     }
                 }
-                if can_run_local_core() {
-                    let can_tun = is_desktop() || cfg!(target_os = "android");
+                // Desktop-only TUN switch: on Android, VpnService TUN IS the VPN connection itself,
+                // so a separate switch duplicated Start/Stop VPN and confused users. Android uses
+                // the Rule / Global / Direct segmented control above to choose how traffic is routed.
+                if is_desktop() && can_run_local_core() {
                     let mut tun = app.client.prefs.tun_enabled;
-                    let label = if is_desktop() {
-                        t(zh, "TUN", "虚拟网卡")
-                    } else {
-                        t(zh, "VPN", "VPN 分流")
-                    };
-                    ui.switch(&mut tun, label)
-                        .disabled(!can_tun || app.client.tun_busy);
+                    ui.switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
+                        .disabled(app.client.tun_busy);
                     if tun != app.client.prefs.tun_enabled {
                         app.client.toggle_tun();
                     }
