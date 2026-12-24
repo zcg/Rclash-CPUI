@@ -811,10 +811,13 @@ impl Client {
 
     pub fn stop_managed(&mut self) {
         self.generation += 1;
-        if let Some(task) = self.core_restart_task.take() {
-            task.abort();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Some(task) = self.core_restart_task.take() {
+                task.abort();
+            }
+            self.core_restart_attempts = 0;
         }
-        self.core_restart_attempts = 0;
         self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
@@ -2381,6 +2384,7 @@ impl Client {
 
     pub fn shutdown(&mut self) {
         self.generation += 1;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(task) = self.core_restart_task.take() {
             task.abort();
         }
