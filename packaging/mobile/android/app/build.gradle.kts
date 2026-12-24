@@ -53,8 +53,8 @@ android {
 
     sourceSets {
         getByName("main") {
-            java.directories.add(cpuiJava)
-            jniLibs.directories.add(rustLibraries)
+            java.directories.add(cpuiJava.absolutePath)
+            jniLibs.directories.add(rustLibraries.absolutePath)
         }
     }
 
