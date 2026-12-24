@@ -777,6 +777,7 @@ impl Client {
 
     pub fn stop_managed(&mut self) {
         self.generation += 1;
+        self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
             self.health = Health::ManagedStopping;
@@ -884,10 +885,14 @@ impl Client {
         self.spawn_snapshot(generation, backend);
     }
 
-    fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
+    fn stop_telemetry(&mut self) {
         if let Some(task) = self.telemetry_task.take() {
             task.abort();
         }
+    }
+
+    fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        self.stop_telemetry();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let initial_log_level = self.prefs.managed_log_level;
@@ -941,9 +946,7 @@ impl Client {
             return;
         }
         self.lightweight = true;
-        if let Some(task) = self.telemetry_task.take() {
-            task.abort();
-        }
+        self.stop_telemetry();
         self.connections.clear();
         self.connection_rows.clear();
         self.connection_rows.shrink_to_fit();
@@ -992,8 +995,16 @@ impl Client {
                 }
                 #[cfg(target_os = "android")]
                 Event::AndroidCoreStopped => {
+                    self.generation += 1;
+                    self.stop_telemetry();
                     self.backend = None;
                     self.health = Health::Disconnected;
+                    self.connections.clear();
+                    self.connection_rows.clear();
+                    self.logs.clear();
+                    self.traffic.clear();
+                    self.latest_traffic = TrafficSample::default();
+                    self.latest_memory = MemorySample::default();
                     self.prefs.managed_mode_enabled = false;
                     self.prefs.tun_enabled = false;
                     self.save_prefs();
@@ -2241,6 +2252,8 @@ impl Client {
     }
 
     pub fn shutdown(&mut self) {
+        self.generation += 1;
+        self.stop_telemetry();
         self.save_prefs();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
