@@ -329,7 +329,8 @@ fn spawn_persistent_stream<F>(
                             on_event(&[], Some(snap), &rpc);
                             continue;
                         }
-                        rpc.send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
+                        rpc
+                            .send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
                         if msg.get("resync").and_then(|b| b.as_bool()).unwrap_or(false) {
                             reopen = true;
                             break;
@@ -768,6 +769,8 @@ pub struct AndroidRpcBackend {
     memory: Arc<Fanout<MemorySample>>,
     conns: Arc<Fanout<ConnectionSnapshot>>,
     logs: Arc<Fanout<LogEntry>>,
+    log_level_gate: Arc<std::sync::atomic::AtomicU8>,
+    log_paused: Arc<AtomicBool>,
     proxy_events: tokio::sync::broadcast::Sender<()>,
     proxy_cache: Arc<Mutex<ProxiesSnapshot>>,
 }
@@ -817,7 +820,7 @@ impl AndroidRpcBackend {
                 &handle,
                 &rpc,
                 "traffic.watch",
-                json!({"intervalMs": 1000, "credit": 64}),
+                json!({"intervalMs": 1000, "credit": 32, "maxBatchMs": 200}),
                 Arc::clone(&alive),
                 move |items, _snap, _| {
                     let mut last_up = 0i64;
@@ -852,38 +855,86 @@ impl AndroidRpcBackend {
         }
 
         // 2) Logs push stream (level MUST be lowercase: Concord LogLevel serde uses lowercase).
+        // Honors `log_gate_level` (Silent = 4 pauses the upstream subscription entirely, saving
+        // serialization, IPC and memory) and `log_pause_flag` (log page Pause button).
+        let log_gate_level = Arc::new(std::sync::atomic::AtomicU8::new(1)); // Info
+        let log_pause_flag = Arc::new(AtomicBool::new(false));
         {
             let log_fan = Arc::clone(&logs);
-            spawn_persistent_stream(
-                &handle,
-                &rpc,
-                "log.watch",
-                json!({"level": "debug", "ignoreLogLevel": true, "credit": 64}),
-                Arc::clone(&alive),
-                move |items, _snap, _| {
-                    for item in items {
-                        let level = parse_log_level(
-                            item.get("level").and_then(|x| x.as_str()).unwrap_or("info"),
-                        );
-                        let payload = item
-                            .get("text")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .to_owned();
-                        let time_ms = item.get("time").and_then(|x| x.as_i64()).unwrap_or(0);
-                        let ts = if time_ms > 10_000_000_000 {
-                            (time_ms / 1000) as u64
-                        } else {
-                            time_ms.max(0) as u64
-                        };
-                        log_fan.emit(LogEntry {
-                            level,
-                            payload,
-                            timestamp_secs: if ts > 0 { ts } else { now_secs() },
-                        });
+            let rpc_log = Arc::clone(&rpc);
+            let alive_log = Arc::clone(&alive);
+            let lvl = Arc::clone(&log_gate_level);
+            let paused = Arc::clone(&log_pause_flag);
+            let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
+            log_wake_tx_set(wake_tx);
+            handle.spawn(async move {
+                let mut backoff_ms = 200u64;
+                loop {
+                    // Wait while paused or Silent (event-driven: woken immediately on setting change).
+                    while paused.load(Ordering::SeqCst) || lvl.load(Ordering::SeqCst) >= 4 {
+                        if wake_rx.recv().await.is_none() {
+                            return;
+                        }
                     }
-                },
-            );
+                    let level_str = match lvl.load(Ordering::SeqCst) {
+                        0 => "debug",
+                        1 => "info",
+                        2 => "warning",
+                        3 => "error",
+                        _ => break,
+                    };
+                    let params = json!({
+                        "level": level_str,
+                        "ignoreLogLevel": false,
+                        "credit": 32,
+                        "maxBatchMs": 100
+                    });
+                    let opened = rpc_log.open_sub("log.watch", params).await;
+                    let Ok((handle, mut rx)) = opened else {
+                        if !alive_log.load(Ordering::SeqCst) { return; }
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(5000);
+                        continue;
+                    };
+                    backoff_ms = 200;
+                    loop {
+                        tokio::select! {
+                            _ = wake_rx.recv() => {
+                                // Setting changed (pause/resume or level change): drop handle (cancels sub) and re-open.
+                                break;
+                            }
+                            msg = rx.recv() => {
+                                let Some(msg) = msg else { break };
+                                if msg.get("__snapshot").is_some() { continue; }
+                                rpc_log.send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
+                                if msg.get("resync").and_then(|b| b.as_bool()).unwrap_or(false) {
+                                    break;
+                                }
+                                if paused.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                if let Some(items) = msg.get("data").and_then(|d| d.as_array()) {
+                                    for item in items {
+                                        let level = parse_log_level(
+                                            item.get("level").and_then(|x| x.as_str()).unwrap_or("info"),
+                                        );
+                                        let payload = item.get("text").and_then(|x| x.as_str()).unwrap_or("").to_owned();
+                                        let time_ms = item.get("time").and_then(|x| x.as_i64()).unwrap_or(0);
+                                        let ts = if time_ms > 10_000_000_000 { (time_ms / 1000) as u64 } else { time_ms.max(0) as u64 };
+                                        log_fan.emit(LogEntry {
+                                            level,
+                                            payload,
+                                            timestamp_secs: if ts > 0 { ts } else { now_secs() },
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    drop(handle);
+                    if !alive_log.load(Ordering::SeqCst) { return; }
+                }
+            });
         }
 
         // 3) Connections push stream (snapshot + deltas applied per Concord ordering rules).
@@ -894,7 +945,7 @@ impl AndroidRpcBackend {
                 &handle,
                 &rpc,
                 "connection.watch",
-                json!({"counters": true, "credit": 64}),
+                json!({"counters": true, "credit": 32, "maxBatchMs": 250, "maxBatchBytes": 262144}),
                 Arc::clone(&alive),
                 move |items, snap, _| {
                     if let Ok(mut map) = map_c.lock() {
@@ -993,6 +1044,8 @@ impl AndroidRpcBackend {
             memory,
             conns,
             logs,
+            log_level_gate: log_gate_level,
+            log_paused: log_pause_flag,
             proxy_events,
             proxy_cache,
         })
@@ -1118,6 +1171,15 @@ impl CoreBackend for AndroidRpcBackend {
             }
             if let Some(l) = patch.log_level {
                 p.insert("logLevel".into(), json!(log_level_str(l)));
+                let code = match l {
+                    LogLevel::Debug => 0,
+                    LogLevel::Info => 1,
+                    LogLevel::Warning => 2,
+                    LogLevel::Error => 3,
+                    LogLevel::Silent => 4,
+                };
+                self.log_level_gate.store(code, Ordering::SeqCst);
+                notify_log_gate_changed();
             }
             if let Some(mp) = patch.mixed_port {
                 p.insert("mixedPort".into(), json!(mp));
@@ -1310,10 +1372,24 @@ impl CoreBackend for AndroidRpcBackend {
         fanout_stream(rx)
     }
 
-    fn subscribe_logs(&self, _level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>> {
+    fn subscribe_logs(&self, level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>> {
+        let code = match level {
+            LogLevel::Debug => 0,
+            LogLevel::Info => 1,
+            LogLevel::Warning => 2,
+            LogLevel::Error => 3,
+            LogLevel::Silent => 4,
+        };
+        self.log_level_gate.store(code, Ordering::SeqCst);
+        notify_log_gate_changed();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.logs.add(tx);
         fanout_stream(rx)
+    }
+
+    fn set_log_stream_paused(&self, paused: bool) {
+        self.log_paused.store(paused, Ordering::SeqCst);
+        notify_log_gate_changed();
     }
 
     fn subscribe_proxy_updates(&self) -> BoxStream<'static, ()> {
@@ -1401,5 +1477,17 @@ impl AndroidRpcBackend {
         }
         drop(handle);
         Ok(out)
+    }
+}
+
+static LOG_WAKE_TX: std::sync::OnceLock<mpsc::UnboundedSender<()>> = std::sync::OnceLock::new();
+
+fn log_wake_tx_set(tx: mpsc::UnboundedSender<()>) {
+    let _ = LOG_WAKE_TX.set(tx);
+}
+
+fn notify_log_gate_changed() {
+    if let Some(tx) = LOG_WAKE_TX.get() {
+        let _ = tx.send(());
     }
 }

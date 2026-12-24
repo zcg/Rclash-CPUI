@@ -536,7 +536,16 @@ fn runtime_card(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         let active = app.client.connections.active_count().to_string();
         let rules = app.client.rules.len().to_string();
         ui.row().w_fill().gap(12).children(|ui| {
-            mini_stat(ui, t(zh, "Core memory", "内核内存"), &memory);
+            if is_desktop() {
+                mini_stat(ui, t(zh, "Core memory", "内核内存"), &memory);
+            } else {
+                // On Android Concord runs inside the UI process, so VmRSS includes UI + core.
+                mini_stat(
+                    ui,
+                    t(zh, "App memory (incl. UI)", "进程内存(含界面)"),
+                    &memory,
+                );
+            }
             mini_stat(ui, t(zh, "Active connections", "活跃连接"), &active);
             mini_stat(ui, t(zh, "Rules", "规则"), &rules);
         });

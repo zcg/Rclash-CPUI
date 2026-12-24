@@ -28,7 +28,18 @@ public class MainActivity extends CpuiActivity {
         nativeActivityCreated(this);
     }
 
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        try {
+            nativeTrimMemory(level);
+        } catch (Throwable ignored) {
+            // Native library may not be loaded yet during very early startup.
+        }
+    }
+
     private static native void nativeActivityCreated(MainActivity self);
+    private static native void nativeTrimMemory(int level);
     private static native void nativeVpnPermissionDenied(String reason);
 
     private void ensureBundledGeoDb() {

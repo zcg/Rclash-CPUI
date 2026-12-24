@@ -49,7 +49,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             .small()
             .clicked()
         {
-            app.client.logs_paused = !app.client.logs_paused;
+            app.client.set_log_paused(!app.client.logs_paused);
         }
         if ui.button(t(zh, "Clear", "清空")).small().clicked() {
             app.client.logs.clear();

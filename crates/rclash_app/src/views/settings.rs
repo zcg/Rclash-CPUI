@@ -195,8 +195,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 ];
                 let mut level = app.client.prefs.managed_log_level;
                 if ui.select(&mut level, &options).w(200.0).changed() {
-                    app.client.prefs.managed_log_level = level;
-                    app.client.save_prefs();
+                    app.client.set_core_log_level(level);
                 }
             });
         }

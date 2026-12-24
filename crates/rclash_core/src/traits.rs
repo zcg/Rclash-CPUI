@@ -49,6 +49,9 @@ pub trait CoreBackend: Send + Sync {
     fn subscribe_logs(&self, level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>>;
 
     /// Optional push notification when proxy groups / node states change (used by in-process hosts).
+    /// Optional: pause/resume the backend's log push stream (so pausing logs in UI actually stops IPC).
+    fn set_log_stream_paused(&self, _paused: bool) {}
+
     fn subscribe_proxy_updates(&self) -> BoxStream<'static, ()> {
         Box::pin(futures::stream::pending())
     }

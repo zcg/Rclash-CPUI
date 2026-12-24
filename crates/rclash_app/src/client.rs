@@ -890,11 +890,12 @@ impl Client {
         }
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let initial_log_level = self.prefs.managed_log_level;
         self.telemetry_task = Some(self.runtime_handle.spawn(async move {
             let mut traffic = backend.subscribe_traffic().fuse();
             let mut memory = backend.subscribe_memory().fuse();
             let mut connections = backend.subscribe_connections().fuse();
-            let mut logs = backend.subscribe_logs(LogLevel::Debug).fuse();
+            let mut logs = backend.subscribe_logs(initial_log_level).fuse();
             let mut proxy_updates = backend.subscribe_proxy_updates().fuse();
             let (mut to, mut mo, mut co, mut lo, mut po) = (true, true, true, true, true);
             loop {
@@ -1380,6 +1381,42 @@ impl Client {
                     result,
                 },
             );
+        });
+    }
+
+    pub fn set_log_paused(&mut self, paused: bool) {
+        self.logs_paused = paused;
+        if paused {
+            self.logs.clear();
+        }
+        if let Some(backend) = &self.backend {
+            backend.set_log_stream_paused(paused);
+        }
+    }
+
+    pub fn set_core_log_level(&mut self, level: LogLevel) {
+        self.prefs.managed_log_level = level;
+        self.config.log_level = level;
+        self.save_prefs();
+        self.logs_level = if level == LogLevel::Silent {
+            LogLevel::Info
+        } else {
+            level
+        };
+        if let Some(backend) = &self.backend {
+            backend.set_log_stream_paused(level == LogLevel::Silent || self.logs_paused);
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_action(false, async move {
+            backend
+                .patch_configs(CoreConfigPatch {
+                    log_level: Some(level),
+                    ..Default::default()
+                })
+                .await?;
+            Ok(None)
         });
     }
 
