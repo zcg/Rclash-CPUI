@@ -767,6 +767,8 @@ pub struct AndroidRpcBackend {
     traffic: Arc<Fanout<TrafficSample>>,
     memory: Arc<Fanout<MemorySample>>,
     conns: Arc<Fanout<ConnectionSnapshot>>,
+    total_up: Arc<std::sync::atomic::AtomicU64>,
+    total_down: Arc<std::sync::atomic::AtomicU64>,
     logs: Arc<Fanout<LogEntry>>,
     log_level_gate: Arc<std::sync::atomic::AtomicU8>,
     log_paused: Arc<AtomicBool>,
@@ -802,12 +804,16 @@ impl AndroidRpcBackend {
         let logs = Arc::new(Fanout::new());
         let conn_map: Arc<Mutex<HashMap<String, ConnectionRecord>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let total_up = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let total_down = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
 
         {
             let traf_fan = Arc::clone(&traffic);
             let mem_fan = Arc::clone(&memory);
             let rpc_c = Arc::clone(&rpc);
+            let total_up_c = Arc::clone(&total_up);
+            let total_down_c = Arc::clone(&total_down);
             spawn_persistent_stream(
                 &handle,
                 &rpc,
@@ -817,11 +823,17 @@ impl AndroidRpcBackend {
                 move |items, _snap, _| {
                     let mut last_up = 0i64;
                     let mut last_down = 0i64;
+                    let mut cum_up = 0i64;
+                    let mut cum_down = 0i64;
                     for item in items {
                         last_up = item.get("up").and_then(|x| x.as_i64()).unwrap_or(0);
                         last_down = item.get("down").and_then(|x| x.as_i64()).unwrap_or(0);
+                        cum_up = item.get("totalUp").and_then(|x| x.as_i64()).unwrap_or(0);
+                        cum_down = item.get("totalDown").and_then(|x| x.as_i64()).unwrap_or(0);
                     }
                     if !items.is_empty() {
+                        let _ = total_up_c.store(cum_up.max(0) as u64, Ordering::Relaxed);
+                        let _ = total_down_c.store(cum_down.max(0) as u64, Ordering::Relaxed);
                         traf_fan.emit(TrafficSample {
                             up: last_up.max(0) as u64,
                             down: last_down.max(0) as u64,
@@ -947,11 +959,13 @@ impl AndroidRpcBackend {
         {
             let conn_fan = Arc::clone(&conns);
             let map_c = Arc::clone(&conn_map);
+            let total_up_c = Arc::clone(&total_up);
+            let total_down_c = Arc::clone(&total_down);
             spawn_persistent_stream(
                 &handle,
                 &rpc,
                 "connection.watch",
-                json!({"counters": true, "credit": 32, "maxBatchMs": 250, "maxBatchBytes": 262144}),
+                json!({"counters": true, "credit": 32, "maxBatchMs": 500, "maxBatchBytes": 51200}),
                 Arc::clone(&alive),
                 move |items, snap, _| {
                     if let Ok(mut map) = map_c.lock() {
@@ -967,7 +981,10 @@ impl AndroidRpcBackend {
                         for item in items {
                             apply_conn_delta(&mut map, item);
                         }
-                        conn_fan.emit(conn_snapshot_from(&map));
+                        let mut snap = conn_snapshot_from(&map);
+                        snap.upload_total = total_up_c.load(Ordering::Relaxed);
+                        snap.download_total = total_down_c.load(Ordering::Relaxed);
+                        conn_fan.emit(snap);
                     }
                 },
             );
@@ -1013,6 +1030,8 @@ impl AndroidRpcBackend {
             traffic,
             memory,
             conns,
+            total_up,
+            total_down,
             logs,
             log_level_gate: log_gate_level,
             log_paused: log_pause_flag,
@@ -1220,7 +1239,10 @@ impl CoreBackend for AndroidRpcBackend {
                 }
             }
             drop(handle);
-            Ok(conn_snapshot_from(&map))
+            let mut snap = conn_snapshot_from(&map);
+            snap.upload_total = self.total_up.load(Ordering::Relaxed);
+            snap.download_total = self.total_down.load(Ordering::Relaxed);
+            Ok(snap)
         })
     }
 
