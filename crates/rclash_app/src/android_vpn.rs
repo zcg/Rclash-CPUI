@@ -30,11 +30,20 @@ struct JavaBridge {
     vpn_service_cls: GlobalRef,
     current_activity: Mutex<Option<WeakRef>>,
 }
-static BRIDGE: OnceLock<JavaBridge> = OnceLock::new();
+static BRIDGE: Mutex<Option<JavaBridge>> = Mutex::new(None);
 
 fn bridge() -> Result<&'static JavaBridge, String> {
-    BRIDGE
+    // SAFETY: initialized once by `init_jni_store` and never replaced or removed for the
+    // lifetime of the process.
+    static BRIDGE_REF: OnceLock<&'static JavaBridge> = OnceLock::new();
+    BRIDGE_REF
         .get()
+        .copied()
+        .or_else(|| {
+            let guard = BRIDGE.lock().ok()?;
+            let b = guard.as_ref()?;
+            Some(*BRIDGE_REF.get_or_init(|| unsafe { &*(b as *const JavaBridge) }))
+        })
         .ok_or_else(|| "JNI bridge not initialized".to_owned())
 }
 
@@ -107,11 +116,18 @@ pub fn init_jni_store(
         .new_weak_ref(activity)
         .map_err(|e| format!("weak activity ref: {e}"))?
         .ok_or_else(|| "null activity".to_owned())?;
-    let _ = BRIDGE.set(JavaBridge {
-        vm,
-        vpn_service_cls: env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?,
-        current_activity: Mutex::new(Some(weak)),
-    });
+    let mut slot = BRIDGE
+        .lock()
+        .map_err(|_| "JNI bridge lock poisoned".to_owned())?;
+    if slot.is_none() {
+        *slot = Some(JavaBridge {
+            vm,
+            vpn_service_cls: env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?,
+            current_activity: Mutex::new(Some(weak)),
+        });
+    } else if let Ok(mut cur) = slot.as_ref().unwrap().current_activity.lock() {
+        *cur = Some(weak);
+    }
     Ok(())
 }
 
@@ -435,15 +451,25 @@ struct BridgeCtx {
     tx: Sender<Event>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
-static APP_EVENTS: OnceLock<BridgeCtx> = OnceLock::new();
+static APP_EVENTS: Mutex<Option<BridgeCtx>> = Mutex::new(None);
 
 pub fn set_bridge(tx: Sender<Event>, waker: Arc<Mutex<Option<Waker>>>, _app_data: PathBuf) {
-    let _ = APP_EVENTS.set(BridgeCtx { tx, waker });
+    if let Ok(mut slot) = APP_EVENTS.lock() {
+        *slot = Some(BridgeCtx { tx, waker });
+    }
+}
+
+fn with_app_events(f: impl FnOnce(&BridgeCtx)) {
+    if let Ok(slot) = APP_EVENTS.lock() {
+        if let Some(ctx) = slot.as_ref() {
+            f(ctx);
+        }
+    }
 }
 
 fn report_error(text: impl Into<String>) {
     let text = text.into();
-    if let Some(ctx) = APP_EVENTS.get() {
+    with_app_events(|ctx| {
         emit(
             ctx,
             Event::Action {
@@ -452,7 +478,7 @@ fn report_error(text: impl Into<String>) {
                 refresh: false,
             },
         );
-    }
+    });
 }
 
 pub fn request_vpn_start(yaml: String, mtu: u32) {
@@ -523,14 +549,10 @@ fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str) {
     prepare_geo_home(&home);
     match run_core_and_tun(fd, &home, &clean, mtu) {
         Ok((base_url, secret)) => {
-            if let Some(ctx) = APP_EVENTS.get() {
-                emit(ctx, Event::AndroidCoreReady { base_url, secret });
-            }
+            with_app_events(|ctx| emit(ctx, Event::AndroidCoreReady { base_url, secret }));
         }
         Err(err) => {
-            if let Some(ctx) = APP_EVENTS.get() {
-                emit(ctx, Event::AndroidCoreStopped);
-            }
+            with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
             report_error(err);
         }
     }
@@ -609,9 +631,7 @@ unsafe extern "system" fn native_stop_tunnel(_env: JNIEnv, _cls: JClass) {
         if let Ok(mut session) = Session::open() {
             let _ = session.call("tun.stop", json!({}));
         }
-        if let Some(ctx) = APP_EVENTS.get() {
-            emit(ctx, Event::AndroidCoreStopped);
-        }
+        with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
     });
 }
 
@@ -624,9 +644,7 @@ unsafe extern "system" fn native_tunnel_failed(
         .get_string(&msg)
         .map(|s| s.into())
         .unwrap_or_else(|_| "VPN establish failed".into());
-    if let Some(ctx) = APP_EVENTS.get() {
-        emit(ctx, Event::AndroidCoreStopped);
-    }
+    with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
     report_error(text);
 }
 
@@ -639,8 +657,6 @@ unsafe extern "system" fn native_vpn_denied(
         .get_string(&msg)
         .map(|s| s.into())
         .unwrap_or_else(|_| "VPN permission denied".into());
-    if let Some(ctx) = APP_EVENTS.get() {
-        emit(ctx, Event::AndroidCoreStopped);
-    }
+    with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
     report_error(text);
 }

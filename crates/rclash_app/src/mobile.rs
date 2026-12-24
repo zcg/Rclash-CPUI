@@ -65,6 +65,11 @@ fn android_main(android: cpui::AndroidApp) {
     if let Err(error) = cpui::run(android, mobile_options(), app) {
         eprintln!("rclash-cpui: {error}");
     }
+    // A second `android_main` call is not possible in this CPUI/winit version: both
+    // `android-activity` and `cpui` store the Activity in one-shot `OnceLock`s. Exit the
+    // process cleanly so Android's `onDestroy` (which waits for `android_main` to return)
+    // cannot deadlock. The OS restarts the app on the next launcher tap.
+    std::process::exit(0);
 }
 
 /// Called by `main` in `ios/main.c`; returns only if the app cannot start.
