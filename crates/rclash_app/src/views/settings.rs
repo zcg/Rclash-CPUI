@@ -185,20 +185,20 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 t(zh, "Allow LAN", "允许局域网连接"),
             );
             ui.switch(&mut app.client.prefs.managed_ipv6, "IPv6");
-            field(ui, t(zh, "Core log level", "内核日志级别"), |ui| {
-                let options = [
-                    (LogLevel::Silent, "silent"),
-                    (LogLevel::Error, "error"),
-                    (LogLevel::Warning, "warning"),
-                    (LogLevel::Info, "info"),
-                    (LogLevel::Debug, "debug"),
-                ];
-                let mut level = app.client.prefs.managed_log_level;
-                if ui.select(&mut level, &options).w(200.0).changed() {
-                    app.client.set_core_log_level(level);
-                }
-            });
         }
+        field(ui, t(zh, "Core log level", "内核日志级别"), |ui| {
+            let options = [
+                (LogLevel::Silent, "silent"),
+                (LogLevel::Error, "error"),
+                (LogLevel::Warning, "warning"),
+                (LogLevel::Info, "info"),
+                (LogLevel::Debug, "debug"),
+            ];
+            let mut level = app.client.prefs.managed_log_level;
+            if ui.select(&mut level, &options).w(200.0).changed() {
+                app.client.set_core_log_level(level);
+            }
+        });
         field(ui, t(zh, "Delay test URL", "延迟测试地址"), |ui| {
             if ui
                 .text_input(&mut app.client.prefs.delay_test_url)

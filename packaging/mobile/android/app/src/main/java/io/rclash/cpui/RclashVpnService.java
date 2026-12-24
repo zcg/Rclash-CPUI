@@ -80,8 +80,8 @@ public class RclashVpnService extends VpnService {
             try {
                 builder.allowBypass();
             } catch (Exception ignored) {}
-            // Keep this app outside its own VPN so controller and DNS to the core never loop.
-            builder.addDisallowedApplication(getPackageName());
+            // Outbound sockets are protected via VpnService.protect (ConcordPlatformHost.protect).
+            // Do not disallow this app: that would bypass the VPN for any socket protect() misses.
             tunFd = builder.establish();
             if (tunFd == null) {
                 throw new IllegalStateException("VpnService.establish() returned null");

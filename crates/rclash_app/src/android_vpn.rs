@@ -517,6 +517,9 @@ fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str, log_level:
         Err(err) => {
             with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
             report_error(err);
+            // The Service already established the TUN and entered foreground; on failure
+            // stop it so we do not leave a dead VPN notification and an unowned tunFd.
+            request_vpn_stop();
         }
     }
 }
