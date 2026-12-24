@@ -121,13 +121,18 @@ pub fn init_jni_store(
         .new_weak_ref(activity)
         .map_err(|e| format!("weak activity ref: {e}"))?
         .ok_or_else(|| "null activity".to_owned())?;
+    let vpn_service_cls = env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?;
+    let protect_method = env
+        .get_static_method_id(&vpn_cls, "protectSocket", "(I)Z")
+        .map_err(|e| format!("protectSocket method id: {e}"))?;
     let mut slot = BRIDGE
         .lock()
         .map_err(|_| "JNI bridge lock poisoned".to_owned())?;
     if slot.is_none() {
         *slot = Some(JavaBridge {
             vm,
-            vpn_service_cls: env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?,
+            vpn_service_cls,
+            protect_method,
             current_activity: Mutex::new(Some(weak)),
         });
     } else if let Ok(mut cur) = slot.as_ref().unwrap().current_activity.lock() {
@@ -184,7 +189,7 @@ unsafe extern "C" fn on_protect(_ctx: *mut c_void, fd: i32) -> bool {
         &b.vpn_service_cls,
         &b.protect_method,
         jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
-        &[JValue::Int(fd)],
+        &[jni::sys::jvalue { i: fd }],
     ) {
         Ok(v) => v.z().unwrap_or(false),
         Err(_) => {

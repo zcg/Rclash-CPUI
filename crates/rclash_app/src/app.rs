@@ -342,18 +342,19 @@ impl App for RclashApp {
     fn close_requested(&mut self, _window: Window) -> bool {
         #[cfg(target_os = "android")]
         {
-            // On Android, releasing the UI surface on stop/close while keeping the VPN service
+            // On Android, releasing telemetry/UI state on close while keeping the VPN service
             // alive avoids holding CPUI + Concord UI state in memory while backgrounded.
             self.client.enter_lightweight();
-            return true;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.tray.is_some() {
-            self.client.enter_lightweight();
-            crate::platform::reclaim_memory();
-            return true;
+        {
+            if self.tray.is_some() {
+                self.client.enter_lightweight();
+                crate::platform::reclaim_memory();
+                return true;
+            }
+            self.client.shutdown();
         }
-        self.client.shutdown();
         true
     }
 }

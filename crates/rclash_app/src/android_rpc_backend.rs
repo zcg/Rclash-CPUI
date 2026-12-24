@@ -229,7 +229,7 @@ impl RpcClient {
         self: &Arc<Self>,
         method: &str,
         params: Value,
-    ) -> Result<(SubHandle, mpsc::UnboundedReceiver<Value>), CoreError> {
+    ) -> Result<(SubHandle, mpsc::Receiver<Value>), CoreError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply_tx, reply_rx) = oneshot::channel();
         let (events_tx, events_rx) = mpsc::channel(64);
