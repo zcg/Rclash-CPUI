@@ -44,8 +44,8 @@ public class MainActivity extends CpuiActivity {
     private static native void nativeVpnPermissionDenied(String reason);
 
     private void ensureBundledGeoDb() {
-        int[] resIds = { R.raw.country_mmdb, R.raw.geosite_dat, R.raw.geoip_dat, R.raw.asn_mmdb };
-        String[] names = { "Country.mmdb", "geosite.dat", "geoip.dat", "ASN.mmdb" };
+        int[] resIds = { R.raw.country_mmdb, R.raw.geosite_dat, R.raw.asn_mmdb };
+        String[] names = { "Country.mmdb", "GeoSite.dat", "ASN.mmdb" };
         File dir = new File(getFilesDir(), "geodb");
         if (!dir.exists()) dir.mkdirs();
         for (int i = 0; i < resIds.length; i++) {

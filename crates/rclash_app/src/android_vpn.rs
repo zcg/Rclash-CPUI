@@ -365,6 +365,8 @@ fn mixed_port() -> u16 {
 }
 
 fn prepare_geo_home(home: &PathBuf) {
+    // Point Concord's GeoStore directly at the single bundled copy in `/files/geodb`
+    // instead of duplicating ~36MB of databases into `/files/concord`.
     let _ = std::fs::create_dir_all(home);
     let src_dir = home.join("../geodb");
     if !src_dir.is_dir() {
@@ -373,14 +375,14 @@ fn prepare_geo_home(home: &PathBuf) {
     for (src_name, dst_name) in [
         ("Country.mmdb", "Country.mmdb"),
         ("geosite.dat", "GeoSite.dat"),
-        ("geoip.dat", "geoip.dat"),
         ("ASN.mmdb", "ASN.mmdb"),
     ] {
         let src = src_dir.join(src_name);
         let dst = home.join(dst_name);
-        if src.is_file() && !dst.exists() {
-            let _ = std::fs::copy(&src, &dst);
+        if dst.is_file() || dst.is_symlink() {
+            continue;
         }
+        let _ = std::os::unix::fs::symlink(&src, &dst);
     }
 }
 
