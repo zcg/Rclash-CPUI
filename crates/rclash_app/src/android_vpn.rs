@@ -133,34 +133,24 @@ pub fn init_jni_store(
 
 unsafe extern "system" fn native_trim_memory(_env: JNIEnv, _cls: JClass, level: jni::sys::jint) {
     // Android TRIM_MEMORY_UI_HIDDEN = 20; BACKGROUND = 40; RUNNING_LOW = 10; RUNNING_CRITICAL = 15.
-    // Avoid running background pressure (which closes idle outbound sessions) on ordinary UI_HIDDEN;
-    // instead just release free allocator pages & pools once.
+    // Concord's `core.releaseMemory` calls `reset_outbound_sessions()`, which closes pooled
+    // AnyTLS/QUIC (Hysteria/Hysteria2) sessions. Only invoke it under real background pressure
+    // (>= 40), never on ordinary UI_HIDDEN (20). `core.setPressure` level 1 maps to
+    // MemoryPressure::None on Concord, so level 10 is intentionally a no-op; level 2 maps to
+    // Warning and expires after Concord's 60s hold timer (level 0 does not clear an existing hold).
     std::thread::spawn(move || {
-        if let Ok(mut s) = Session::open() {
-            if level >= 10 && level < 20 {
-                let p = if level >= 15 { 2 } else { 1 };
-                PRESSURE_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
-                let _ = s.call("core.setPressure", json!({"level": p}));
-            } else if level >= 40 || level == 20 {
+        if level < 20 {
+            return;
+        }
+        if level >= 40 {
+            if let Ok(mut s) = Session::open() {
                 let _ = s.call("core.releaseMemory", json!({}));
-                let _ = s.call("core.setPressure", json!({"level": 0}));
-            } else {
-                let _ = s.call("core.setPressure", json!({"level": 0}));
             }
         }
     });
 }
 
-static PRESSURE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 unsafe extern "system" fn native_activity_created(env: JNIEnv, _cls: JClass, self_obj: JObject) {
-    if PRESSURE_ACTIVE.swap(false, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::spawn(|| {
-            if let Ok(mut s) = Session::open() {
-                let _ = s.call("core.setPressure", json!({"level": 0}));
-            }
-        });
-    }
     if let Ok(b) = bridge() {
         if let Ok(Some(weak)) = env.new_weak_ref(&self_obj) {
             if let Ok(mut slot) = b.current_activity.lock() {
@@ -522,8 +512,10 @@ pub fn request_vpn_start(yaml: String, mtu: u32) {
 /// allocator to return free pages) off the UI thread. Safe to call at any time.
 pub fn request_release_memory() {
     std::thread::spawn(|| {
-        if let Ok(mut s) = Session::open() {
-            let _ = s.call("core.releaseMemory", json!({}));
+        if CORE_STARTED.get().copied().unwrap_or(false) {
+            if let Ok(mut s) = Session::open() {
+                let _ = s.call("core.releaseMemory", json!({}));
+            }
         }
     });
 }
