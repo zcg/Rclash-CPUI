@@ -40,6 +40,7 @@ struct BackupPayload {
 
 #[derive(Debug, Clone, Deserialize)]
 struct NicSnapshot {
+    #[allow(dead_code)]
     interface_name: String,
     #[serde(default)]
     http_enabled: bool,
@@ -47,18 +48,6 @@ struct NicSnapshot {
     http_server: String,
     #[serde(default)]
     http_port: u16,
-    #[serde(default)]
-    https_enabled: bool,
-    #[serde(default)]
-    https_server: String,
-    #[serde(default)]
-    https_port: u16,
-    #[serde(default)]
-    socks_enabled: bool,
-    #[serde(default)]
-    socks_server: String,
-    #[serde(default)]
-    socks_port: u16,
     #[serde(default)]
     bypass_domains: Vec<String>,
 }

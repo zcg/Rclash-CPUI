@@ -12,9 +12,9 @@ use rclash_backend::{
     resolve_core_binary_with_context, select_release_asset, sha256_file,
     shell_proxy_export_snippet, verify_and_extract_archive, verify_sha256_file, CollisionKind,
     ConcordCliValidator, CoreBinarySource, CoreSupervisor, CrashSafeSystemProxy, FetchRoute,
-    GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator, MihomoClient,
-    NicProxySnapshot, OverridePipeline, ProfileStore, RuntimeInjection, SubprocessScriptEngine,
-    SubscriptionFetcher, SystemProxyDriver,
+    GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoClient, NicProxySnapshot,
+    OverridePipeline, ProfileStore, RuntimeInjection, SubprocessScriptEngine, SubscriptionFetcher,
+    SystemProxyDriver,
 };
 use rclash_core::config::{AppPaths, CoreChannel, CoreEngine, ProfileIndex, SubscriptionProxyMode};
 use rclash_core::models::{CoreEndpoint, EndpointTransport, TlsMode};

@@ -2,16 +2,21 @@ use rclash_core::CoreError;
 use rclash_service::{
     prepare_isolated_runtime_dir, render_launchd_plist, render_systemd_unit,
     sanitize_runtime_config, windows_sc_create_args, windows_user_internet_settings_subkey,
-    BinaryPolicy, CrashRecoveryHandler, PeerIdentity, ServiceControllerOverride, ServiceDaemon,
-    ServiceRequest, ServiceResponse,
+    BinaryPolicy, CrashRecoveryHandler, PeerIdentity, ServiceControllerOverride,
 };
+#[cfg(unix)]
+use rclash_service::{ServiceDaemon, ServiceRequest, ServiceResponse};
 use ring::digest;
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+#[cfg(unix)]
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(unix)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Default)]
+#[allow(dead_code)]
 struct RecordingRecovery {
     calls: Mutex<Vec<(PeerIdentity, Option<String>)>>,
 }
