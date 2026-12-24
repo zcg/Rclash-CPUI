@@ -5678,7 +5678,7 @@ dependencies = [
 
 [[package]]
 name = "rclash-app-cpui"
-version = "0.2.8-beta.2"
+version = "0.2.8-beta.3"
 dependencies = [
  "async-channel",
  "block2 0.6.2",

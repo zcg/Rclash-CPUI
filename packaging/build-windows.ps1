@@ -116,17 +116,31 @@ if (-not $DryRun) {
     Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipPath
     $Packages = @($ZipPath)
     if (-not $ZipOnly) {
-        $MakeNSIS = Get-Command makensis.exe -ErrorAction SilentlyContinue
+        # Prefer the real compiler in Bin\makensis.exe over Scoop's outer 2.5KB launcher stub.
+        $MakeNSIS = $null
+        $ScoopNsistool = Get-Command makensis.exe -ErrorAction SilentlyContinue
+        if ($ScoopNsistool) {
+            $resolved = (Resolve-Path $ScoopNsistool.Source).Path
+            $binCandidate = Join-Path (Split-Path -Parent (Split-Path -Parent $resolved)) "Bin\makensis.exe"
+            if (Test-Path $binCandidate) {
+                $MakeNSIS = Get-Item $binCandidate
+            }
+        }
         if (-not $MakeNSIS) {
             $MakeNSIS = Get-Command "${env:ProgramFiles(x86)}\NSIS\makensis.exe" -ErrorAction SilentlyContinue
+        }
+        if (-not $MakeNSIS) {
+            $MakeNSIS = Get-Command makensis.exe -ErrorAction SilentlyContinue
         }
         if (-not $MakeNSIS) { throw "Install NSIS 3 (choco install nsis) or use -ZipOnly." }
         $Metadata = cargo metadata --locked --format-version 1 --no-deps --manifest-path (Join-Path $RootDir "Cargo.toml") | ConvertFrom-Json
         $Version = ($Metadata.packages | Where-Object name -eq "rclash-app-cpui").version
         if (-not $Version) { throw "Cannot read rclash-app-cpui version" }
         $SetupPath = Join-Path $DistDir "Rclash-CPUI-windows-x86_64-setup.exe"
+        Push-Location (Join-Path $RootDir "packaging\windows")
         & $MakeNSIS.Source "/DVERSION=$Version" "/DSTAGE_DIR=$StageDir" "/DOUT_PATH=$SetupPath" `
             (Join-Path $RootDir "packaging\windows\rclash.nsi")
+        Pop-Location
         if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
         $Packages += $SetupPath
     }
