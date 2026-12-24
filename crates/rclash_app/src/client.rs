@@ -569,6 +569,17 @@ impl Client {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            // Restore OS proxy from a previous crash before re-enabling managed mode.
+            let recovery = rclash_backend::CrashSafeSystemProxy::new(
+                self.paths.clone(),
+                std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+            );
+            if let Ok(rclash_backend::RecoveryOutcome::RestoredFromCrash { .. }) =
+                recovery.recover_if_dirty()
+            {
+                self.prefs.sysproxy_enabled = false;
+                self.save_prefs();
+            }
             let manager = GeoDbManager::new(self.paths.clone());
             let _ = manager.initialize_from_bundled(None);
             self.geodb_statuses = manager.statuses();
