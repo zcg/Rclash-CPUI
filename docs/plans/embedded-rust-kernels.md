@@ -109,3 +109,27 @@ embedded-concord = []
 - 内嵌内核崩溃会带崩 `rclash_service`：正式启用前需要把内核运行在独立 Tokio task + 取消安全边界，或仍由 supervisor 监视；这也是本 issue 标记“实验性”的原因。
 - 上游协议/配置 schema 漂移：固定 git rev，并在 `rclash_backend` 校验运行时配置。
 - 移动端不链接 `rclash_service`/子进程逻辑，内嵌方案只在桌面服务进程评估。
+
+## Android 已落地：Concord 内核静态链接进 `librclash_app.so`（2026-12-24）
+
+桌面端与移动端分开处理：
+
+- **桌面端**（macOS / Windows / Linux）：继续使用 `core_supervisor` 拉取外部二进制内核（Concord / Mihomo / meow-rs / clash-rs 可选），**没有**把 Concord 静态链接进桌面程序，所以桌面端使用的 `tokio`、`rustls` 等仍是原版 crates.io 依赖。
+- **Android 端**：`crates/rclash_app/src/android_vpn.rs` 直接把上游 `concord-android` 作为 Cargo crate 依赖链接进同一个 `librclash_app.so`（单个原生库，无运行时 dlopen）。配合 Java 层的 `io.rclash.cpui.MainActivity` 与 `io.rclash.cpui.RclashVpnService`（系统 VPN 授权弹窗 + 前台服务 + TUN 网卡 fd），流量真正在进程内由 Concord 转发。
+
+### 为什么打补丁、为什么对齐版本（原理解释）
+
+1. **上游本身就改了 13 个第三方库的源码**：Concord 为了性能与特定协议（如 TUN 队列 reactor 需要的 `tun-rs::AsyncDevice::into_sync`、`boring` 的 `SslRef` 记录层读取接口、`rustls` 的内核连接交接接口），在它自己的 `vendor/` 目录里改了 `tokio`、`rustls`、`boring`、`tun-rs`、`quinn`、`h3` 等 13 个库的代码，并通过上游根 `Cargo.toml` 的 `[patch.crates-io]` 替换了这些库。
+2. **Cargo 规则会忽略依赖内部的 `[patch]`**：当我们把 `concord-android` 加为普通依赖时，上游的 `[patch]` 表不会自动生效，Cargo 会去 crates.io 下载原版 `tun-rs 2.8.16`、`boring` 和 `rustls`。结果就是上游源码调用 `into_sync` / `read_sequence` 等方法时**找不到方法编译报错**——不是 Concord 代码坏了，而是它依赖自己改过的那版库。
+3. **补丁与版本号必须精确对应**：上游 vendor 目录里的 `boring` 是 `5.4.0`、`rustls` 是 `0.23.46`。Cargo 在 `[patch]` 里如果声明的版本低于依赖要求的小版本（例如依赖要 `^5.4` 却用了 `5.4.0` 或 Cargo 自动选到 `5.7.2`），Cargo 会**同时保留原版新版和补丁版**，Concord 链到了原版新版上，依然报“方法不存在”。所以构建 Android 前必须把这 6 个包锁到 vendor 目录声明的版本。
+4. **为什么 patch 不直接换成最新版依赖**：如果给上游 vendor 的补丁改版本号强行套到最新 `boring` / `rustls` 上，上游 C 结构体绑定（`boring-sys` 的 BoringSSL C 接口、`rustls` 内部方法签名）已经对不上，会因为 API 变更编译失败或产生 ABI 内存崩溃。用 Concord 官方锁定的那组版本是**唯一保证内存安全的组合**。
+5. **补丁为什么不影响桌面端**：`scripts/build-android.py` 只在构建 Android 的那条 `cargo` 命令上用 `--config patch.crates-io...` 传补丁，并在 `finally` 中恢复桌面 `Cargo.lock`，同时 Android 使用独立的 `target-android/` 编译目录。桌面打包脚本（`build-windows.ps1` 等）走正常 `Cargo.lock`，完全不接触补丁。
+
+### 复现构建命令
+
+```bash
+python scripts/build-android.py --abi arm64-v8a          # 真机 release APK
+python scripts/build-android.py --abi arm64-v8a --debug  # debug APK
+```
+
+输出：`dist/android/Rclash-CPUI-android-arm64-release.apk`（已验证包含 `librclash_app.so` 内嵌 `concord_start`/`concord_adopt_fd` 符号、`libc++_shared.so`、GeoDB 资源与完整 INTERNET/VPN 权限声明）。
