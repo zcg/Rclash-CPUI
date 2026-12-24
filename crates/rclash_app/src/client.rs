@@ -886,18 +886,34 @@ impl Client {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.exit_task = Some(self.runtime_handle.spawn(async move {
-            let Some(mut rx) = managed.subscribe_exit().await else {
+            if let Some(mut rx) = managed.subscribe_exit().await {
+                while rx.changed().await.is_ok() {
+                    let msg = rx.borrow().clone();
+                    if let Some(message) = msg {
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::CoreExited {
+                                generation,
+                                message,
+                            },
+                        );
+                        break;
+                    }
+                }
                 return;
-            };
-            while rx.changed().await.is_ok() {
-                let msg = rx.borrow().clone();
-                if let Some(message) = msg {
+            }
+            // Elevated TUN cores live in rclash_service: poll its status so an unexpected
+            // core exit is visible to the UI (subscribe_exit returns None for them).
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if managed.service_core_alive().await == Some(false) {
                     emit(
                         &tx,
                         &waker,
                         Event::CoreExited {
                             generation,
-                            message,
+                            message: "提权内核意外退出".into(),
                         },
                     );
                     break;

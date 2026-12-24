@@ -1435,6 +1435,21 @@ impl ManagedCoreBackend {
         }
     }
 
+    /// Polls the privileged service for whether its owned core is still alive.
+    /// Returns `None` for unprivileged/supervisor-owned cores.
+    pub async fn service_core_alive(&self) -> Option<bool> {
+        let mut guard = self.runtime.lock().await;
+        match guard.as_mut() {
+            Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
+                match ipc.status_detail().await {
+                    Ok(info) => Some(info.running),
+                    Err(_) => Some(false),
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub async fn subscribe_exit(&self) -> Option<watch::Receiver<Option<String>>> {
         let guard = self.runtime.lock().await;
         match guard.as_ref() {
