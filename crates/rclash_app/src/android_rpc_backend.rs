@@ -1341,13 +1341,6 @@ impl CoreBackend for AndroidRpcBackend {
     }
 
     fn subscribe_logs(&self, level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>> {
-        let code = match level {
-            LogLevel::Debug => 0,
-            LogLevel::Info => 1,
-            LogLevel::Warning => 2,
-            LogLevel::Error => 3,
-            LogLevel::Silent => 4,
-        };
         let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.logs.add(tx);
         fanout_stream(rx)
