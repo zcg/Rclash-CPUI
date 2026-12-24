@@ -79,3 +79,18 @@ libc = "0.2"
 flate2 = "1.1"
 cpui = "0.4.3"
 cpui-desktop = "0.4.3"
+
+[patch.crates-io]
+cpufeatures = { path = "vendor/concord/cpufeatures" }
+gotatun = { path = "vendor/concord/gotatun" }
+h3 = { path = "vendor/concord/h3" }
+h3-quinn = { path = "vendor/concord/h3-quinn" }
+boring = { path = "vendor/concord/boring" }
+h2 = { path = "vendor/concord/h2" }
+tun-rs = { path = "vendor/concord/tun-rs" }
+quinn = { path = "vendor/concord/quinn" }
+quinn-proto = { path = "vendor/concord/quinn-proto" }
+shadowsocks = { path = "vendor/concord/shadowsocks" }
+mio = { path = "vendor/concord/mio" }
+tokio = { path = "vendor/concord/tokio" }
+rustls = { path = "vendor/concord/rustls" }

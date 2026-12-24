@@ -52,10 +52,9 @@ jobs:
           echo "CC_aarch64_linux_android=$bin/aarch64-linux-android28-clang" >> "$GITHUB_ENV"
           echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android28-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-      - name: Fetch Concord vendor patches (Android embedded core)
+      - name: Prepare Android NDK clang for embedded Concord build
         if: matrix.target == 'aarch64-linux-android'
         run: |
-          python3 scripts/fetch-concord-vendor.py
           bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           echo "TARGET_CC=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
           echo "TARGET_CXX=$bin/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
@@ -72,7 +71,7 @@ jobs:
           # Provide the SDK cmake path and NDK clang so BoringSSL cross-builds on Linux
           sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
           echo "CMAKE=$(which cmake)" >> "$GITHUB_ENV"
-          python3 scripts/build-android.py --abi arm64-v8a --debug
+          python3 scripts/android-build.py arm64-v8a debug
       - if: always()
         run: |
           echo "### $TARGET" >> "$GITHUB_STEP_SUMMARY"

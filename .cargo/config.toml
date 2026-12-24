@@ -1,0 +1,2 @@
+# Android cross-linker configuration (only used when --target is Android).
+# ANDROID_NDK_HOME may be overridden in your environment.

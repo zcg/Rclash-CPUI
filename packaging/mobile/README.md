@@ -1,6 +1,18 @@
 # Rclash-CPUI 移动端打包骨架
 
-当前移动端使用与桌面端相同的 CPUI 视图与状态层，默认以**远程控制器端点**模式运行；托管内核子进程、托盘、自启动、自动更新和 TUN 服务仅在桌面端提供。Android / iOS 的原生 VPN 宿主（`VpnService` / `NETunnelProvider`）与进程内内核属于后续工作。
+当前 Android 端使用与桌面端相同的 CPUI 视图与状态层，并内嵌 **Concord** 内核（静态链接进 `librclash_app.so`）：
+- **原生 VPN 宿主**：`RclashVpnService`（Android `VpnService`）建立系统 TUN 虚拟网卡，把文件描述符通过 `concord_adopt_fd` 交给进程内 Concord，并通过 `ConcordPlatformHost.protect` 保护内核出站套接字。
+- **进程内 JSON-RPC**：UI 通过 `concord_open_callback` / `concord_send` 与内核直接通信（不走 `127.0.0.1` HTTP/WebSocket），流量、日志、连接、节点变化全部走 Concord 的流式订阅推送（`traffic.watch`、`log.watch`、`connection.watch`、`proxy.watch`）。
+- **iOS / 远程端点**：iOS 原生 Network Extension 仍需单独宿主；移动端也保留远程控制器端点模式。
+- 桌面端托管内核子进程、托盘、自启动和 TUN 服务逻辑不受 Android 实现影响。
+
+一键构建（Windows / Linux，需 `just` 与 Android SDK + NDK）：
+
+```bash
+just android-release   # arm64-v8a release APK -> dist/android/
+just android-debug     # arm64-v8a debug APK
+just android-check     # 仅做 Android 目标 cargo check（最快检查 Android 专用代码）
+```
 
 ## Android
 
