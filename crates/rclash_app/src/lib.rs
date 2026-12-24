@@ -5,6 +5,8 @@
 //! and I/O stays in `rclash_backend`.
 
 #[cfg(target_os = "android")]
+pub mod android_rpc_backend;
+#[cfg(target_os = "android")]
 pub mod android_vpn;
 pub mod app;
 pub mod client;

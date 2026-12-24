@@ -27,7 +27,6 @@ use concord_ffi::{concord_adopt_fd, concord_close, concord_open_callback, concor
 
 struct JavaBridge {
     vm: JavaVM,
-    main_activity_cls: GlobalRef,
     vpn_service_cls: GlobalRef,
     current_activity: Mutex<Option<WeakRef>>,
 }
@@ -95,30 +94,23 @@ pub fn init_jni_store(
             fn_ptr: native_tunnel_failed as *mut c_void,
         },
     ];
-    unsafe {
-        env.register_native_methods(&main_cls, &main_methods)
-            .map_err(|e| format!("register main natives: {e}"))?;
-        env.register_native_methods(&vpn_cls, &vpn_methods)
-            .map_err(|e| format!("register vpn natives: {e}"))?;
-    }
+    env.register_native_methods(&main_cls, &main_methods)
+        .map_err(|e| format!("register main natives: {e}"))?;
+    env.register_native_methods(&vpn_cls, &vpn_methods)
+        .map_err(|e| format!("register vpn natives: {e}"))?;
     let weak = env
         .new_weak_ref(activity)
         .map_err(|e| format!("weak activity ref: {e}"))?
         .ok_or_else(|| "null activity".to_owned())?;
     let _ = BRIDGE.set(JavaBridge {
         vm,
-        main_activity_cls: env.new_global_ref(&main_cls).map_err(|e| e.to_string())?,
         vpn_service_cls: env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?,
         current_activity: Mutex::new(Some(weak)),
     });
     Ok(())
 }
 
-unsafe extern "system" fn native_activity_created(
-    mut env: JNIEnv,
-    _cls: JClass,
-    self_obj: JObject,
-) {
+unsafe extern "system" fn native_activity_created(env: JNIEnv, _cls: JClass, self_obj: JObject) {
     if let Ok(b) = bridge() {
         if let Ok(Some(weak)) = env.new_weak_ref(&self_obj) {
             if let Ok(mut slot) = b.current_activity.lock() {
@@ -176,7 +168,7 @@ unsafe impl Sync for HostWrapper {}
 static PLATFORM_HOST: OnceLock<HostWrapper> = OnceLock::new();
 static CORE_STARTED: OnceLock<bool> = OnceLock::new();
 
-fn ensure_core() -> Result<(), String> {
+pub(crate) fn ensure_core() -> Result<(), String> {
     let started =
         *CORE_STARTED.get_or_init(|| unsafe { concord_start(None, std::ptr::null_mut()) == 0 });
     if !started {
@@ -195,8 +187,9 @@ fn ensure_core() -> Result<(), String> {
     Ok(())
 }
 
-struct Inbox {
-    messages: Mutex<Vec<Value>>,
+pub(crate) struct Inbox {
+    messages: std::sync::Mutex<Vec<Value>>,
+    cv: std::sync::Condvar,
 }
 
 unsafe extern "C" fn on_deliver(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
@@ -207,6 +200,7 @@ unsafe extern "C" fn on_deliver(ctx: *mut c_void, data: *const u8, len: usize) -
     if let Ok(value) = serde_json::from_slice::<Value>(std::slice::from_raw_parts(data, len)) {
         if let Ok(mut list) = inbox.messages.lock() {
             list.push(value);
+            inbox.cv.notify_all();
         }
     }
     true
@@ -218,16 +212,17 @@ unsafe extern "C" fn on_session_release(ctx: *mut c_void) {
     }
 }
 
-struct Session {
-    raw: u64,
-    inbox: Arc<Inbox>,
-    next_id: u64,
+pub(crate) struct Session {
+    pub(crate) raw: u64,
+    pub(crate) inbox: Arc<Inbox>,
+    pub(crate) next_id: u64,
 }
 
 impl Session {
-    fn open() -> Result<Self, String> {
+    pub(crate) fn open() -> Result<Self, String> {
         let inbox: Arc<Inbox> = Arc::new(Inbox {
-            messages: Mutex::new(Vec::new()),
+            messages: std::sync::Mutex::new(Vec::new()),
+            cv: std::sync::Condvar::new(),
         });
         let ctx_ptr = Arc::into_raw(Arc::clone(&inbox)) as *mut c_void;
         let raw = unsafe { concord_open_callback(on_deliver, ctx_ptr, Some(on_session_release)) };
@@ -250,7 +245,7 @@ impl Session {
         Ok(s)
     }
 
-    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let bytes =
@@ -258,28 +253,41 @@ impl Session {
         if unsafe { concord_send(self.raw, bytes.as_ptr(), bytes.len()) } == 0 {
             return Err(format!("concord_send failed for {method}"));
         }
+        let mut guard = self
+            .inbox
+            .messages
+            .lock()
+            .map_err(|_| "inbox lock poisoned".to_owned())?;
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(mut list) = self.inbox.messages.lock() {
-                if let Some(pos) = list
-                    .iter()
-                    .position(|m| m.get("id").and_then(|i| i.as_u64()) == Some(id))
-                {
-                    let reply = list.remove(pos);
-                    if let Some(err) = reply.get("error") {
-                        let msg = err
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("rejected");
-                        return Err(format!("{method}: {msg}"));
-                    }
-                    return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+            if let Some(pos) = guard
+                .iter()
+                .position(|m| m.get("id").and_then(|i| i.as_u64()) == Some(id))
+            {
+                let reply = guard.remove(pos);
+                if let Some(err) = reply.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("rejected");
+                    return Err(format!("{method}: {msg}"));
                 }
+                return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
             }
-            if Instant::now() > deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 return Err(format!("{method} timed out"));
             }
-            std::thread::sleep(Duration::from_millis(15));
+            let remaining = deadline.saturating_duration_since(now);
+            let (g, timeout_res) = self
+                .inbox
+                .cv
+                .wait_timeout(guard, remaining)
+                .map_err(|_| "inbox condvar poisoned".to_owned())?;
+            guard = g;
+            if timeout_res.timed_out() {
+                return Err(format!("{method} timed out"));
+            }
         }
     }
 }
@@ -511,12 +519,10 @@ fn run_core_and_tun(
             json!({
                 "profile": {"path": profile_path.to_string_lossy()},
                 "overlay": {"mixed-port": mixed_port},
-                "host": {"external_controller": addr, "secret": secret},
+                "host": {},
             }),
         )?;
     }
-    std::thread::sleep(Duration::from_millis(250));
-
     if let Ok(mut session) = Session::open() {
         let _ = session.call("tun.stop", json!({}));
     }

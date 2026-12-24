@@ -189,9 +189,6 @@ pub enum Event {
     TunRestart {
         error: Option<String>,
     },
-    Tick {
-        generation: u64,
-    },
     CoreExited {
         generation: u64,
         message: String,
@@ -750,27 +747,17 @@ impl Client {
     }
 
     #[cfg(target_os = "android")]
-    fn connect_android_local(&mut self, base_url: String, secret: String) {
-        let endpoint = CoreEndpoint {
-            id: "android-local-concord".into(),
-            name: "Concord (本地内核)".into(),
-            transport: rclash_core::models::EndpointTransport::Http {
-                base_url: base_url.clone(),
-                tls_mode: rclash_core::models::TlsMode::SystemRoots,
-            },
-            secret: Some(secret),
-            is_auto_discovered: false,
-            is_verge_managed: false,
-            allow_runtime_config_patch: Some(true),
-        };
+    fn connect_android_local(&mut self, _base_url: String, _secret: String) {
+        let test_url = self.prefs.delay_test_url.clone();
         self.generation += 1;
         let generation = self.generation;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            let result = ExternalCoreBackend::new(endpoint);
+        self.health = Health::Connecting;
+        self.runtime_handle.spawn_blocking(move || {
+            let result = crate::android_rpc_backend::AndroidRpcBackend::start(test_url);
             let (backend, error) = match result {
-                Ok(backend) => (Some(Arc::new(backend) as Arc<dyn CoreBackend>), None),
+                Ok(b) => (Some(Arc::new(b) as Arc<dyn CoreBackend>), None),
                 Err(err) => (None, Some(err.to_string())),
             };
             emit(
@@ -897,18 +884,6 @@ impl Client {
         self.spawn_snapshot(generation, backend);
     }
 
-    fn refresh_light(&mut self) {
-        let (Some(backend), generation) = (self.backend.clone(), self.generation) else {
-            return;
-        };
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            let data = managed::fetch_core(backend).await.unwrap_or_default();
-            emit(&tx, &waker, Event::Snapshot { generation, data });
-        });
-    }
-
     fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
         if let Some(task) = self.telemetry_task.take() {
             task.abort();
@@ -920,11 +895,21 @@ impl Client {
             let mut memory = backend.subscribe_memory().fuse();
             let mut connections = backend.subscribe_connections().fuse();
             let mut logs = backend.subscribe_logs(LogLevel::Debug).fuse();
-            let mut ticker = tokio::time::interval(Duration::from_secs(2));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let (mut to, mut mo, mut co, mut lo) = (true, true, true, true);
-            while to || mo || co || lo {
+            let mut proxy_updates = backend.subscribe_proxy_updates().fuse();
+            let (mut to, mut mo, mut co, mut lo, mut po) = (true, true, true, true, true);
+            loop {
+                if !to && !mo && !co && !lo && !po {
+                    break;
+                }
                 tokio::select! {
+                    item = proxy_updates.next(), if po => match item {
+                        Some(()) => {
+                            if let Ok(data) = managed::fetch_core(backend.clone()).await {
+                                emit(&tx, &waker, Event::Snapshot { generation, data });
+                            }
+                        }
+                        None => po = false,
+                    },
                     item = traffic.next(), if to => match item {
                         Some(Ok(sample)) => emit(&tx, &waker, Event::Traffic { generation, sample }),
                         Some(Err(_)) => {}
@@ -945,9 +930,6 @@ impl Client {
                         Some(Err(_)) => {}
                         None => lo = false,
                     },
-                    _ = ticker.tick() => {
-                        emit(&tx, &waker, Event::Tick { generation });
-                    }
                 }
             }
         }));
@@ -1038,11 +1020,6 @@ impl Client {
                         self.health = Health::Error;
                         self.health_error = Some(message.clone());
                         self.last_error = Some(message);
-                    }
-                }
-                Event::Tick { generation } => {
-                    if generation == self.generation && !self.lightweight {
-                        self.refresh_light();
                     }
                 }
                 Event::TunRestart { error } => {

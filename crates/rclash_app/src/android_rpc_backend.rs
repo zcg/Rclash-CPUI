@@ -1,0 +1,1405 @@
+//! Process-internal JSON-RPC backend for the embedded Concord core on Android.
+//!
+//! Uses C-callback FFI (`concord_open_callback` / `concord_send`) — no loopback TCP, no WebSocket.
+//! Stream subscriptions register their receiver BEFORE sending the subscribe RPC, so no early
+//! event (or the reply itself) can be lost. Dropping a stream cancels it on Concord via `$/cancel`.
+
+#![cfg(target_os = "android")]
+#![allow(unsafe_code)]
+
+use crate::android_vpn::ensure_core;
+use concord_ffi::{concord_close, concord_open_callback, concord_send};
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use rclash_core::capabilities::BackendCapabilities;
+use rclash_core::error::CoreError;
+use rclash_core::models::{
+    ConnectionMetadata, ConnectionRecord, ConnectionSnapshot, CoreConfig, CoreConfigPatch,
+    CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot, ProxyGroup,
+    ProxyNode, ProxyProvider, RoutingMode, RuleEntry, RuleProvider, SubscriptionUserinfo,
+    TrafficSample,
+};
+use rclash_core::traits::CoreBackend;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+fn rpc_err(msg: impl Into<String>) -> CoreError {
+    CoreError::Transport(msg.into())
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+struct PendingReq {
+    tx: oneshot::Sender<Result<Value, CoreError>>,
+}
+
+struct OpenSubReq {
+    reply_tx: oneshot::Sender<Result<Value, CoreError>>,
+    events_tx: mpsc::UnboundedSender<Value>,
+}
+
+struct ClientInner {
+    pending: Mutex<HashMap<u64, PendingReq>>,
+    stream_reqs: Mutex<HashMap<u64, OpenSubReq>>,
+    subs: Mutex<HashMap<u64, (u64, mpsc::UnboundedSender<Value>)>>,
+    closed: AtomicBool,
+}
+
+unsafe extern "C" fn release_ctx(ctx: *mut std::ffi::c_void) {
+    if !ctx.is_null() {
+        drop(Box::from_raw(ctx as *mut OnceLock<Weak<RpcClient>>));
+    }
+}
+
+unsafe extern "C" fn deliver_callback(
+    ctx: *mut std::ffi::c_void,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    if ctx.is_null() || data.is_null() || len == 0 {
+        return true;
+    }
+    let slot = &*(ctx as *const OnceLock<Weak<RpcClient>>);
+    let Some(weak) = slot.get() else { return true };
+    let Some(client) = weak.upgrade() else {
+        return true;
+    };
+    if client.inner.closed.load(Ordering::SeqCst) {
+        return true;
+    }
+    let bytes = std::slice::from_raw_parts(data, len);
+    let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+        return true;
+    };
+    if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+        let result = if let Some(err) = val.get("error") {
+            Err(rpc_err(
+                err.get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("RPC error")
+                    .to_owned(),
+            ))
+        } else {
+            Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        };
+        if let Ok(mut p) = client.inner.pending.lock() {
+            if let Some(entry) = p.remove(&id) {
+                let _ = entry.tx.send(result);
+                return true;
+            }
+        }
+        if let Ok(mut reqs) = client.inner.stream_reqs.lock() {
+            if let Some(req) = reqs.remove(&id) {
+                if let Ok(v) = &result {
+                    if let Some(sub_id) = v.get("sub").and_then(|s| s.as_u64()) {
+                        if let Some(snap) = v.get("snapshot") {
+                            let _ = req.events_tx.send(json!({"__snapshot": snap}));
+                        }
+                        if let Ok(mut subs) = client.inner.subs.lock() {
+                            subs.insert(sub_id, (id, req.events_tx.clone()));
+                        }
+                    }
+                }
+                let _ = req.reply_tx.send(result);
+            }
+        }
+    } else if val.get("method").and_then(|m| m.as_str()) == Some("$/event") {
+        if let Some(params) = val.get("params") {
+            if let Some(sub_id) = params.get("sub").and_then(|s| s.as_u64()) {
+                if let Ok(subs) = client.inner.subs.lock() {
+                    if let Some((_, tx)) = subs.get(&sub_id) {
+                        let _ = tx.send(params.clone());
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+struct RpcClient {
+    raw: u64,
+    next_id: AtomicU64,
+    inner: Arc<ClientInner>,
+}
+
+impl RpcClient {
+    fn open(rt: &tokio::runtime::Handle) -> Result<Arc<Self>, CoreError> {
+        let slot = Box::new(OnceLock::<Weak<RpcClient>>::new());
+        let slot_ptr = Box::into_raw(slot);
+        let raw = unsafe {
+            concord_open_callback(
+                deliver_callback,
+                slot_ptr as *mut std::ffi::c_void,
+                Some(release_ctx),
+            )
+        };
+        if raw == 0 {
+            unsafe {
+                let _ = Box::from_raw(slot_ptr);
+            }
+            return Err(rpc_err("concord_open_callback returned 0"));
+        }
+        let client = Arc::new(RpcClient {
+            raw,
+            next_id: AtomicU64::new(1),
+            inner: Arc::new(ClientInner {
+                pending: Mutex::new(HashMap::new()),
+                stream_reqs: Mutex::new(HashMap::new()),
+                subs: Mutex::new(HashMap::new()),
+                closed: AtomicBool::new(false),
+            }),
+        });
+        let _ = unsafe { (*slot_ptr).set(Arc::downgrade(&client)) };
+        // Handshake once on this session.
+        let _ = rt.block_on(client.call(
+            "core.hello",
+            json!({
+                "protocol": {"min": 1, "max": 1},
+                "client": {"name": "rclash-cpui", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        ))?;
+        Ok(client)
+    }
+
+    fn send_notification(&self, method: &str, params: Value) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let body = json!({"jsonrpc": "2.0", "method": method, "params": params}).to_string();
+        unsafe {
+            concord_send(self.raw, body.as_ptr(), body.len());
+        }
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, CoreError> {
+        self.call_timeout(method, params, Duration::from_secs(30))
+            .await
+    }
+
+    async fn call_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, CoreError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(rpc_err("RPC session closed"));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut p) = self.inner.pending.lock() {
+            p.insert(id, PendingReq { tx });
+        } else {
+            return Err(rpc_err("pending lock poisoned"));
+        }
+        let body =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let sent = unsafe { concord_send(self.raw, body.as_ptr(), body.len()) } != 0;
+        if !sent {
+            if let Ok(mut p) = self.inner.pending.lock() {
+                p.remove(&id);
+            }
+            return Err(rpc_err(format!("concord_send failed for {method}")));
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(rpc_err(format!("RPC channel closed for {method}"))),
+            Err(_) => {
+                if let Ok(mut p) = self.inner.pending.lock() {
+                    p.remove(&id);
+                }
+                self.send_notification("$/cancel", json!({"id": id}));
+                Err(rpc_err(format!("RPC timeout: {method}")))
+            }
+        }
+    }
+
+    /// Opens a push subscription. Receivers are registered in the callback thread BEFORE the
+    /// reply future resolves, so events arriving immediately after the reply cannot be dropped.
+    /// Snapshot (if any) is delivered on the returned channel first as `{"__snapshot": ...}`.
+    async fn open_sub(
+        self: &Arc<Self>,
+        method: &str,
+        params: Value,
+    ) -> Result<(SubHandle, mpsc::UnboundedReceiver<Value>), CoreError> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
+        self.inner
+            .stream_reqs
+            .lock()
+            .map_err(|_| rpc_err("stream_reqs lock"))?
+            .insert(
+                id,
+                OpenSubReq {
+                    reply_tx,
+                    events_tx,
+                },
+            );
+        let body =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        let sent = unsafe { concord_send(self.raw, body.as_ptr(), body.len()) } != 0;
+        if !sent {
+            if let Ok(mut m) = self.inner.stream_reqs.lock() {
+                m.remove(&id);
+            }
+            return Err(rpc_err(format!("concord_send failed for {method}")));
+        }
+        let reply = match tokio::time::timeout(Duration::from_secs(30), reply_rx).await {
+            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Err(e))) => return Err(e),
+            _ => {
+                if let Ok(mut m) = self.inner.stream_reqs.lock() {
+                    m.remove(&id);
+                }
+                self.send_notification("$/cancel", json!({"id": id}));
+                return Err(rpc_err(format!("subscription timeout: {method}")));
+            }
+        };
+        let sub_id = reply
+            .get("sub")
+            .and_then(|s| s.as_u64())
+            .ok_or_else(|| rpc_err(format!("missing sub id in {method} reply")))?;
+        Ok((
+            SubHandle {
+                rpc: Arc::clone(self),
+                sub_id,
+                req_id: id,
+            },
+            events_rx,
+        ))
+    }
+}
+
+struct SubHandle {
+    rpc: Arc<RpcClient>,
+    sub_id: u64,
+    req_id: u64,
+}
+
+impl Drop for SubHandle {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.rpc.inner.subs.lock() {
+            m.remove(&self.sub_id);
+        }
+        self.rpc
+            .send_notification("$/cancel", json!({"id": self.req_id}));
+    }
+}
+
+/// Runs one push subscription on the shared session. Re-subscribes automatically on `resync`
+/// (Concord ends the stream after resync) or stream end. No periodic polling.
+fn spawn_persistent_stream<F>(
+    rt: &tokio::runtime::Handle,
+    rpc: &Arc<RpcClient>,
+    method: &'static str,
+    params: Value,
+    is_alive: Arc<AtomicBool>,
+    on_event: F,
+) where
+    F: Fn(&[Value], Option<&Value>, &Arc<RpcClient>) + Send + Sync + 'static,
+{
+    let rpc = Arc::clone(rpc);
+    let on_event = Arc::new(on_event);
+    rt.spawn(async move {
+        let mut backoff_ms = 200u64;
+        while is_alive.load(Ordering::SeqCst) && !rpc.inner.closed.load(Ordering::SeqCst) {
+            let opened = rpc.open_sub(method, params.clone()).await;
+            let Ok((handle, mut rx)) = opened else {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(5000);
+                continue;
+            };
+            backoff_ms = 200;
+            let mut reopen = false;
+            while is_alive.load(Ordering::SeqCst) && !rpc.inner.closed.load(Ordering::SeqCst) {
+                match rx.recv().await {
+                    Some(msg) => {
+                        if let Some(snap) = msg.get("__snapshot") {
+                            on_event(&[], Some(snap), &rpc);
+                            continue;
+                        }
+                        rpc.send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
+                        if msg.get("resync").and_then(|b| b.as_bool()).unwrap_or(false) {
+                            reopen = true;
+                            break;
+                        }
+                        if let Some(items) = msg.get("data").and_then(|d| d.as_array()) {
+                            if !items.is_empty() {
+                                on_event(items, None, &rpc);
+                            }
+                        }
+                    }
+                    None => {
+                        reopen = true;
+                        break;
+                    }
+                }
+            }
+            drop(handle);
+            if !reopen {
+                break;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Parsers (field names verified against Concord crates/proto/src/types)
+// ---------------------------------------------------------------------------
+
+fn parse_mode(v: Option<&str>) -> RoutingMode {
+    match v.unwrap_or("rule").to_ascii_lowercase().as_str() {
+        "global" => RoutingMode::Global,
+        "direct" => RoutingMode::Direct,
+        _ => RoutingMode::Rule,
+    }
+}
+
+fn mode_str(m: RoutingMode) -> &'static str {
+    match m {
+        RoutingMode::Global => "global",
+        RoutingMode::Direct => "direct",
+        RoutingMode::Rule => "rule",
+    }
+}
+
+fn log_level_str(l: LogLevel) -> &'static str {
+    match l {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Warning => "warning",
+        LogLevel::Error => "error",
+        LogLevel::Silent => "silent",
+    }
+}
+
+fn parse_log_level(s: &str) -> LogLevel {
+    match s.to_ascii_lowercase().as_str() {
+        "debug" => LogLevel::Debug,
+        "warning" | "warn" => LogLevel::Warning,
+        "error" => LogLevel::Error,
+        "silent" => LogLevel::Silent,
+        _ => LogLevel::Info,
+    }
+}
+
+fn core_config_from(v: &Value) -> CoreConfig {
+    CoreConfig {
+        mixed_port: v.get("mixedPort").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+        port: v.get("port").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+        socks_port: v.get("socksPort").and_then(|x| x.as_u64()).unwrap_or(0) as u16,
+        allow_lan: v.get("allowLan").and_then(|x| x.as_bool()).unwrap_or(false),
+        ipv6: v.get("ipv6").and_then(|x| x.as_bool()).unwrap_or(false),
+        mode: parse_mode(v.get("mode").and_then(|x| x.as_str())),
+        log_level: parse_log_level(v.get("logLevel").and_then(|x| x.as_str()).unwrap_or("info")),
+        tun: v.get("tun").and_then(|t| {
+            if t.is_null() {
+                return None;
+            }
+            Some(rclash_core::models::TunConfig {
+                enable: t.get("enable").and_then(|x| x.as_bool()).unwrap_or(false),
+                device: t
+                    .get("device")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                stack: t
+                    .get("stack")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("mixed")
+                    .to_owned(),
+            })
+        }),
+    }
+}
+
+/// Builds a `ProxiesSnapshot` from `proxy.groups` (`{order, groups:[...], nodes:[...]}`) and
+/// `proxy.states` (`{proxies:[{name, udp, alive, history:[{time, delay}]}]}`), plus `hidden` groups.
+fn build_proxies_snapshot(groups_v: &Value, states_v: &Value) -> ProxiesSnapshot {
+    let mut delays = HashMap::new();
+    let mut alives = HashMap::new();
+    let mut udps = HashMap::new();
+    if let Some(arr) = states_v.get("proxies").and_then(|x| x.as_array()) {
+        for p in arr {
+            if let Some(name) = p.get("name").and_then(|x| x.as_str()) {
+                let d = p
+                    .get("history")
+                    .and_then(|h| h.as_array())
+                    .and_then(|h| h.last())
+                    .and_then(|rec| rec.get("delay"))
+                    .and_then(|d| d.as_u64())
+                    .filter(|&d| d > 0)
+                    .map(|d| d as u32);
+                delays.insert(name.to_owned(), d);
+                if let Some(a) = p.get("alive").and_then(|x| x.as_bool()) {
+                    alives.insert(name.to_owned(), a);
+                }
+                if let Some(u) = p.get("udp").and_then(|x| x.as_bool()) {
+                    udps.insert(name.to_owned(), u);
+                }
+            }
+        }
+    }
+
+    let mut raw_groups: Vec<ProxyGroup> = Vec::new();
+    if let Some(arr) = groups_v.get("groups").and_then(|x| x.as_array()) {
+        for g in arr {
+            let hidden = g.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false);
+            let name = g
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if name.is_empty() || hidden {
+                continue;
+            }
+            let now = g
+                .get("now")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
+            let all = g
+                .get("all")
+                .and_then(|x| x.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let delay = delays.get(&now).copied().flatten();
+            raw_groups.push(ProxyGroup {
+                name,
+                group_type: g
+                    .get("type")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                now,
+                all,
+                hidden,
+                icon: g
+                    .get("icon")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_owned(),
+                delay,
+            });
+        }
+    }
+    // Respect `order` if present.
+    if let Some(order) = groups_v.get("order").and_then(|o| o.as_array()) {
+        let mut rank = HashMap::new();
+        for (i, n) in order.iter().filter_map(|x| x.as_str()).enumerate() {
+            rank.entry(n.to_owned()).or_insert(i);
+        }
+        raw_groups.sort_by_key(|g| rank.get(&g.name).copied().unwrap_or(usize::MAX));
+    }
+
+    // Collect every member referenced by visible groups, plus all `nodes` entries.
+    let mut member_names = std::collections::BTreeSet::new();
+    for g in &raw_groups {
+        for n in &g.all {
+            member_names.insert(n.clone());
+        }
+    }
+    let mut nodes = BTreeMap::new();
+    if let Some(arr) = groups_v.get("nodes").and_then(|x| x.as_array()) {
+        for n in arr {
+            if let Some(name) = n.get("name").and_then(|x| x.as_str()) {
+                member_names.insert(name.to_owned());
+                nodes.insert(
+                    name.to_owned(),
+                    ProxyNode {
+                        name: name.to_owned(),
+                        node_type: n
+                            .get("type")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_owned(),
+                        alive: alives.get(name).copied().unwrap_or(true),
+                        udp: udps.get(name).copied().unwrap_or(false),
+                        delay: delays.get(name).copied().flatten(),
+                    },
+                );
+            }
+        }
+    }
+    for name in member_names {
+        nodes.entry(name.clone()).or_insert_with(|| ProxyNode {
+            name: name.clone(),
+            node_type: "Proxy".into(),
+            alive: alives.get(&name).copied().unwrap_or(true),
+            udp: udps.get(&name).copied().unwrap_or(false),
+            delay: delays.get(&name).copied().flatten(),
+        });
+    }
+    ProxiesSnapshot {
+        groups: raw_groups,
+        nodes,
+    }
+}
+
+fn parse_conn_record(v: &Value) -> ConnectionRecord {
+    let id = v.get("id").map(|i| i.to_string()).unwrap_or_default();
+    let chains: Vec<_> = v
+        .get("chains")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::to_owned)
+                .map(Into::into)
+                .collect()
+        })
+        .unwrap_or_default();
+    let start_ms = v.get("start").and_then(|t| t.as_i64()).unwrap_or(0);
+    ConnectionRecord {
+        id,
+        metadata: ConnectionMetadata {
+            network: (v.get("network").and_then(|x| x.as_str()).unwrap_or("tcp")).into(),
+            conn_type: v
+                .get("inboundType")
+                .and_then(|x| x.as_str())
+                .unwrap_or("tun")
+                .into(),
+            source_ip: (v.get("sourceIp").and_then(|x| x.as_str()).unwrap_or("")).into(),
+            destination_ip: v
+                .get("destinationIp")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+            source_port: v
+                .get("sourcePort")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .to_string()
+                .into(),
+            destination_port: v
+                .get("destinationPort")
+                .and_then(|x| x.as_u64())
+                .unwrap_or(0)
+                .to_string()
+                .into(),
+            host: (v.get("host").and_then(|x| x.as_str()).unwrap_or("")).into(),
+            process: (v.get("process").and_then(|x| x.as_str()).unwrap_or("")).into(),
+            process_path: v
+                .get("processPath")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned(),
+            remote_destination: v
+                .get("remoteDestination")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .into(),
+        },
+        upload: v.get("upload").and_then(|x| x.as_u64()).unwrap_or(0),
+        download: v.get("download").and_then(|x| x.as_u64()).unwrap_or(0),
+        start: start_ms.to_string(),
+        chains,
+        rule: (v.get("rule").and_then(|x| x.as_str()).unwrap_or("")).into(),
+        rule_payload: (v.get("rulePayload").and_then(|x| x.as_str()).unwrap_or("")).into(),
+    }
+}
+
+fn apply_conn_delta(map: &mut HashMap<String, ConnectionRecord>, item: &Value) {
+    if let Some(arr) = item.get("opened").and_then(|x| x.as_array()) {
+        for c in arr {
+            let rec = parse_conn_record(c);
+            map.insert(rec.id.clone(), rec);
+        }
+    }
+    if let Some(arr) = item.get("counters").and_then(|x| x.as_array()) {
+        for c in arr {
+            let key = c.get("id").map(|v| v.to_string()).unwrap_or_default();
+            if let Some(rec) = map.get_mut(&key) {
+                rec.upload = c
+                    .get("upload")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(rec.upload);
+                rec.download = c
+                    .get("download")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(rec.download);
+            }
+        }
+    }
+    if let Some(arr) = item.get("closed").and_then(|x| x.as_array()) {
+        for id in arr {
+            map.remove(&id.to_string());
+        }
+    }
+}
+
+fn conn_snapshot_from(map: &HashMap<String, ConnectionRecord>) -> ConnectionSnapshot {
+    let mut upload_total = 0u64;
+    let mut download_total = 0u64;
+    for r in map.values() {
+        upload_total = upload_total.saturating_add(r.upload);
+        download_total = download_total.saturating_add(r.download);
+    }
+    ConnectionSnapshot {
+        upload_total,
+        download_total,
+        connections: map.values().cloned().collect(),
+    }
+}
+
+fn parse_proxy_providers(v: &Value) -> Vec<ProxyProvider> {
+    v.get("providers")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("proxy"))
+                .map(|p| ProxyProvider {
+                    name: p
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    vehicle_type: p
+                        .get("vehicleType")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("HTTP")
+                        .to_owned(),
+                    updated_at: p
+                        .get("updatedAt")
+                        .and_then(|x| x.as_i64())
+                        .map(|t| t.to_string()),
+                    proxy_count: p.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
+                    subscription_info: p.get("subscriptionInfo").and_then(|s| {
+                        if s.is_null() {
+                            return None;
+                        }
+                        Some(SubscriptionUserinfo {
+                            upload: s.get("upload").and_then(|x| x.as_u64()).unwrap_or(0),
+                            download: s.get("download").and_then(|x| x.as_u64()).unwrap_or(0),
+                            total: s.get("total").and_then(|x| x.as_u64()).unwrap_or(0),
+                            expire: s.get("expire").and_then(|x| x.as_i64()),
+                        })
+                    }),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_rule_providers(v: &Value) -> Vec<RuleProvider> {
+    v.get("providers")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|p| p.get("type").and_then(|t| t.as_str()) == Some("rule"))
+                .map(|p| RuleProvider {
+                    name: p
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    vehicle_type: p
+                        .get("vehicleType")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("HTTP")
+                        .to_owned(),
+                    behavior: p
+                        .get("behavior")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("domain")
+                        .to_owned(),
+                    updated_at: p
+                        .get("updatedAt")
+                        .and_then(|x| x.as_i64())
+                        .map(|t| t.to_string()),
+                    rule_count: p.get("count").and_then(|x| x.as_u64()).unwrap_or(0),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------
+// AndroidRpcBackend
+// ---------------------------------------------------------------------------
+
+struct Fanout<T: Clone> {
+    senders: Mutex<Vec<tokio::sync::mpsc::UnboundedSender<T>>>,
+}
+
+impl<T: Clone> Fanout<T> {
+    fn new() -> Self {
+        Self {
+            senders: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn add(&self, tx: tokio::sync::mpsc::UnboundedSender<T>) {
+        if let Ok(mut list) = self.senders.lock() {
+            list.retain(|s| !s.is_closed());
+            list.push(tx);
+        }
+    }
+
+    fn emit(&self, item: T) {
+        if let Ok(mut list) = self.senders.lock() {
+            list.retain(|tx| tx.send(item.clone()).is_ok());
+        }
+    }
+}
+
+pub struct AndroidRpcBackend {
+    rpc: Arc<RpcClient>,
+    rt: Option<Arc<tokio::runtime::Runtime>>,
+    alive: Arc<AtomicBool>,
+
+    version: String,
+    traffic: Arc<Fanout<TrafficSample>>,
+    memory: Arc<Fanout<MemorySample>>,
+    conns: Arc<Fanout<ConnectionSnapshot>>,
+    logs: Arc<Fanout<LogEntry>>,
+    proxy_events: tokio::sync::broadcast::Sender<()>,
+    proxy_cache: Arc<Mutex<ProxiesSnapshot>>,
+}
+
+impl AndroidRpcBackend {
+    pub fn start(_test_url: String) -> Result<Self, CoreError> {
+        ensure_core().map_err(rpc_err)?;
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("rclash-concord-rpc")
+                .enable_all()
+                .build()
+                .map_err(|e| rpc_err(format!("build RPC runtime: {e}")))?,
+        );
+        let handle = rt.handle().clone();
+        let rpc = RpcClient::open(&handle)?;
+
+        let version = handle.block_on(async {
+            rpc.call("core.capabilities", json!({}))
+                .await
+                .ok()
+                .and_then(|v| v.get("version").and_then(|x| x.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "Concord".to_owned())
+        });
+
+        let proxy_events = tokio::sync::broadcast::channel(64).0;
+        let traffic = Arc::new(Fanout::new());
+        let memory = Arc::new(Fanout::new());
+        let conns = Arc::new(Fanout::new());
+        let logs = Arc::new(Fanout::new());
+        let proxy_cache = Arc::new(Mutex::new(ProxiesSnapshot {
+            groups: Vec::new(),
+            nodes: BTreeMap::new(),
+        }));
+        let proxy_groups_raw: Arc<Mutex<Value>> =
+            Arc::new(Mutex::new(json!({"groups": [], "nodes": []})));
+        let conn_map: Arc<Mutex<HashMap<String, ConnectionRecord>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        {
+            let traf_fan = Arc::clone(&traffic);
+            let mem_fan = Arc::clone(&memory);
+            let rpc_c = Arc::clone(&rpc);
+            spawn_persistent_stream(
+                &handle,
+                &rpc,
+                "traffic.watch",
+                json!({"intervalMs": 1000, "credit": 64}),
+                Arc::clone(&alive),
+                move |items, _snap, _| {
+                    let mut last_up = 0i64;
+                    let mut last_down = 0i64;
+                    for item in items {
+                        last_up = item.get("up").and_then(|x| x.as_i64()).unwrap_or(0);
+                        last_down = item.get("down").and_then(|x| x.as_i64()).unwrap_or(0);
+                    }
+                    if !items.is_empty() {
+                        traf_fan.emit(TrafficSample {
+                            up: last_up.max(0) as u64,
+                            down: last_down.max(0) as u64,
+                            timestamp_secs: now_secs(),
+                        });
+                        // Memory follows traffic activity (and 1s cadence while traffic flows).
+                        let rpc_m = Arc::clone(&rpc_c);
+                        let mem_fan_c = Arc::clone(&mem_fan);
+                        tokio::spawn(async move {
+                            if let Ok(stats) = rpc_m.call("core.stats", json!({})).await {
+                                let rss = stats.get("rss").and_then(|x| x.as_u64()).unwrap_or(0);
+                                if rss > 0 {
+                                    mem_fan_c.emit(MemorySample {
+                                        inuse: rss,
+                                        oslimit: 0,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                },
+            );
+        }
+
+        // 2) Logs push stream (level MUST be lowercase: Concord LogLevel serde uses lowercase).
+        {
+            let log_fan = Arc::clone(&logs);
+            spawn_persistent_stream(
+                &handle,
+                &rpc,
+                "log.watch",
+                json!({"level": "debug", "ignoreLogLevel": true, "credit": 64}),
+                Arc::clone(&alive),
+                move |items, _snap, _| {
+                    for item in items {
+                        let level = parse_log_level(
+                            item.get("level").and_then(|x| x.as_str()).unwrap_or("info"),
+                        );
+                        let payload = item
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        let time_ms = item.get("time").and_then(|x| x.as_i64()).unwrap_or(0);
+                        let ts = if time_ms > 10_000_000_000 {
+                            (time_ms / 1000) as u64
+                        } else {
+                            time_ms.max(0) as u64
+                        };
+                        log_fan.emit(LogEntry {
+                            level,
+                            payload,
+                            timestamp_secs: if ts > 0 { ts } else { now_secs() },
+                        });
+                    }
+                },
+            );
+        }
+
+        // 3) Connections push stream (snapshot + deltas applied per Concord ordering rules).
+        {
+            let conn_fan = Arc::clone(&conns);
+            let map_c = Arc::clone(&conn_map);
+            spawn_persistent_stream(
+                &handle,
+                &rpc,
+                "connection.watch",
+                json!({"counters": true, "credit": 64}),
+                Arc::clone(&alive),
+                move |items, snap, _| {
+                    if let Ok(mut map) = map_c.lock() {
+                        if let Some(snap) = snap {
+                            map.clear();
+                            if let Some(arr) = snap.get("connections").and_then(|c| c.as_array()) {
+                                for c in arr {
+                                    let r = parse_conn_record(c);
+                                    map.insert(r.id.clone(), r);
+                                }
+                            }
+                        }
+                        for item in items {
+                            apply_conn_delta(&mut map, item);
+                        }
+                        conn_fan.emit(conn_snapshot_from(&map));
+                    }
+                },
+            );
+        }
+
+        // 4) Proxy g
+        let (dirty_tx, mut dirty_rx) = mpsc::unbounded_channel::<()>();
+        // 4) Proxy groups/nodes push stream + coalesced refresh worker (purely event-driven).
+        {
+            let rpc_c = Arc::clone(&rpc);
+            let alive_c = Arc::clone(&alive);
+            let cache_c = Arc::clone(&proxy_cache);
+            let raw_c = Arc::clone(&proxy_groups_raw);
+            let ptx = proxy_events.clone();
+            handle.spawn(async move {
+                while dirty_rx.recv().await.is_some() {
+                    if !alive_c.load(Ordering::SeqCst) || rpc_c.inner.closed.load(Ordering::SeqCst)
+                    {
+                        break;
+                    }
+                    while dirty_rx.try_recv().is_ok() {}
+                    let groups = rpc_c.call("proxy.groups", json!({})).await;
+                    let states = rpc_c.call("proxy.states", json!({})).await;
+                    if let (Ok(g), Ok(s)) = (groups, states) {
+                        let snap = build_proxies_snapshot(&g, &s);
+                        if let Ok(mut c) = cache_c.lock() {
+                            *c = snap;
+                        }
+                        if let Ok(mut raw) = raw_c.lock() {
+                            *raw = g;
+                        }
+                        let _ = ptx.send(());
+                    }
+                }
+            });
+        }
+        {
+            let dirty_tx_stream = dirty_tx.clone();
+            handle.spawn({
+                let rpc_c = Arc::clone(&rpc);
+                let raw_init = Arc::clone(&proxy_groups_raw);
+                async move {
+                    if let Ok(g) = rpc_c.call("proxy.groups", json!({})).await {
+                        if let Ok(mut raw) = raw_init.lock() {
+                            *raw = g;
+                        }
+                        let _ = dirty_tx.send(());
+                    }
+                }
+            });
+            let raw_c = Arc::clone(&proxy_groups_raw);
+            spawn_persistent_stream(
+                &handle,
+                &rpc,
+                "proxy.watch",
+                json!({"credit": 64}),
+                Arc::clone(&alive),
+                move |items, snap, _| {
+                    if let Ok(mut raw) = raw_c.lock() {
+                        if let Some(snap) = snap {
+                            if snap.get("groups").is_some() {
+                                *raw = snap.clone();
+                            }
+                        }
+                        for delta in items {
+                            apply_proxy_delta(&mut raw, delta);
+                        }
+                        let _ = dirty_tx_stream.send(());
+                    }
+                },
+            );
+        }
+
+        Ok(AndroidRpcBackend {
+            rpc,
+            rt: Some(rt),
+            alive,
+            version,
+            traffic,
+            memory,
+            conns,
+            logs,
+            proxy_events,
+            proxy_cache,
+        })
+    }
+}
+
+impl Drop for AndroidRpcBackend {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.rpc.inner.closed.store(true, Ordering::SeqCst);
+        concord_close(self.rpc.raw);
+        // Drop all sender handles so every pending rx.recv()/oneshot::Receiver resolves immediately
+        // with EOF and background stream tasks exit without holding an Arc<RpcClient> reference cycle.
+        if let Ok(mut subs) = self.rpc.inner.subs.lock() {
+            subs.clear();
+        }
+        if let Ok(mut pending) = self.rpc.inner.pending.lock() {
+            pending.clear();
+        }
+        if let Ok(mut reqs) = self.rpc.inner.stream_reqs.lock() {
+            reqs.clear();
+        }
+        // Dropping a Tokio runtime from inside a Tokio worker panics; move drop to a plain thread.
+        if let Some(rt) = self.rt.take() {
+            std::thread::spawn(move || drop(rt));
+        }
+    }
+}
+
+fn apply_proxy_delta(cur: &mut Value, delta: &Value) {
+    if let Some(order) = delta.get("order") {
+        cur["order"] = order.clone();
+    }
+    for key in ["groups", "nodes"] {
+        let Some(new_items) = delta.get(key).and_then(|x| x.as_array()) else {
+            continue;
+        };
+        let mut list = cur
+            .get(key)
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default();
+        for item in new_items {
+            let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|e| e.get("name").and_then(|n| n.as_str()) == Some(name))
+            {
+                *existing = item.clone();
+            } else {
+                list.push(item.clone());
+            }
+        }
+        cur[key] = Value::Array(list);
+    }
+    if let Some(removed) = delta.get("removed").and_then(|x| x.as_array()) {
+        let gone: Vec<&str> = removed.iter().filter_map(|x| x.as_str()).collect();
+        for key in ["groups", "nodes"] {
+            if let Some(arr) = cur.get_mut(key).and_then(|x| x.as_array_mut()) {
+                arr.retain(|e| {
+                    !gone.contains(&e.get("name").and_then(|n| n.as_str()).unwrap_or(""))
+                });
+            }
+        }
+    }
+}
+
+fn fanout_stream<T: Send + 'static>(
+    rx: tokio::sync::mpsc::UnboundedReceiver<T>,
+) -> BoxStream<'static, Result<T, CoreError>> {
+    Box::pin(futures::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Some(item) => Some((Ok(item), rx)),
+            None => None,
+        }
+    }))
+}
+
+impl CoreBackend for AndroidRpcBackend {
+    fn capabilities(&self) -> BackendCapabilities {
+        let mut c = BackendCapabilities::managed();
+        c.is_managed = false;
+        c.can_control_sysproxy = false;
+        c.can_control_tun = true;
+        c
+    }
+
+    fn endpoint(&self) -> Option<&CoreEndpoint> {
+        None
+    }
+
+    fn get_version(&self) -> BoxFuture<'_, Result<CoreVersion, CoreError>> {
+        let ver = self.version.clone();
+        Box::pin(async move {
+            Ok(CoreVersion {
+                meta: false,
+                version: ver,
+            })
+        })
+    }
+
+    fn get_configs(&self) -> BoxFuture<'_, Result<CoreConfig, CoreError>> {
+        Box::pin(async move {
+            let v = self.rpc.call("config.general", json!({})).await?;
+            Ok(core_config_from(&v))
+        })
+    }
+
+    fn patch_configs(&self, patch: CoreConfigPatch) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let mut p = serde_json::Map::new();
+            if let Some(m) = patch.mode {
+                p.insert("mode".into(), json!(mode_str(m)));
+            }
+            if let Some(v) = patch.allow_lan {
+                p.insert("allowLan".into(), json!(v));
+            }
+            if let Some(v) = patch.ipv6 {
+                p.insert("ipv6".into(), json!(v));
+            }
+            if let Some(l) = patch.log_level {
+                p.insert("logLevel".into(), json!(log_level_str(l)));
+            }
+            if let Some(mp) = patch.mixed_port {
+                p.insert("mixedPort".into(), json!(mp));
+            }
+            if !p.is_empty() {
+                self.rpc.call("config.patch", Value::Object(p)).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn get_proxies(&self) -> BoxFuture<'_, Result<ProxiesSnapshot, CoreError>> {
+        Box::pin(async move {
+            let (groups, states) = futures::try_join!(
+                self.rpc.call("proxy.groups", json!({})),
+                self.rpc.call("proxy.states", json!({}))
+            )?;
+            Ok(build_proxies_snapshot(&groups, &states))
+        })
+    }
+
+    fn select_proxy(&self, group: String, node: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call("proxy.select", json!({"group": group, "proxy": node}))
+                .await?;
+            // Push stream (`proxy.watch`) will also notify; trigger immediate refresh for snappy UI.
+            let _ = self.invalidate_proxy_cache().await;
+            Ok(())
+        })
+    }
+
+    fn test_group_delay(
+        &self,
+        group: String,
+        url: String,
+        timeout_ms: u32,
+    ) -> BoxFuture<'_, Result<BTreeMap<String, u32>, CoreError>> {
+        Box::pin(async move {
+            // Concord `delay.run` accepts `proxies: [groupName]` (DelayTarget::Named resolves group members).
+            self.run_delay_stream(vec![group], url, timeout_ms).await
+        })
+    }
+
+    fn test_proxy_delay(
+        &self,
+        name: String,
+        url: String,
+        timeout_ms: u32,
+    ) -> BoxFuture<'_, Result<u32, CoreError>> {
+        Box::pin(async move {
+            let v = self
+                .rpc
+                .call_timeout(
+                    "delay.test",
+                    json!({"proxy": name, "url": url, "timeout": timeout_ms}),
+                    Duration::from_millis(timeout_ms as u64 + 5000),
+                )
+                .await?;
+            let value = v.get("value").and_then(|x| x.as_i64()).unwrap_or(-2);
+            if value > 0 {
+                Ok(value as u32)
+            } else {
+                Err(rpc_err(if value == -1 {
+                    "节点测速超时".to_owned()
+                } else {
+                    "节点连接失败".to_owned()
+                }))
+            }
+        })
+    }
+
+    fn get_proxy_providers(&self) -> BoxFuture<'_, Result<Vec<ProxyProvider>, CoreError>> {
+        Box::pin(async move {
+            let v = self.rpc.call("provider.list", json!({})).await?;
+            Ok(parse_proxy_providers(&v))
+        })
+    }
+
+    fn refresh_proxy_provider(&self, name: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call("provider.update", json!({"name": name}))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn get_connections(&self) -> BoxFuture<'_, Result<ConnectionSnapshot, CoreError>> {
+        Box::pin(async move {
+            let (handle, mut rx) = self.rpc.open_sub("connection.watch", json!({})).await?;
+            let mut map = HashMap::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, rx.recv()).await {
+                    Ok(Some(msg)) => {
+                        if let Some(snap) = msg.get("__snapshot") {
+                            if let Some(arr) = snap.get("connections").and_then(|c| c.as_array()) {
+                                for c in arr {
+                                    let r = parse_conn_record(c);
+                                    map.insert(r.id.clone(), r);
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            drop(handle);
+            Ok(conn_snapshot_from(&map))
+        })
+    }
+
+    fn close_connection(&self, id: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            if let Ok(num) = id.parse::<u64>() {
+                self.rpc
+                    .call("connection.close", json!({"ids": [num]}))
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn close_all_connections(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call("connection.close", json!({"all": true}))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn get_rules(&self) -> BoxFuture<'_, Result<Vec<RuleEntry>, CoreError>> {
+        Box::pin(async move {
+            let v = self.rpc.call("rule.list", json!({})).await?;
+            let arr = v
+                .get("rules")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Ok(arr
+                .iter()
+                .map(|r| RuleEntry {
+                    rule_type: (r.get("type").and_then(|x| x.as_str()).unwrap_or("")).into(),
+                    payload: (r.get("payload").and_then(|x| x.as_str()).unwrap_or("")).into(),
+                    proxy: (r.get("target").and_then(|x| x.as_str()).unwrap_or("")).into(),
+                    size: None,
+                })
+                .collect())
+        })
+    }
+
+    fn get_rule_providers(&self) -> BoxFuture<'_, Result<Vec<RuleProvider>, CoreError>> {
+        Box::pin(async move {
+            let v = self.rpc.call("provider.list", json!({})).await?;
+            Ok(parse_rule_providers(&v))
+        })
+    }
+
+    fn refresh_rule_provider(&self, name: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call("provider.update", json!({"name": name}))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn subscribe_traffic(&self) -> BoxStream<'static, Result<TrafficSample, CoreError>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.traffic.add(tx);
+        fanout_stream(rx)
+    }
+
+    fn subscribe_memory(&self) -> BoxStream<'static, Result<MemorySample, CoreError>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.memory.add(tx);
+        fanout_stream(rx)
+    }
+
+    fn subscribe_connections(&self) -> BoxStream<'static, Result<ConnectionSnapshot, CoreError>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.conns.add(tx);
+        fanout_stream(rx)
+    }
+
+    fn subscribe_logs(&self, _level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.logs.add(tx);
+        fanout_stream(rx)
+    }
+
+    fn subscribe_proxy_updates(&self) -> BoxStream<'static, ()> {
+        let rx = self.proxy_events.subscribe();
+        Box::pin(futures::stream::unfold(
+            rx,
+            move |mut rx: tokio::sync::broadcast::Receiver<()>| async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(()) => return Some(((), rx)),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            },
+        ))
+    }
+}
+
+impl AndroidRpcBackend {
+    async fn invalidate_proxy_cache(&self) -> Result<(), CoreError> {
+        let (groups, states) = futures::try_join!(
+            self.rpc.call("proxy.groups", json!({})),
+            self.rpc.call("proxy.states", json!({}))
+        )?;
+        if let Ok(mut c) = self.proxy_cache.lock() {
+            *c = build_proxies_snapshot(&groups, &states);
+        }
+        let _ = self.proxy_events.send(());
+        Ok(())
+    }
+
+    /// Consumes `delay.run` events strictly until `{"type":"done"}` (never a sleep guess).
+    async fn run_delay_stream(
+        &self,
+        proxies: Vec<String>,
+        url: String,
+        timeout_ms: u32,
+    ) -> Result<BTreeMap<String, u32>, CoreError> {
+        let mut req = json!({"proxies": proxies, "timeout": timeout_ms});
+        if !url.is_empty() {
+            req["url"] = json!(url);
+        }
+        let (handle, mut rx) = self.rpc.open_sub("delay.run", req).await?;
+        let mut out = BTreeMap::new();
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(timeout_ms as u64 + 15_000);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Some(msg)) => {
+                    if msg.get("__snapshot").is_some() {
+                        continue;
+                    }
+                    self.rpc
+                        .send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
+                    if let Some(arr) = msg.get("data").and_then(|d| d.as_array()) {
+                        for item in arr {
+                            match item.get("type").and_then(|t| t.as_str()) {
+                                Some("result") => {
+                                    if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                                        if let Some(v) = item
+                                            .get("value")
+                                            .and_then(|v| v.as_i64())
+                                            .filter(|&v| v > 0)
+                                        {
+                                            out.insert(name.to_owned(), v as u32);
+                                        }
+                                    }
+                                }
+                                Some("done") => {
+                                    drop(handle);
+                                    return Ok(out);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        drop(handle);
+        Ok(out)
+    }
+}

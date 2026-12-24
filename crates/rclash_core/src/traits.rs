@@ -47,6 +47,11 @@ pub trait CoreBackend: Send + Sync {
     fn subscribe_memory(&self) -> BoxStream<'static, Result<MemorySample, CoreError>>;
     fn subscribe_connections(&self) -> BoxStream<'static, Result<ConnectionSnapshot, CoreError>>;
     fn subscribe_logs(&self, level: LogLevel) -> BoxStream<'static, Result<LogEntry, CoreError>>;
+
+    /// Optional push notification when proxy groups / node states change (used by in-process hosts).
+    fn subscribe_proxy_updates(&self) -> BoxStream<'static, ()> {
+        Box::pin(futures::stream::pending())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
