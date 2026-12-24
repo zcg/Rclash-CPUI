@@ -634,6 +634,26 @@ fn apply_conn_delta(map: &mut HashMap<String, ConnectionRecord>, item: &Value) {
             }
         }
     }
+    // Concord sends `ended` for every closed connection, including those that opened and
+    // failed within the same delta. Keep a minimal record so failed dials remain visible
+    // in the "Closed" list and final traffic counters are not lost before removal.
+    if let Some(arr) = item.get("ended").and_then(|x| x.as_array()) {
+        for end in arr {
+            let key = end.get("id").map(|v| v.to_string()).unwrap_or_default();
+            if key.is_empty() {
+                continue;
+            }
+            let entry = map.entry(key).or_insert_with(|| ConnectionRecord {
+                id: end.get("id").map(|v| v.to_string()).unwrap_or_default(),
+                ..Default::default()
+            });
+            if let Some(msg) = end.get("message").and_then(|x| x.as_str()) {
+                if !msg.is_empty() {
+                    entry.rule_payload = msg.into();
+                }
+            }
+        }
+    }
     if let Some(arr) = item.get("closed").and_then(|x| x.as_array()) {
         for id in arr {
             map.remove(&id.to_string());
@@ -1328,8 +1348,6 @@ impl CoreBackend for AndroidRpcBackend {
             LogLevel::Error => 3,
             LogLevel::Silent => 4,
         };
-        self.log_level_gate.store(code, Ordering::SeqCst);
-        notify_log_gate_changed();
         let (tx, rx) = tokio::sync::mpsc::channel(FANOUT_QUEUE);
         self.logs.add(tx);
         fanout_stream(rx)
