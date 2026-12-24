@@ -954,6 +954,8 @@ impl Client {
         }
         self.lightweight = true;
         self.stop_telemetry();
+        self.rx.close();
+        while self.rx.try_recv().is_ok() {}
         self.connections.clear();
         self.connection_rows.clear();
         self.connection_rows.shrink_to_fit();
@@ -981,6 +983,7 @@ impl Client {
             return;
         }
         self.lightweight = false;
+        self.rx = self.tx.open();
         if let Some(backend) = self.backend.clone() {
             let generation = self.generation;
             self.spawn_snapshot(generation, backend.clone());
