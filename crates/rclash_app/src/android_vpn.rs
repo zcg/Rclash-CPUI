@@ -28,8 +28,13 @@ use concord_ffi::{concord_adopt_fd, concord_close, concord_open_callback, concor
 struct JavaBridge {
     vm: JavaVM,
     vpn_service_cls: GlobalRef,
+    protect_method: jni::objects::JStaticMethodID,
     current_activity: Mutex<Option<WeakRef>>,
 }
+
+// SAFETY: `JStaticMethodID` is a valid jmethodID for the lifetime of the loaded class.
+unsafe impl Send for JavaBridge {}
+unsafe impl Sync for JavaBridge {}
 static BRIDGE: Mutex<Option<JavaBridge>> = Mutex::new(None);
 
 fn bridge() -> Result<&'static JavaBridge, String> {
@@ -160,18 +165,25 @@ unsafe extern "system" fn native_activity_created(env: JNIEnv, _cls: JClass, sel
     }
 }
 
+unsafe extern "C" fn on_thread_start(_ctx: *mut c_void) {
+    // Attach each Concord runtime thread once for its whole lifetime; `on_protect` then only
+    // does `GetEnv` instead of a full ART attach/detach cycle per outbound socket.
+    if let Ok(b) = bridge() {
+        if let Ok(vm) = jni::JavaVM::from_raw(b.vm.get_java_vm_pointer()) {
+            let _ = vm.attach_current_thread_permanently();
+        }
+    }
+}
+
 unsafe extern "C" fn on_protect(_ctx: *mut c_void, fd: i32) -> bool {
     let Ok(b) = bridge() else { return false };
     let Ok(mut env) = b.vm.attach_current_thread() else {
         return false;
     };
-    let Ok(cls_obj) = env.new_local_ref(&b.vpn_service_cls) else {
-        return false;
-    };
-    match env.call_static_method(
-        jni::objects::JClass::from(cls_obj),
-        "protectSocket",
-        "(I)Z",
+    match env.call_static_method_unchecked(
+        &b.vpn_service_cls,
+        &b.protect_method,
+        jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
         &[JValue::Int(fd)],
     ) {
         Ok(v) => v.z().unwrap_or(false),
@@ -209,8 +221,8 @@ static PLATFORM_HOST: OnceLock<HostWrapper> = OnceLock::new();
 static CORE_STARTED: OnceLock<bool> = OnceLock::new();
 
 pub(crate) fn ensure_core() -> Result<(), String> {
-    let started =
-        *CORE_STARTED.get_or_init(|| unsafe { concord_start(None, std::ptr::null_mut()) == 0 });
+    let started = *CORE_STARTED
+        .get_or_init(|| unsafe { concord_start(Some(on_thread_start), std::ptr::null_mut()) == 0 });
     if !started {
         return Err("Concord in-process runtime failed to start".into());
     }
