@@ -32,6 +32,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 libc = "0.2"
+serde_yaml_ng.workspace = true
 concord-android = { git = "https://github.com/concord-net/concord", rev = "0b9ec3d6200428f03647bda4de7a534878021aa7" }
 concord-ffi = { git = "https://github.com/concord-net/concord", rev = "0b9ec3d6200428f03647bda4de7a534878021aa7" }
 

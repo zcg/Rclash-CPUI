@@ -17,6 +17,7 @@ public class RclashVpnService extends VpnService {
     public static final String EXTRA_YAML = "yaml";
     public static final String EXTRA_MTU = "mtu";
     public static final String EXTRA_HOME = "home";
+    public static final String EXTRA_LOG_LEVEL = "logLevel";
 
     private static volatile RclashVpnService active;
     private ParcelFileDescriptor tunFd;
@@ -48,6 +49,7 @@ public class RclashVpnService extends VpnService {
             String yaml = intent.getStringExtra(EXTRA_YAML);
             int mtu = intent.getIntExtra(EXTRA_MTU, 9000);
             String home = intent.getStringExtra(EXTRA_HOME);
+            String logLevel = intent.getStringExtra(EXTRA_LOG_LEVEL);
             if (yaml == null || yaml.trim().isEmpty() || home == null) {
                 nativeTunnelFailed("Profile YAML is empty");
                 stopSelf();
@@ -55,12 +57,12 @@ public class RclashVpnService extends VpnService {
             }
             stopping = false;
             startForegroundNotice();
-            establishAndStart(yaml == null ? "" : yaml, mtu, home);
+            establishAndStart(yaml == null ? "" : yaml, mtu, home, logLevel == null ? "info" : logLevel);
         }
         return START_NOT_STICKY;
     }
 
-    private void establishAndStart(String yaml, int mtu, String home) {
+    private void establishAndStart(String yaml, int mtu, String home, String logLevel) {
         try {
             if (tunFd != null) {
                 return;
@@ -89,7 +91,7 @@ public class RclashVpnService extends VpnService {
             int rawFd = dup.detachFd();
             File dir = new File(home);
             dir.mkdirs();
-            nativeStartTunnel(rawFd, yaml, mtu, dir.getAbsolutePath());
+            nativeStartTunnel(rawFd, yaml, mtu, dir.getAbsolutePath(), logLevel);
         } catch (Exception e) {
             closeFd();
             nativeTunnelFailed(e.getMessage() == null ? e.toString() : e.getMessage());
@@ -155,7 +157,7 @@ public class RclashVpnService extends VpnService {
         startForeground(1, b.build());
     }
 
-    private static native void nativeStartTunnel(int fd, String yaml, int mtu, String home);
+    private static native void nativeStartTunnel(int fd, String yaml, int mtu, String home, String logLevel);
     private static native void nativeStopTunnel();
     private static native void nativeTunnelFailed(String error);
 }

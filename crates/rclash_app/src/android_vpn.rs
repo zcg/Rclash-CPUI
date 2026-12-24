@@ -94,7 +94,7 @@ pub fn init_jni_store(
     let vpn_methods = [
         jni::NativeMethod {
             name: "nativeStartTunnel".into(),
-            sig: "(ILjava/lang/String;ILjava/lang/String;)V".into(),
+            sig: "(ILjava/lang/String;ILjava/lang/String;Ljava/lang/String;)V".into(),
             fn_ptr: native_start_tunnel as *mut c_void,
         },
         jni::NativeMethod {
@@ -338,74 +338,13 @@ impl Drop for Session {
     }
 }
 
-struct ControllerConfig {
-    port: u16,
-    mixed_port: u16,
-    secret: String,
-}
-static CTRL: OnceLock<Mutex<Option<ControllerConfig>>> = OnceLock::new();
 static CORE_INITIALIZED: OnceLock<Mutex<bool>> = OnceLock::new();
 
-fn controller_config() -> (u16, u16, String) {
-    let slot = CTRL.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = slot.lock() {
-        if let Some(cfg) = g.as_ref() {
-            return (cfg.port, cfg.mixed_port, cfg.secret.clone());
-        }
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|l| l.local_addr().ok().map(|a| a.port()))
-            .unwrap_or(19090);
-        let mixed_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|l| l.local_addr().ok().map(|a| a.port()))
-            .unwrap_or(17890);
-        let secret = format!("{:016x}", rand_u64());
-        *g = Some(ControllerConfig {
-            port,
-            mixed_port,
-            secret: secret.clone(),
-        });
-        return (port, mixed_port, secret);
-    }
-    (19090, 17890, "rclash-local".into())
-}
-
-fn rand_u64() -> u64 {
-    use std::io::Read;
-    let mut b = [0u8; 8];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    u64::from_le_bytes(b)
-        ^ std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(7)
-}
-
-fn strip_tun_section(yaml: &str) -> String {
-    let mut out = String::new();
-    let mut in_tun = false;
-    for line in yaml.lines() {
-        if line.starts_with("tun:") {
-            in_tun = true;
-            continue;
-        }
-        if in_tun {
-            if line.starts_with(' ')
-                || line.starts_with('\t')
-                || line.trim().is_empty()
-                || line.trim_start().starts_with('#')
-            {
-                continue;
-            }
-            in_tun = false;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
+fn mixed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+        .unwrap_or(17890)
 }
 
 fn prepare_geo_home(home: &PathBuf) {
@@ -471,7 +410,7 @@ fn report_error(text: impl Into<String>) {
     });
 }
 
-pub fn request_vpn_start(yaml: String, mtu: u32) {
+pub fn request_vpn_start(yaml: String, mtu: u32, log_level: &str) {
     let Ok(b) = bridge() else {
         report_error("JNI bridge not initialized");
         return;
@@ -497,11 +436,19 @@ pub fn request_vpn_start(yaml: String, mtu: u32) {
         report_error("Failed to encode profile YAML");
         return;
     };
+    let Ok(jlevel) = env.new_string(log_level) else {
+        report_error("Failed to encode log level");
+        return;
+    };
     if let Err(e) = env.call_method(
         &act_obj,
         "requestLocalVpn",
-        "(Ljava/lang/String;I)V",
-        &[JValue::Object(&jyaml.into()), JValue::Int(mtu as i32)],
+        "(Ljava/lang/String;ILjava/lang/String;)V",
+        &[
+            JValue::Object(&jyaml.into()),
+            JValue::Int(mtu as i32),
+            JValue::Object(&jlevel.into()),
+        ],
     ) {
         let _ = env.exception_clear();
         report_error(format!("Cannot start VPN: {e}"));
@@ -535,13 +482,20 @@ pub fn request_vpn_stop() {
     }
 }
 
-fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str) {
+fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str, log_level: &str) {
     let home = PathBuf::from(home_str);
-    let clean = strip_tun_section(yaml);
     prepare_geo_home(&home);
-    match run_core_and_tun(fd, &home, &clean, mtu) {
-        Ok((base_url, secret)) => {
-            with_app_events(|ctx| emit(ctx, Event::AndroidCoreReady { base_url, secret }));
+    match run_core_and_tun(fd, &home, yaml, mtu, log_level) {
+        Ok(()) => {
+            with_app_events(|ctx| {
+                emit(
+                    ctx,
+                    Event::AndroidCoreReady {
+                        base_url: String::new(),
+                        secret: String::new(),
+                    },
+                )
+            });
         }
         Err(err) => {
             with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
@@ -555,32 +509,47 @@ fn run_core_and_tun(
     home: &PathBuf,
     yaml: &str,
     mtu: u32,
-) -> Result<(String, String), String> {
+    log_level: &str,
+) -> Result<(), String> {
     ensure_core()?;
     let profile_path = home.join("profile.yaml");
     std::fs::write(&profile_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
-    let (port, mixed_port, secret) = controller_config();
-    let addr = format!("127.0.0.1:{port}");
+    let mixed_port = mixed_port();
     let init_slot = CORE_INITIALIZED.get_or_init(|| Mutex::new(false));
     {
         let mut inited = init_slot.lock().map_err(|_| "init lock poisoned")?;
         let mut session = Session::open()?;
         if !*inited {
+            let sdk_int = std::env::var("RCLASH_CPUI_SDK_INT")
+                .ok()
+                .and_then(|v| v.parse::<i32>().ok())
+                .unwrap_or(34);
             session.call(
                 "core.init",
-                json!({"home": home.to_string_lossy(), "sdkInt": 34}),
+                json!({"home": home.to_string_lossy(), "sdkInt": sdk_int}),
             )?;
             *inited = true;
+        }
+        // Concord's `config.apply` merges `profile + overlay` via `ProfileSource::Merged`,
+        // which only retains `proxies`/`proxy-groups`/`sub-rules` from the profile and
+        // `rules` from the overlay; every other key must be passed in the overlay.
+        // Parse the user profile with serde_yaml_ng and hand the whole document as the
+        // overlay so `proxy-providers`, `rule-providers`, `dns`, `hosts`, etc. survive.
+        let mut overlay: serde_json::Value =
+            serde_yaml_ng::from_str(yaml).map_err(|e| format!("invalid profile YAML: {e}"))?;
+        if !overlay.is_object() {
+            return Err("profile YAML must be a mapping".into());
+        }
+        if let Some(map) = overlay.as_object_mut() {
+            map.insert("mixed-port".into(), json!(mixed_port));
+            map.insert("log-level".into(), json!(log_level));
+            map.remove("tun");
         }
         session.call(
             "config.apply",
             json!({
                 "profile": {"path": profile_path.to_string_lossy()},
-                "overlay": {
-                    "mixed-port": mixed_port,
-                    "log-level": "info",
-                    "find-process-mode": "off",
-                },
+                "overlay": overlay,
                 "host": {},
             }),
         )?;
@@ -602,7 +571,7 @@ fn run_core_and_tun(
             "dns": ["1.1.1.1", "223.5.5.5"],
         }),
     )?;
-    Ok((format!("http://{addr}"), secret))
+    Ok(())
 }
 
 unsafe extern "system" fn native_start_tunnel(
@@ -612,10 +581,17 @@ unsafe extern "system" fn native_start_tunnel(
     yaml: jni::objects::JString,
     mtu: jni::sys::jint,
     home: jni::objects::JString,
+    log_level: jni::objects::JString,
 ) {
     let yaml_str: String = env.get_string(&yaml).map(|s| s.into()).unwrap_or_default();
     let home_str: String = env.get_string(&home).map(|s| s.into()).unwrap_or_default();
-    std::thread::spawn(move || launch_core_and_tun(fd, &yaml_str, mtu as u32, &home_str));
+    let log_level_str: String = env
+        .get_string(&log_level)
+        .map(|s| s.into())
+        .unwrap_or_else(|_| "info".into());
+    std::thread::spawn(move || {
+        launch_core_and_tun(fd, &yaml_str, mtu as u32, &home_str, &log_level_str)
+    });
 }
 
 unsafe extern "system" fn native_stop_tunnel(_env: JNIEnv, _cls: JClass) {

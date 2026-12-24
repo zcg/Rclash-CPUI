@@ -14,6 +14,7 @@ public class MainActivity extends CpuiActivity {
     private static final int REQ_VPN = 9001;
     private String pendingYaml = "";
     private int pendingMtu = 9000;
+    private String pendingLogLevel = "info";
 
     @Override
     protected void onCreate(Bundle state) {
@@ -59,13 +60,14 @@ public class MainActivity extends CpuiActivity {
         }
     }
 
-    public void requestLocalVpn(String yaml, int mtu) {
+    public void requestLocalVpn(String yaml, int mtu, String logLevel) {
         runOnUiThread(() -> {
             pendingYaml = yaml;
             pendingMtu = mtu;
+            pendingLogLevel = logLevel == null ? "info" : logLevel;
             Intent prepare = VpnService.prepare(this);
             if (prepare == null) {
-                startVpnServiceInternal(pendingYaml, pendingMtu);
+                startVpnServiceInternal(pendingYaml, pendingMtu, pendingLogLevel);
             } else {
                 try {
                     startActivityForResult(prepare, REQ_VPN);
@@ -82,18 +84,19 @@ public class MainActivity extends CpuiActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VPN) {
             if (resultCode == RESULT_OK) {
-                startVpnServiceInternal(pendingYaml, pendingMtu);
+                startVpnServiceInternal(pendingYaml, pendingMtu, pendingLogLevel);
             } else {
                 nativeVpnPermissionDenied("VPN permission was denied");
             }
         }
     }
 
-    private void startVpnServiceInternal(String yaml, int mtu) {
+    private void startVpnServiceInternal(String yaml, int mtu, String logLevel) {
         Intent intent = new Intent(getApplicationContext(), RclashVpnService.class);
         intent.setAction(RclashVpnService.ACTION_START);
         intent.putExtra(RclashVpnService.EXTRA_YAML, yaml);
         intent.putExtra(RclashVpnService.EXTRA_MTU, mtu);
+        intent.putExtra(RclashVpnService.EXTRA_LOG_LEVEL, logLevel);
         intent.putExtra(RclashVpnService.EXTRA_HOME, getFilesDir().getAbsolutePath() + "/concord");
         startForegroundService(intent);
     }

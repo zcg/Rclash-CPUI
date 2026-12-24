@@ -737,7 +737,14 @@ impl Client {
         self.health_error = None;
         self.last_error = None;
         self.notice = Some("正在请求系统 VPN 权限并启动本地内核...".into());
-        crate::android_vpn::request_vpn_start(yaml, 9000);
+        let log_level = match self.prefs.managed_log_level {
+            LogLevel::Debug => "debug",
+            LogLevel::Info => "info",
+            LogLevel::Warning => "warning",
+            LogLevel::Error => "error",
+            LogLevel::Silent => "silent",
+        };
+        crate::android_vpn::request_vpn_start(yaml, 9000, log_level);
     }
 
     #[cfg(target_os = "ios")]
