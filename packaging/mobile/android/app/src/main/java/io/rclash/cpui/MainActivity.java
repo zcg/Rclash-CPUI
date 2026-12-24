@@ -27,6 +27,13 @@ public class MainActivity extends CpuiActivity {
     protected void onResume() {
         super.onResume();
         nativeActivityCreated(this);
+        nativeUiResumed();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        nativeUiStopped();
     }
 
     @Override
@@ -41,6 +48,8 @@ public class MainActivity extends CpuiActivity {
 
     private static native void nativeActivityCreated(MainActivity self);
     private static native void nativeTrimMemory(int level);
+    private static native void nativeUiStopped();
+    private static native void nativeUiResumed();
     private static native void nativeVpnPermissionDenied(String reason);
 
     private void ensureBundledGeoDb() {

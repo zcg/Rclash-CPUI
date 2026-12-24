@@ -86,6 +86,16 @@ pub fn init_jni_store(
             fn_ptr: native_trim_memory as *mut c_void,
         },
         jni::NativeMethod {
+            name: "nativeUiStopped".into(),
+            sig: "()V".into(),
+            fn_ptr: native_ui_stopped as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeUiResumed".into(),
+            sig: "()V".into(),
+            fn_ptr: native_ui_resumed as *mut c_void,
+        },
+        jni::NativeMethod {
             name: "nativeActivityCreated".into(),
             sig: "(Lio/rclash/cpui/MainActivity;)V".into(),
             fn_ptr: native_activity_created as *mut c_void,
@@ -139,6 +149,14 @@ pub fn init_jni_store(
         *cur = Some(weak);
     }
     Ok(())
+}
+
+unsafe extern "system" fn native_ui_stopped(_env: JNIEnv, _cls: JClass) {
+    with_app_events(|ctx| emit(ctx, Event::UiBackgrounded));
+}
+
+unsafe extern "system" fn native_ui_resumed(_env: JNIEnv, _cls: JClass) {
+    with_app_events(|ctx| emit(ctx, Event::UiForegrounded));
 }
 
 unsafe extern "system" fn native_trim_memory(_env: JNIEnv, _cls: JClass, level: jni::sys::jint) {

@@ -168,6 +168,10 @@ pub enum Event {
     },
     #[cfg(target_os = "android")]
     AndroidCoreStopped,
+    #[cfg(target_os = "android")]
+    UiBackgrounded,
+    #[cfg(target_os = "android")]
+    UiForegrounded,
     ExitIp {
         result: Option<ExitIpInfo>,
     },
@@ -1007,6 +1011,14 @@ impl Client {
                 #[cfg(target_os = "android")]
                 Event::AndroidCoreReady { base_url, secret } => {
                     self.connect_android_local(base_url, secret);
+                }
+                #[cfg(target_os = "android")]
+                Event::UiBackgrounded => {
+                    self.enter_lightweight();
+                }
+                #[cfg(target_os = "android")]
+                Event::UiForegrounded => {
+                    self.exit_lightweight();
                 }
                 #[cfg(target_os = "android")]
                 Event::AndroidCoreStopped => {
