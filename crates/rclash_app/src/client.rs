@@ -161,6 +161,13 @@ pub enum Event {
         result: rclash_backend::PipelineOutcome,
     },
     Prefs(Box<Preferences>),
+    #[cfg(target_os = "android")]
+    AndroidCoreReady {
+        base_url: String,
+        secret: String,
+    },
+    #[cfg(target_os = "android")]
+    AndroidCoreStopped,
     ExitIp {
         result: Option<ExitIpInfo>,
     },
@@ -289,6 +296,8 @@ pub struct Client {
     tx: Sender<Event>,
     pub rx: Receiver<Event>,
     pub waker: Option<Waker>,
+    #[cfg(target_os = "android")]
+    pub waker_shared: Arc<Mutex<Option<Waker>>>,
     pub paths: AppPaths,
     pub prefs: Preferences,
     pub secrets: Arc<FileSecrets>,
@@ -419,6 +428,8 @@ impl Client {
             tx,
             rx,
             waker: None,
+            #[cfg(target_os = "android")]
+            waker_shared: Arc::new(Mutex::new(None)),
             paths,
             prefs,
             secrets,
@@ -514,8 +525,27 @@ impl Client {
         }
     }
 
+    pub fn tx_sender(&self) -> async_channel::Sender<Event> {
+        self.tx.clone()
+    }
+
+    pub fn waker_shared(&self) -> std::sync::Arc<Mutex<Option<Waker>>> {
+        #[cfg(target_os = "android")]
+        {
+            return self.waker_shared.clone();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            std::sync::Arc::new(Mutex::new(self.waker.clone()))
+        }
+    }
+
     pub fn set_waker(&mut self, waker: Waker) {
-        self.waker = Some(waker);
+        self.waker = Some(waker.clone());
+        #[cfg(target_os = "android")]
+        if let Ok(mut shared) = self.waker_shared.lock() {
+            *shared = Some(waker);
+        }
     }
 
     pub fn startup(&mut self) {
@@ -689,11 +719,73 @@ impl Client {
         });
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     pub fn start_managed(&mut self) {
-        self.last_error = Some(
-            "Managed core subprocesses are unavailable on mobile; use a remote endpoint or the native VPN host.".into(),
-        );
+        if self.health == Health::ManagedStarting {
+            return;
+        }
+        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
+            self.last_error = Some("请先添加订阅或本地配置，再启动本地 VPN。".into());
+            return;
+        };
+        let store = ProfileStore::new(self.paths.clone());
+        let yaml = match store.read_profile_yaml(&profile) {
+            Ok(yaml) => yaml,
+            Err(err) => {
+                self.last_error = Some(format!("读取配置失败: {err}"));
+                return;
+            }
+        };
+        self.health = Health::ManagedStarting;
+        self.health_error = None;
+        self.last_error = None;
+        self.notice = Some("正在请求系统 VPN 权限并启动本地内核...".into());
+        crate::android_vpn::request_vpn_start(yaml, 9000);
+    }
+
+    #[cfg(target_os = "ios")]
+    pub fn start_managed(&mut self) {
+        self.last_error =
+            Some("iOS 本地内核需通过 Network Extension 宿主，当前版本请使用远程端点。".into());
+    }
+
+    #[cfg(target_os = "android")]
+    fn connect_android_local(&mut self, base_url: String, secret: String) {
+        let endpoint = CoreEndpoint {
+            id: "android-local-concord".into(),
+            name: "Concord (本地内核)".into(),
+            transport: rclash_core::models::EndpointTransport::Http {
+                base_url: base_url.clone(),
+                tls_mode: rclash_core::models::TlsMode::SystemRoots,
+            },
+            secret: Some(secret),
+            is_auto_discovered: false,
+            is_verge_managed: false,
+            allow_runtime_config_patch: Some(true),
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let result = ExternalCoreBackend::new(endpoint);
+            let (backend, error) = match result {
+                Ok(backend) => (Some(Arc::new(backend) as Arc<dyn CoreBackend>), None),
+                Err(err) => (None, Some(err.to_string())),
+            };
+            emit(
+                &tx,
+                &waker,
+                Event::Connect {
+                    generation,
+                    backend,
+                    error,
+                },
+            );
+        });
+        self.prefs.managed_mode_enabled = true;
+        self.prefs.tun_enabled = true;
+        self.save_prefs();
     }
 
     pub fn stop_managed(&mut self) {
@@ -727,6 +819,8 @@ impl Client {
         self.health = Health::Disconnected;
         self.prefs.managed_mode_enabled = false;
         self.save_prefs();
+        #[cfg(target_os = "android")]
+        crate::android_vpn::request_vpn_stop();
     }
 
     fn attach_backend(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
@@ -908,6 +1002,18 @@ impl Client {
             match event {
                 Event::Prefs(prefs) => {
                     self.prefs = *prefs;
+                }
+                #[cfg(target_os = "android")]
+                Event::AndroidCoreReady { base_url, secret } => {
+                    self.connect_android_local(base_url, secret);
+                }
+                #[cfg(target_os = "android")]
+                Event::AndroidCoreStopped => {
+                    self.backend = None;
+                    self.health = Health::Disconnected;
+                    self.prefs.managed_mode_enabled = false;
+                    self.prefs.tun_enabled = false;
+                    self.save_prefs();
                 }
                 Event::ExitIp { result } => {
                     self.exit_ip_loading = false;
@@ -1954,6 +2060,21 @@ impl Client {
     }
 
     pub fn toggle_tun(&mut self) {
+        #[cfg(target_os = "android")]
+        {
+            if self.backend.is_some() {
+                self.stop_managed();
+            } else {
+                self.start_managed();
+            }
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
+        self.toggle_tun_desktop_body();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn toggle_tun_desktop_body(&mut self) {
         if self.tun_busy
             || self.sysproxy_busy
             || !self.capabilities.can_control_tun
@@ -2113,4 +2234,13 @@ impl Client {
             });
         }
     }
+}
+
+#[cfg(target_os = "android")]
+pub fn init_android_bridge(
+    tx: async_channel::Sender<Event>,
+    waker: std::sync::Arc<Mutex<Option<Waker>>>,
+    app_data: std::path::PathBuf,
+) {
+    crate::android_vpn::set_bridge(tx, waker, app_data);
 }

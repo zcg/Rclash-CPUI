@@ -41,7 +41,7 @@ jobs:
       - name: Keep desktop dependencies out of mobile libraries
         run: |
           cargo tree --locked --target "$TARGET" -p rclash-app-cpui --edges normal,build --prefix none --format '{p} {f}' > mobile-tree.txt
-          if grep -E '^(cpui-desktop |rclash_(service|script_runner) |boa_engine |rusqlite )' mobile-tree.txt; then
+          if grep -E '^(cpui-desktop |rclash_(service|script_runner) )' mobile-tree.txt; then
             echo "::error::Unexpected desktop dependency for $TARGET"
             exit 1
           fi
@@ -52,8 +52,27 @@ jobs:
           echo "CC_aarch64_linux_android=$bin/aarch64-linux-android28-clang" >> "$GITHUB_ENV"
           echo "CXX_aarch64_linux_android=$bin/aarch64-linux-android28-clang++" >> "$GITHUB_ENV"
           echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-      - name: Build shared client and backend
+      - name: Fetch Concord vendor patches (Android embedded core)
+        if: matrix.target == 'aarch64-linux-android'
+        run: |
+          python3 scripts/fetch-concord-vendor.py
+          bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "TARGET_CC=$bin/aarch64-linux-android26-clang" >> "$GITHUB_ENV"
+          echo "TARGET_CXX=$bin/aarch64-linux-android26-clang++" >> "$GITHUB_ENV"
+          echo "CLANG_PATH=$bin/clang" >> "$GITHUB_ENV"
+      - name: Build shared client and backend (desktop / iOS)
+        if: matrix.target != 'aarch64-linux-android'
         run: cargo build --locked --target "$TARGET" -p rclash-app-cpui --lib
+      - name: Build Android library with embedded Concord core
+        if: matrix.target == 'aarch64-linux-android'
+        env:
+          ANDROID_HOME: ${{ env.ANDROID_NDK_HOME }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          # Provide the SDK cmake path and NDK clang so BoringSSL cross-builds on Linux
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build clang
+          echo "CMAKE=$(which cmake)" >> "$GITHUB_ENV"
+          python3 scripts/build-android.py --abi arm64-v8a --debug
       - if: always()
         run: |
           echo "### $TARGET" >> "$GITHUB_STEP_SUMMARY"

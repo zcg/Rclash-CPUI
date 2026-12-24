@@ -58,6 +58,12 @@ android {
         }
     }
 
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
     signingConfigs {
         keystore?.let { properties ->
             create("release") {
@@ -93,6 +99,10 @@ val cargoBuild = tasks.register<Exec>("cargoBuild") {
     outputs.upToDateWhen { false }
 }
 
-tasks.named("preBuild") {
-    dependsOn(cargoBuild)
+val prebuiltRust = providers.gradleProperty("cpui.prebuiltRust").orNull == "true"
+
+if (!prebuiltRust) {
+    tasks.named("preBuild") {
+        dependsOn(cargoBuild)
+    }
 }

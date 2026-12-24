@@ -1,0 +1,592 @@
+//! Embedded Concord engine and Android VpnService bridge (statically linked into `librclash_app.so`).
+//!
+//! Lifecycle:
+//! 1. `MainActivity` registers itself via `nativeActivityCreated` (held as a JNI WeakRef).
+//! 2. UI calls `request_vpn_start` -> Java `MainActivity.requestLocalVpn` -> `VpnService.prepare` consent dialog.
+//! 3. Once granted, `RclashVpnService` builds the TUN interface and calls `nativeStartTunnel(fd, ...)`.
+//! 4. Rust starts Concord in-process (`concord_start`, JSON-RPC `core.init` once, `config.apply` each time),
+//!    adopts the TUN fd (`concord_adopt_fd`) and calls `tun.start` (`inherited`).
+//! 5. Concord serves a local Clash-compatible controller on 127.0.0.1; `Client` connects to it.
+
+#![cfg(target_os = "android")]
+#![allow(unsafe_code)]
+
+use crate::client::Event;
+use async_channel::Sender;
+use cpui::Waker;
+use jni::objects::{GlobalRef, JClass, JObject, JValue, WeakRef};
+use jni::{JNIEnv, JavaVM};
+use serde_json::{json, Value};
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use concord::{concord_set_platform_host, concord_start, ConcordPlatformHost};
+use concord_ffi::{concord_adopt_fd, concord_close, concord_open_callback, concord_send};
+
+struct JavaBridge {
+    vm: JavaVM,
+    main_activity_cls: GlobalRef,
+    vpn_service_cls: GlobalRef,
+    current_activity: Mutex<Option<WeakRef>>,
+}
+static BRIDGE: OnceLock<JavaBridge> = OnceLock::new();
+
+fn bridge() -> Result<&'static JavaBridge, String> {
+    BRIDGE
+        .get()
+        .ok_or_else(|| "JNI bridge not initialized".to_owned())
+}
+
+pub fn init_jni_store(
+    env: &mut JNIEnv,
+    activity: &JObject,
+    vm_ptr: *mut jni::sys::JavaVM,
+) -> Result<(), String> {
+    let vm = unsafe { JavaVM::from_raw(vm_ptr) }.map_err(|e| format!("vm: {e}"))?;
+    let loader = env
+        .call_method(activity, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .map_err(|e| format!("getClassLoader: {e}"))?
+        .l()
+        .map_err(|e| e.to_string())?;
+    let mut load_class = |name: &str| -> Result<jni::objects::JClass, String> {
+        let jname = env.new_string(name).map_err(|e| e.to_string())?;
+        let obj = env
+            .call_method(
+                &loader,
+                "loadClass",
+                "(Ljava/lang/String;)Ljava/lang/Class;",
+                &[JValue::Object(&JObject::from(jname))],
+            )
+            .map_err(|e| format!("loadClass {name}: {e}"))?
+            .l()
+            .map_err(|e| e.to_string())?;
+        Ok(unsafe { jni::objects::JClass::from_raw(obj.into_raw()) })
+    };
+    let main_cls = load_class("io.rclash.cpui.MainActivity")?;
+    let vpn_cls = load_class("io.rclash.cpui.RclashVpnService")?;
+    let main_methods = [
+        jni::NativeMethod {
+            name: "nativeActivityCreated".into(),
+            sig: "(Lio/rclash/cpui/MainActivity;)V".into(),
+            fn_ptr: native_activity_created as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeVpnPermissionDenied".into(),
+            sig: "(Ljava/lang/String;)V".into(),
+            fn_ptr: native_vpn_denied as *mut c_void,
+        },
+    ];
+    let vpn_methods = [
+        jni::NativeMethod {
+            name: "nativeStartTunnel".into(),
+            sig: "(ILjava/lang/String;ILjava/lang/String;)V".into(),
+            fn_ptr: native_start_tunnel as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeStopTunnel".into(),
+            sig: "()V".into(),
+            fn_ptr: native_stop_tunnel as *mut c_void,
+        },
+        jni::NativeMethod {
+            name: "nativeTunnelFailed".into(),
+            sig: "(Ljava/lang/String;)V".into(),
+            fn_ptr: native_tunnel_failed as *mut c_void,
+        },
+    ];
+    unsafe {
+        env.register_native_methods(&main_cls, &main_methods)
+            .map_err(|e| format!("register main natives: {e}"))?;
+        env.register_native_methods(&vpn_cls, &vpn_methods)
+            .map_err(|e| format!("register vpn natives: {e}"))?;
+    }
+    let weak = env
+        .new_weak_ref(activity)
+        .map_err(|e| format!("weak activity ref: {e}"))?
+        .ok_or_else(|| "null activity".to_owned())?;
+    let _ = BRIDGE.set(JavaBridge {
+        vm,
+        main_activity_cls: env.new_global_ref(&main_cls).map_err(|e| e.to_string())?,
+        vpn_service_cls: env.new_global_ref(&vpn_cls).map_err(|e| e.to_string())?,
+        current_activity: Mutex::new(Some(weak)),
+    });
+    Ok(())
+}
+
+unsafe extern "system" fn native_activity_created(
+    mut env: JNIEnv,
+    _cls: JClass,
+    self_obj: JObject,
+) {
+    if let Ok(b) = bridge() {
+        if let Ok(Some(weak)) = env.new_weak_ref(&self_obj) {
+            if let Ok(mut slot) = b.current_activity.lock() {
+                *slot = Some(weak);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn on_protect(_ctx: *mut c_void, fd: i32) -> bool {
+    let Ok(b) = bridge() else { return false };
+    let Ok(mut env) = b.vm.attach_current_thread() else {
+        return false;
+    };
+    let Ok(cls_obj) = env.new_local_ref(&b.vpn_service_cls) else {
+        return false;
+    };
+    match env.call_static_method(
+        jni::objects::JClass::from(cls_obj),
+        "protectSocket",
+        "(I)Z",
+        &[JValue::Int(fd)],
+    ) {
+        Ok(v) => v.z().unwrap_or(false),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn on_resolve_uid(
+    _ctx: *mut c_void,
+    _proto: i32,
+    _src: *const std::ffi::c_char,
+    _dst: *const std::ffi::c_char,
+) -> i32 {
+    -1
+}
+
+unsafe extern "C" fn on_resolve_package(
+    _ctx: *mut c_void,
+    _uid: i32,
+    _buf: *mut u8,
+    _cap: usize,
+) -> usize {
+    0
+}
+
+struct HostWrapper(ConcordPlatformHost);
+unsafe impl Send for HostWrapper {}
+unsafe impl Sync for HostWrapper {}
+static PLATFORM_HOST: OnceLock<HostWrapper> = OnceLock::new();
+static CORE_STARTED: OnceLock<bool> = OnceLock::new();
+
+fn ensure_core() -> Result<(), String> {
+    let started =
+        *CORE_STARTED.get_or_init(|| unsafe { concord_start(None, std::ptr::null_mut()) == 0 });
+    if !started {
+        return Err("Concord in-process runtime failed to start".into());
+    }
+    let host = PLATFORM_HOST.get_or_init(|| {
+        HostWrapper(ConcordPlatformHost {
+            context: std::ptr::null_mut(),
+            protect: on_protect,
+            resolve_uid: on_resolve_uid,
+            resolve_package: on_resolve_package,
+            release: None,
+        })
+    });
+    unsafe { concord_set_platform_host(&host.0 as *const ConcordPlatformHost) };
+    Ok(())
+}
+
+struct Inbox {
+    messages: Mutex<Vec<Value>>,
+}
+
+unsafe extern "C" fn on_deliver(ctx: *mut c_void, data: *const u8, len: usize) -> bool {
+    if ctx.is_null() || data.is_null() || len == 0 {
+        return true;
+    }
+    let inbox = &*(ctx as *const Inbox);
+    if let Ok(value) = serde_json::from_slice::<Value>(std::slice::from_raw_parts(data, len)) {
+        if let Ok(mut list) = inbox.messages.lock() {
+            list.push(value);
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn on_session_release(ctx: *mut c_void) {
+    if !ctx.is_null() {
+        drop(Arc::from_raw(ctx as *const Inbox));
+    }
+}
+
+struct Session {
+    raw: u64,
+    inbox: Arc<Inbox>,
+    next_id: u64,
+}
+
+impl Session {
+    fn open() -> Result<Self, String> {
+        let inbox: Arc<Inbox> = Arc::new(Inbox {
+            messages: Mutex::new(Vec::new()),
+        });
+        let ctx_ptr = Arc::into_raw(Arc::clone(&inbox)) as *mut c_void;
+        let raw = unsafe { concord_open_callback(on_deliver, ctx_ptr, Some(on_session_release)) };
+        if raw == 0 {
+            unsafe { drop(Arc::from_raw(ctx_ptr as *const Inbox)) };
+            return Err("concord_open_callback failed".into());
+        }
+        let mut s = Self {
+            raw,
+            inbox,
+            next_id: 1,
+        };
+        s.call(
+            "core.hello",
+            json!({
+                "protocol": {"min": 1, "max": 1},
+                "client": {"name": "rclash-cpui", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        )?;
+        Ok(s)
+    }
+
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let bytes =
+            json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}).to_string();
+        if unsafe { concord_send(self.raw, bytes.as_ptr(), bytes.len()) } == 0 {
+            return Err(format!("concord_send failed for {method}"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(mut list) = self.inbox.messages.lock() {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|m| m.get("id").and_then(|i| i.as_u64()) == Some(id))
+                {
+                    let reply = list.remove(pos);
+                    if let Some(err) = reply.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("rejected");
+                        return Err(format!("{method}: {msg}"));
+                    }
+                    return Ok(reply.get("result").cloned().unwrap_or(Value::Null));
+                }
+            }
+            if Instant::now() > deadline {
+                return Err(format!("{method} timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        concord_close(self.raw);
+    }
+}
+
+struct ControllerConfig {
+    port: u16,
+    mixed_port: u16,
+    secret: String,
+}
+static CTRL: OnceLock<Mutex<Option<ControllerConfig>>> = OnceLock::new();
+static CORE_INITIALIZED: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn controller_config() -> (u16, u16, String) {
+    let slot = CTRL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = slot.lock() {
+        if let Some(cfg) = g.as_ref() {
+            return (cfg.port, cfg.mixed_port, cfg.secret.clone());
+        }
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()
+            .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+            .unwrap_or(19090);
+        let mixed_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .ok()
+            .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+            .unwrap_or(17890);
+        let secret = format!("{:016x}", rand_u64());
+        *g = Some(ControllerConfig {
+            port,
+            mixed_port,
+            secret: secret.clone(),
+        });
+        return (port, mixed_port, secret);
+    }
+    (19090, 17890, "rclash-local".into())
+}
+
+fn rand_u64() -> u64 {
+    use std::io::Read;
+    let mut b = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut b);
+    }
+    u64::from_le_bytes(b)
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(7)
+}
+
+fn strip_tun_section(yaml: &str) -> String {
+    let mut out = String::new();
+    let mut in_tun = false;
+    for line in yaml.lines() {
+        if line.starts_with("tun:") {
+            in_tun = true;
+            continue;
+        }
+        if in_tun {
+            if line.starts_with(' ')
+                || line.starts_with('\t')
+                || line.trim().is_empty()
+                || line.trim_start().starts_with('#')
+            {
+                continue;
+            }
+            in_tun = false;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+fn prepare_geo_home(home: &PathBuf) {
+    let _ = std::fs::create_dir_all(home);
+    let src_dir = home.join("../geodb");
+    if !src_dir.is_dir() {
+        return;
+    }
+    for (src_name, dst_name) in [
+        ("Country.mmdb", "Country.mmdb"),
+        ("geosite.dat", "GeoSite.dat"),
+        ("geoip.dat", "geoip.dat"),
+        ("ASN.mmdb", "ASN.mmdb"),
+    ] {
+        let src = src_dir.join(src_name);
+        let dst = home.join(dst_name);
+        if src.is_file() && !dst.exists() {
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+}
+
+fn emit(ctx: &BridgeCtx, event: Event) {
+    let _ = ctx.tx.try_send(event);
+    if let Ok(g) = ctx.waker.lock() {
+        if let Some(w) = g.as_ref() {
+            w.wake();
+        }
+    }
+}
+
+struct BridgeCtx {
+    tx: Sender<Event>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+static APP_EVENTS: OnceLock<BridgeCtx> = OnceLock::new();
+
+pub fn set_bridge(tx: Sender<Event>, waker: Arc<Mutex<Option<Waker>>>, _app_data: PathBuf) {
+    let _ = APP_EVENTS.set(BridgeCtx { tx, waker });
+}
+
+fn report_error(text: impl Into<String>) {
+    let text = text.into();
+    if let Some(ctx) = APP_EVENTS.get() {
+        emit(
+            ctx,
+            Event::Action {
+                message: None,
+                error: Some(text),
+                refresh: false,
+            },
+        );
+    }
+}
+
+pub fn request_vpn_start(yaml: String, mtu: u32) {
+    let Ok(b) = bridge() else {
+        report_error("JNI bridge not initialized");
+        return;
+    };
+    let Ok(mut env) = b.vm.attach_current_thread() else {
+        report_error("Failed to attach JNI thread");
+        return;
+    };
+    let activity_obj = b
+        .current_activity
+        .lock()
+        .ok()
+        .and_then(|slot| {
+            slot.as_ref()
+                .and_then(|weak| weak.upgrade_local(&mut env).ok())
+        })
+        .and_then(|opt| opt);
+    let Some(act_obj) = activity_obj else {
+        report_error("界面未在前台，请先打开 Rclash-CPUI 再启动 VPN");
+        return;
+    };
+    let Ok(jyaml) = env.new_string(&yaml) else {
+        report_error("Failed to encode profile YAML");
+        return;
+    };
+    if let Err(e) = env.call_method(
+        &act_obj,
+        "requestLocalVpn",
+        "(Ljava/lang/String;I)V",
+        &[JValue::Object(&jyaml.into()), JValue::Int(mtu as i32)],
+    ) {
+        let _ = env.exception_clear();
+        report_error(format!("Cannot start VPN: {e}"));
+    }
+}
+
+pub fn request_vpn_stop() {
+    let Ok(b) = bridge() else { return };
+    let Ok(mut env) = b.vm.attach_current_thread() else {
+        return;
+    };
+    if let Ok(mut slot) = b.current_activity.lock() {
+        if let Some(weak) = slot.take() {
+            if let Ok(Some(act_obj)) = weak.upgrade_local(&mut env) {
+                let _ = env.call_method(act_obj, "stopLocalVpn", "()V", &[]);
+            }
+            *slot = Some(weak);
+        }
+    }
+}
+
+fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str) {
+    let home = PathBuf::from(home_str);
+    let clean = strip_tun_section(yaml);
+    prepare_geo_home(&home);
+    match run_core_and_tun(fd, &home, &clean, mtu) {
+        Ok((base_url, secret)) => {
+            if let Some(ctx) = APP_EVENTS.get() {
+                emit(ctx, Event::AndroidCoreReady { base_url, secret });
+            }
+        }
+        Err(err) => {
+            if let Some(ctx) = APP_EVENTS.get() {
+                emit(ctx, Event::AndroidCoreStopped);
+            }
+            report_error(err);
+        }
+    }
+}
+
+fn run_core_and_tun(
+    fd: i32,
+    home: &PathBuf,
+    yaml: &str,
+    mtu: u32,
+) -> Result<(String, String), String> {
+    ensure_core()?;
+    let profile_path = home.join("profile.yaml");
+    std::fs::write(&profile_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
+    let (port, mixed_port, secret) = controller_config();
+    let addr = format!("127.0.0.1:{port}");
+    let init_slot = CORE_INITIALIZED.get_or_init(|| Mutex::new(false));
+    {
+        let mut inited = init_slot.lock().map_err(|_| "init lock poisoned")?;
+        let mut session = Session::open()?;
+        if !*inited {
+            session.call(
+                "core.init",
+                json!({"home": home.to_string_lossy(), "sdkInt": 34}),
+            )?;
+            *inited = true;
+        }
+        session.call(
+            "config.apply",
+            json!({
+                "profile": {"path": profile_path.to_string_lossy()},
+                "overlay": {"mixed-port": mixed_port},
+                "host": {"external_controller": addr, "secret": secret},
+            }),
+        )?;
+    }
+    std::thread::sleep(Duration::from_millis(250));
+
+    if let Ok(mut session) = Session::open() {
+        let _ = session.call("tun.stop", json!({}));
+    }
+    let handle = concord_adopt_fd(fd);
+    if handle == 0 {
+        return Err("Failed to hand TUN descriptor to Concord".into());
+    }
+    let mut session = Session::open()?;
+    session.call(
+        "tun.start",
+        json!({
+            "source": {"kind": "inherited", "handle": handle},
+            "mtu": mtu,
+            "address": ["172.19.0.1/30"],
+            "dns": ["1.1.1.1", "223.5.5.5"],
+        }),
+    )?;
+    Ok((format!("http://{addr}"), secret))
+}
+
+unsafe extern "system" fn native_start_tunnel(
+    mut env: JNIEnv,
+    _cls: JClass,
+    fd: jni::sys::jint,
+    yaml: jni::objects::JString,
+    mtu: jni::sys::jint,
+    home: jni::objects::JString,
+) {
+    let yaml_str: String = env.get_string(&yaml).map(|s| s.into()).unwrap_or_default();
+    let home_str: String = env.get_string(&home).map(|s| s.into()).unwrap_or_default();
+    std::thread::spawn(move || launch_core_and_tun(fd, &yaml_str, mtu as u32, &home_str));
+}
+
+unsafe extern "system" fn native_stop_tunnel(_env: JNIEnv, _cls: JClass) {
+    std::thread::spawn(|| {
+        if let Ok(mut session) = Session::open() {
+            let _ = session.call("tun.stop", json!({}));
+        }
+        if let Some(ctx) = APP_EVENTS.get() {
+            emit(ctx, Event::AndroidCoreStopped);
+        }
+    });
+}
+
+unsafe extern "system" fn native_tunnel_failed(
+    mut env: JNIEnv,
+    _cls: JClass,
+    msg: jni::objects::JString,
+) {
+    let text: String = env
+        .get_string(&msg)
+        .map(|s| s.into())
+        .unwrap_or_else(|_| "VPN establish failed".into());
+    if let Some(ctx) = APP_EVENTS.get() {
+        emit(ctx, Event::AndroidCoreStopped);
+    }
+    report_error(text);
+}
+
+unsafe extern "system" fn native_vpn_denied(
+    mut env: JNIEnv,
+    _cls: JClass,
+    msg: jni::objects::JString,
+) {
+    let text: String = env
+        .get_string(&msg)
+        .map(|s| s.into())
+        .unwrap_or_else(|_| "VPN permission denied".into());
+    if let Some(ctx) = APP_EVENTS.get() {
+        emit(ctx, Event::AndroidCoreStopped);
+    }
+    report_error(text);
+}

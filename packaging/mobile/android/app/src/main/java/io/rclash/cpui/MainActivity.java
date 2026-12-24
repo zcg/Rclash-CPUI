@@ -1,0 +1,97 @@
+package io.rclash.cpui;
+
+import android.content.Intent;
+import android.net.VpnService;
+import android.os.Bundle;
+import android.widget.Toast;
+import dev.cpui.CpuiActivity;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+
+public class MainActivity extends CpuiActivity {
+    private static final int REQ_VPN = 9001;
+    private String pendingYaml = "";
+    private int pendingMtu = 9000;
+
+    @Override
+    protected void onCreate(Bundle state) {
+        super.onCreate(state);
+        nativeActivityCreated(this);
+        new Thread(this::ensureBundledGeoDb).start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        nativeActivityCreated(this);
+    }
+
+    private static native void nativeActivityCreated(MainActivity self);
+    private static native void nativeVpnPermissionDenied(String reason);
+
+    private void ensureBundledGeoDb() {
+        int[] resIds = { R.raw.country_mmdb, R.raw.geosite_dat, R.raw.geoip_dat, R.raw.asn_mmdb };
+        String[] names = { "Country.mmdb", "geosite.dat", "geoip.dat", "ASN.mmdb" };
+        File dir = new File(getFilesDir(), "geodb");
+        if (!dir.exists()) dir.mkdirs();
+        for (int i = 0; i < resIds.length; i++) {
+            File out = new File(dir, names[i]);
+            if (out.isFile() && out.length() > 0) continue;
+            try (InputStream in = getResources().openRawResource(resIds[i]);
+                 OutputStream os = new FileOutputStream(out)) {
+                byte[] buf = new byte[65536];
+                int n;
+                while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public void requestLocalVpn(String yaml, int mtu) {
+        runOnUiThread(() -> {
+            pendingYaml = yaml;
+            pendingMtu = mtu;
+            Intent prepare = VpnService.prepare(this);
+            if (prepare == null) {
+                startVpnServiceInternal(pendingYaml, pendingMtu);
+            } else {
+                try {
+                    startActivityForResult(prepare, REQ_VPN);
+                } catch (Exception e) {
+                    Toast.makeText(this, "VPN permission dialog failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    nativeVpnPermissionDenied("VPN permission dialog failed");
+                }
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_VPN) {
+            if (resultCode == RESULT_OK) {
+                startVpnServiceInternal(pendingYaml, pendingMtu);
+            } else {
+                nativeVpnPermissionDenied("VPN permission was denied");
+            }
+        }
+    }
+
+    private void startVpnServiceInternal(String yaml, int mtu) {
+        Intent intent = new Intent(getApplicationContext(), RclashVpnService.class);
+        intent.setAction(RclashVpnService.ACTION_START);
+        intent.putExtra(RclashVpnService.EXTRA_YAML, yaml);
+        intent.putExtra(RclashVpnService.EXTRA_MTU, mtu);
+        intent.putExtra(RclashVpnService.EXTRA_HOME, getFilesDir().getAbsolutePath() + "/concord");
+        startForegroundService(intent);
+    }
+
+    public void stopLocalVpn() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(getApplicationContext(), RclashVpnService.class);
+            intent.setAction(RclashVpnService.ACTION_STOP);
+            getApplicationContext().startService(intent);
+        });
+    }
+}

@@ -8,3 +8,5 @@
 *.swp
 
 packaging/mobile/android/keystore.properties
+
+/target-android

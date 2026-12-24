@@ -42,7 +42,27 @@ fn data_root() -> PathBuf {
 #[unsafe(no_mangle)]
 fn android_main(android: cpui::AndroidApp) {
     let root = data_root(&android);
-    if let Err(error) = cpui::run(android, mobile_options(), mobile_app(root)) {
+    let app = mobile_app(root.clone());
+    crate::client::init_android_bridge(app.client.tx_sender(), app.client.waker_shared(), root);
+    unsafe {
+        let vm_ptr = android.vm_as_ptr() as *mut jni::sys::JavaVM;
+        let act_ptr = android.activity_as_ptr() as jni::sys::jobject;
+        if !vm_ptr.is_null() && !act_ptr.is_null() {
+            let vm_holder = jni::JavaVM::from_raw(vm_ptr);
+            if let Ok(vm_ref) = &vm_holder {
+                if let Ok(mut env) = vm_ref.get_env() {
+                    let activity = jni::objects::JObject::from_raw(act_ptr);
+                    if let Err(err) =
+                        crate::android_vpn::init_jni_store(&mut env, &activity, vm_ptr)
+                    {
+                        eprintln!("rclash-cpui JNI init failed: {err}");
+                    }
+                }
+            }
+            std::mem::forget(vm_holder);
+        }
+    }
+    if let Err(error) = cpui::run(android, mobile_options(), app) {
         eprintln!("rclash-cpui: {error}");
     }
 }

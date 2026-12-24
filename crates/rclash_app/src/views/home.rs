@@ -8,6 +8,10 @@ fn is_desktop() -> bool {
     !cfg!(any(target_os = "android", target_os = "ios"))
 }
 
+fn can_run_local_core() -> bool {
+    is_desktop() || cfg!(target_os = "android")
+}
+
 fn delay_color(theme: Theme, delay: Option<u32>) -> Color {
     match delay {
         Some(ms) if ms < 150 => theme.success,
@@ -104,30 +108,33 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         .button(t(zh, "Lightweight mode", "轻量模式"))
                         .outline()
                         .small()
-                        .tooltip(t(
-                            zh,
-                            "Close the window, free UI memory, and keep the core running in the tray",
-                            "关闭窗口释放界面内存，内核继续在托盘中运行",
-                        ))
                         .clicked()
                     {
+                        app.client.enter_lightweight();
                         crate::platform::reclaim_memory();
-                        ui.hide_window();
+                        ui.close_window();
                     }
                 }
-                if is_desktop() {
+                if can_run_local_core() {
                     let connected = app.client.health == Health::Connected;
-                    let is_managed = app.client.capabilities.is_managed;
-                    if connected && is_managed {
-                        if ui.button(t(zh, "Stop core", "停止内核")).danger().clicked() {
+                    if connected {
+                        let label = if is_desktop() {
+                            t(zh, "Stop core", "停止内核")
+                        } else {
+                            t(zh, "Stop VPN", "停止 VPN")
+                        };
+                        if ui.button(label).danger().clicked() {
                             app.client.stop_managed();
                         }
-                    } else if ui
-                        .button(t(zh, "Start core", "启动内核"))
-                        .primary()
-                        .clicked()
-                    {
-                        app.client.start_managed();
+                    } else {
+                        let label = if is_desktop() {
+                            t(zh, "Start core", "启动内核")
+                        } else {
+                            t(zh, "Start VPN", "启动 VPN")
+                        };
+                        if ui.button(label).primary().clicked() {
+                            app.client.start_managed();
+                        }
                     }
                 }
             });
@@ -199,10 +206,16 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     if sys != app.client.prefs.sysproxy_enabled {
                         app.client.toggle_system_proxy();
                     }
-                    let can_tun =
-                        app.client.capabilities.can_control_tun && app.client.backend.is_some();
+                }
+                if can_run_local_core() {
+                    let can_tun = is_desktop() || cfg!(target_os = "android");
                     let mut tun = app.client.prefs.tun_enabled;
-                    ui.switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
+                    let label = if is_desktop() {
+                        t(zh, "TUN", "虚拟网卡")
+                    } else {
+                        t(zh, "VPN", "VPN 分流")
+                    };
+                    ui.switch(&mut tun, label)
                         .disabled(!can_tun || app.client.tun_busy);
                     if tun != app.client.prefs.tun_enabled {
                         app.client.toggle_tun();
