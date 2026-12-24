@@ -144,9 +144,7 @@ impl RpcClient {
             )
         };
         if raw == 0 {
-            unsafe {
-                let _ = Box::from_raw(slot_ptr);
-            }
+            // `concord_open_callback` has already invoked `release_ctx` when it returns 0.
             return Err(rpc_err("concord_open_callback returned 0"));
         }
         let client = Arc::new(RpcClient {
@@ -329,8 +327,7 @@ fn spawn_persistent_stream<F>(
                             on_event(&[], Some(snap), &rpc);
                             continue;
                         }
-                        rpc
-                            .send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
+                        rpc.send_notification("$/credit", json!({"sub": handle.sub_id, "n": 1}));
                         if msg.get("resync").and_then(|b| b.as_bool()).unwrap_or(false) {
                             reopen = true;
                             break;

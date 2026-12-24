@@ -261,7 +261,7 @@ impl Session {
         let ctx_ptr = Arc::into_raw(Arc::clone(&inbox)) as *mut c_void;
         let raw = unsafe { concord_open_callback(on_deliver, ctx_ptr, Some(on_session_release)) };
         if raw == 0 {
-            unsafe { drop(Arc::from_raw(ctx_ptr as *const Inbox)) };
+            // `concord_open_callback` has already invoked `on_session_release` when it returns 0.
             return Err("concord_open_callback failed".into());
         }
         let mut s = Self {
