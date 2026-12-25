@@ -1,9 +1,9 @@
-//! Immediate-mode CPUI views. Every page reads the same [`crate::client::Client`]
-//! state so desktop and mobile layouts stay in lockstep.
+//! CPUI views following official CPUI gallery/catalog conventions:
+//! hairline-separated blocks, `sidebar_item` navigation, `labelled` rows, native tables/lists.
 
 use crate::app::RclashApp;
 use crate::client::Health;
-use cpui::{IconName, Ui};
+use cpui::{IconName, Sizing, Style, Ui};
 use rclash_core::navigation::NavPage;
 
 pub mod connections;
@@ -22,43 +22,63 @@ pub fn t<'a>(zh: bool, en: &'a str, zh_s: &'a str) -> &'a str {
     }
 }
 
-/// Standard raised card with the relaxed padding shared by every page.
-pub fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
-    ui.card().p(18).gap(14).children(f)
+/// Official Gallery `block`: hairline + medium title + optional mono/muted note.
+pub fn block_header(ui: &mut Ui<'_>, title: &str, note: &str) {
+    let border = ui.theme().border;
+    ui.container(Style::default().w_fill().h(1).bg(border))
+        .children(|_| {});
+    ui.row()
+        .w_fill()
+        .justify_between()
+        .items_center()
+        .gap(12)
+        .children(|ui| {
+            ui.text(title).font_medium();
+            if !note.is_empty() {
+                ui.text(note).text_sm().mono().muted();
+            }
+        });
 }
 
-pub fn nav_label(page: NavPage, zh: bool) -> &'static str {
-    match page {
-        NavPage::Home => t(zh, "Home", "首页"),
-        NavPage::Proxies => t(zh, "Proxies", "代理"),
-        NavPage::Profiles => t(zh, "Profiles", "配置"),
-        NavPage::Connections => t(zh, "Connections", "连接"),
-        NavPage::Rules => t(zh, "Rules", "规则"),
-        NavPage::Logs => t(zh, "Logs", "日志"),
-        NavPage::Settings => t(zh, "Settings", "设置"),
-    }
+pub fn block<R>(ui: &mut Ui<'_>, title: &str, note: &str, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    ui.column().w_fill().gap(16).children(|ui| {
+        block_header(ui, title, note);
+        f(ui)
+    })
 }
 
-fn nav_icon(page: NavPage) -> IconName {
-    match page {
-        NavPage::Home => IconName::Home,
-        NavPage::Proxies => IconName::Globe,
-        NavPage::Profiles => IconName::Folder,
-        NavPage::Connections => IconName::Link,
-        NavPage::Rules => IconName::Brackets,
-        NavPage::Logs => IconName::FileText,
-        NavPage::Settings => IconName::Settings,
-    }
+/// Official `labelled` row: label on the left, control on the right.
+pub fn labelled<R>(ui: &mut Ui<'_>, label: &str, control: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let mut out = None;
+    ui.row()
+        .w_fill()
+        .gap(12)
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            ui.text(label).text_sm().muted();
+            out = Some(control(ui));
+        });
+    out.unwrap()
 }
 
-pub fn status_label(health: Health, zh: bool) -> &'static str {
+pub fn divider(ui: &mut Ui<'_>) {
+    let border = ui.theme().border;
+    ui.container(Style::default().w_fill().h(1).bg(border))
+        .children(|_| {});
+}
+
+pub fn dot(ui: &mut Ui<'_>, color: cpui::Color) {
+    ui.container(Style::default().size(7, 7).bg(color).rounded(4))
+        .children(|_| {});
+}
+
+pub fn health_color(theme: &cpui::Theme, health: Health) -> cpui::Color {
     match health {
-        Health::Connected => t(zh, "Connected", "已连接"),
-        Health::Connecting => t(zh, "Connecting", "连接中"),
-        Health::Disconnected => t(zh, "Disconnected", "未连接"),
-        Health::Error => t(zh, "Error", "错误"),
-        Health::ManagedStarting => t(zh, "Starting core", "正在启动内核"),
-        Health::ManagedStopping => t(zh, "Stopping core", "正在停止内核"),
+        Health::Connected => theme.success,
+        Health::Error => theme.danger,
+        Health::Connecting | Health::ManagedStarting | Health::ManagedStopping => theme.warning,
+        Health::Disconnected => theme.muted_foreground,
     }
 }
 
@@ -72,190 +92,463 @@ pub fn format_bytes(bytes: u64) -> String {
     }
     if unit == 0 {
         format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[unit])
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
 }
 
-fn notices(app: &mut RclashApp, ui: &mut Ui<'_>) {
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
+}
+
+pub fn status_label(health: Health, zh: bool) -> &'static str {
+    match health {
+        Health::Connected => t(zh, "Connected", "已连接"),
+        Health::Connecting => t(zh, "Connecting", "连接中"),
+        Health::Disconnected => t(zh, "Disconnected", "未连接"),
+        Health::Error => t(zh, "Error", "错误"),
+        Health::ManagedStarting => t(zh, "Starting core", "正在启动内核"),
+        Health::ManagedStopping => t(zh, "Stopping core", "正在停止内核"),
+    }
+}
+
+pub fn health_badge(ui: &mut Ui<'_>, health: Health, zh: bool) {
+    let badge = ui.badge(status_label(health, zh));
+    match health {
+        Health::Connected => {
+            badge.success();
+        }
+        Health::Error => {
+            badge.danger();
+        }
+        Health::Connecting | Health::ManagedStarting | Health::ManagedStopping => {
+            badge.warning();
+        }
+        Health::Disconnected => {
+            let _ = badge;
+        }
+    }
+}
+
+pub fn nav_label(page: NavPage, zh: bool) -> &'static str {
+    match page {
+        NavPage::Home => t(zh, "Overview", "概览"),
+        NavPage::Proxies => t(zh, "Proxies", "代理"),
+        NavPage::Profiles => t(zh, "Profiles", "配置"),
+        NavPage::Connections => t(zh, "Connections", "连接"),
+        NavPage::Rules => t(zh, "Rules", "规则"),
+        NavPage::Logs => t(zh, "Logs", "日志"),
+        NavPage::Settings => t(zh, "Settings", "设置"),
+    }
+}
+
+pub fn nav_icon(page: NavPage) -> IconName {
+    match page {
+        NavPage::Home => IconName::Home,
+        NavPage::Proxies => IconName::Globe,
+        NavPage::Profiles => IconName::Layers,
+        NavPage::Connections => IconName::Link,
+        NavPage::Rules => IconName::Brackets,
+        NavPage::Logs => IconName::Terminal,
+        NavPage::Settings => IconName::Settings,
+    }
+}
+
+fn notices(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
-    if let Some(err) = app.client.last_error.clone() {
-        let closed = ui
-            .alert(err.clone())
-            .title(t(zh, "Operation failed", "操作失败"))
-            .danger()
-            .closable()
-            .closed();
-        if closed {
-            app.client.last_error = None;
-        }
+    let has_any = app.client.last_error.is_some()
+        || app.client.notice.is_some()
+        || (app.client.health == Health::Error && app.client.health_error.is_some());
+    if !has_any {
+        return;
     }
-    if let Some(notice) = app.client.notice.clone() {
-        let closed = ui.alert(notice).primary().closable().closed();
-        if closed {
-            app.client.notice = None;
-        }
-    }
-    if app.client.health == Health::Error {
-        if let Some(err) = app.client.health_error.clone() {
-            if app.client.last_error.as_deref() != Some(err.as_str()) {
-                ui.alert(err)
-                    .title(t(zh, "Connection error", "连接错误"))
-                    .danger();
+    ui.column()
+        .w_fill()
+        .px(if narrow { 16 } else { 28 })
+        .pt(12)
+        .gap(8)
+        .children(|ui| {
+            if let Some(err) = app.client.last_error.clone() {
+                if ui
+                    .alert(err)
+                    .title(t(zh, "Operation failed", "操作失败"))
+                    .danger()
+                    .closable()
+                    .closed()
+                {
+                    app.client.last_error = None;
+                }
             }
-        }
+            if let Some(notice) = app.client.notice.clone() {
+                if ui.alert(notice).primary().closable().closed() {
+                    app.client.notice = None;
+                }
+            }
+            if app.client.health == Health::Error {
+                if let Some(err) = app.client.health_error.clone() {
+                    if app.client.last_error.as_deref() != Some(err.as_str()) {
+                        ui.alert(err)
+                            .title(t(zh, "Connection error", "连接错误"))
+                            .danger();
+                    }
+                }
+            }
+        });
+}
+
+fn icon_nav_button(
+    ui: &mut Ui<'_>,
+    current: &mut NavPage,
+    nav: NavPage,
+    zh: bool,
+    active_conns: usize,
+) {
+    let theme = ui.theme();
+    let selected = *current == nav;
+    let bg = if selected {
+        theme.muted
+    } else {
+        theme.surface.alpha(0.0)
+    };
+    let hover = theme.muted;
+    let fg = if selected {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
+    let ((), resp) = ui
+        .row()
+        .size(40, 34)
+        .rounded(theme.radius)
+        .bg(bg)
+        .hover(move |s| s.bg(hover))
+        .center()
+        .children_with_response(|ui| {
+            ui.icon(nav_icon(nav)).size(17).text_color(fg);
+        });
+    let mut tip = nav_label(nav, zh).to_owned();
+    if nav == NavPage::Connections && active_conns > 0 {
+        tip = format!("{} ({})", tip, active_conns);
+    }
+    if resp.hovered() {
+        ui.tooltip(&resp, tip);
+    }
+    if resp.clicked() {
+        *current = nav;
     }
 }
 
 fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
+    let collapsed = app.client.prefs.sidebar_collapsed;
+    let width = if collapsed { 60.0 } else { 212.0 };
+
     ui.column()
-        .w(216)
+        .w(width)
         .h_fill()
-        .px(16)
-        .pt(20)
-        .pb(16)
-        .gap(6)
+        .px(if collapsed { 8 } else { 10 })
+        .py(14)
         .bg(theme.surface)
         .children(|ui| {
-            ui.text(crate::app::APP_NAME).text_size(20.0).font_bold();
-            ui.text(t(zh, "Proxy control panel", "代理控制面板"))
-                .text_sm()
-                .muted();
-            ui.column().w_fill().pt(16).gap(4).children(|ui| {
-                let mut page = app.client.page;
-                for nav in NavPage::ALL {
-                    ui.sidebar_item(&mut page, nav, nav_label(nav, zh))
-                        .icon(nav_icon(nav));
-                }
-                if page != app.client.page {
-                    app.client.page = page;
-                }
-            });
-            ui.spacer();
-            ui.card().p(12).gap(4).children(|ui| {
-                ui.row().w_fill().items_center().gap(6).children(|ui| {
-                    ui.text(t(zh, "Status", "状态")).text_sm().muted();
-                    ui.spacer();
-                    ui.badge(status_label(app.client.health, zh));
+            ui.row()
+                .w_fill()
+                .px(if collapsed { 0 } else { 6 })
+                .h(32)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    if !collapsed {
+                        ui.icon(IconName::Shield).size(18).text_color(theme.accent);
+                        ui.text(crate::app::APP_NAME)
+                            .font_semibold()
+                            .truncate()
+                            .w_fill();
+                        if ui
+                            .button("")
+                            .icon(IconName::SidebarCollapsed)
+                            .icon_only()
+                            .small()
+                            .ghost()
+                            .tooltip(t(zh, "Collapse sidebar", "收起侧栏"))
+                            .clicked()
+                        {
+                            app.client.prefs.sidebar_collapsed = true;
+                            app.client.save_prefs();
+                        }
+                    }
                 });
-                if let Some(version) = &app.client.version {
-                    ui.text(format!("Core {}", version.version))
-                        .text_sm()
-                        .muted();
-                }
-                ui.text(format!("v{}", env!("CARGO_PKG_VERSION")))
+            if collapsed {
+                ui.row().w_fill().justify_center().children(|ui| {
+                    if ui
+                        .button("")
+                        .icon(IconName::ChevronRight)
+                        .icon_only()
+                        .small()
+                        .ghost()
+                        .tooltip(t(zh, "Expand sidebar", "展开侧栏"))
+                        .clicked()
+                    {
+                        app.client.prefs.sidebar_collapsed = false;
+                        app.client.save_prefs();
+                    }
+                });
+            }
+
+            ui.container(Style::default().h(8)).children(|_| {});
+
+            let mut page = app.client.page;
+            if collapsed {
+                let pages = [
+                    NavPage::Home,
+                    NavPage::Proxies,
+                    NavPage::Profiles,
+                    NavPage::Connections,
+                    NavPage::Rules,
+                    NavPage::Logs,
+                    NavPage::Settings,
+                ];
+                ui.column().w_fill().gap(4).items_center().children(|ui| {
+                    for (i, nav) in pages.into_iter().enumerate() {
+                        if i == 3 || i == 6 {
+                            divider(ui);
+                        }
+                        icon_nav_button(
+                            ui,
+                            &mut page,
+                            nav,
+                            zh,
+                            app.client.connections.active_count(),
+                        );
+                    }
+                });
+            } else {
+                ui.sidebar_label(t(zh, "Network", "网络"));
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for nav in [NavPage::Home, NavPage::Proxies, NavPage::Profiles] {
+                        ui.sidebar_item(&mut page, nav, nav_label(nav, zh))
+                            .icon(nav_icon(nav));
+                    }
+                });
+                ui.sidebar_label(t(zh, "Observe", "观测"));
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for nav in [NavPage::Connections, NavPage::Rules, NavPage::Logs] {
+                        let item = ui
+                            .sidebar_item(&mut page, nav, nav_label(nav, zh))
+                            .icon(nav_icon(nav));
+                        if nav == NavPage::Connections && app.client.connections.active_count() > 0
+                        {
+                            item.badge(app.client.connections.active_count());
+                        }
+                    }
+                });
+                ui.container(Style::default().h(4)).children(|_| {});
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.sidebar_item(
+                        &mut page,
+                        NavPage::Settings,
+                        nav_label(NavPage::Settings, zh),
+                    )
+                    .icon(nav_icon(NavPage::Settings));
+                });
+            }
+            if page != app.client.page {
+                app.client.page = page;
+            }
+
+            ui.spacer();
+            divider(ui);
+            ui.column().w_fill().px(8).pt(10).gap(4).children(|ui| {
+                if collapsed {
+                    ui.row().w_fill().justify_center().children(|ui| {
+                        let c = health_color(&theme, app.client.health);
+                        dot(ui, c);
+                    });
+                } else {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        let c = health_color(&theme, app.client.health);
+                        dot(ui, c);
+                        ui.text(status_label(app.client.health, zh))
+                            .text_sm()
+                            .truncate();
+                    });
+                    ui.text(match &app.client.version {
+                        Some(v) => format!("Core {}", v.version),
+                        None => format!("v{}", env!("CARGO_PKG_VERSION")),
+                    })
                     .text_sm()
-                    .muted();
+                    .mono()
+                    .muted()
+                    .truncate();
+                }
             });
         });
+    ui.container(Style::default().w(1).h_fill().bg(theme.border))
+        .children(|_| {});
 }
 
 fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
-    let current = app.client.page.primary();
-    ui.row()
-        .w_fill()
-        .p(8)
-        .gap(6)
-        .bg(theme.surface)
-        .children(|ui| {
-            for nav in NavPage::PRIMARY {
-                let label = nav_label(nav, zh);
-                let button = ui.button(label).w_fill();
-                let clicked = if current == nav {
-                    button.primary().clicked()
-                } else {
-                    button.ghost().clicked()
-                };
-                if clicked {
-                    app.client.page = nav;
+    let current = app.client.page;
+    ui.column().w_fill().bg(theme.surface).children(|ui| {
+        divider(ui);
+        ui.row()
+            .w_fill()
+            .px(4)
+            .py(6)
+            .gap(2)
+            .justify_between()
+            .children(|ui| {
+                for nav in NavPage::ALL {
+                    let active = current == nav;
+                    let bg = if active {
+                        theme.muted
+                    } else {
+                        theme.surface.alpha(0.0)
+                    };
+                    let hover = theme.muted;
+                    let fg = if active {
+                        theme.accent
+                    } else {
+                        theme.muted_foreground
+                    };
+                    let label = nav_label(nav, zh);
+                    let ((), resp) = ui
+                        .column()
+                        .w(Sizing::Grow(1.0))
+                        .py(4)
+                        .gap(2)
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.radius)
+                        .bg(bg)
+                        .hover(move |s| s.bg(hover))
+                        .children_with_response(|ui| {
+                            ui.icon(nav_icon(nav)).size(18).text_color(fg);
+                            ui.text(label).text_size(10).text_color(fg);
+                        });
+                    if resp.clicked() {
+                        app.client.page = nav;
+                    }
                 }
-            }
-        });
+            });
+    });
 }
 
-pub fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
+fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
     let page = app.client.page;
-    ui.row()
-        .w_fill()
-        .gap(10)
-        .items_center()
-        .pb(2)
-        .children(|ui| {
-            if narrow && !NavPage::PRIMARY.contains(&page) {
-                if ui
-                    .button(format!("< {}", t(zh, "Back", "返回")))
-                    .ghost()
-                    .clicked()
-                {
-                    app.client.page = page.primary();
+    let theme = ui.theme();
+    ui.column().w_fill().bg(theme.background).children(|ui| {
+        ui.row()
+            .w_fill()
+            .px(if narrow { 18 } else { 28 })
+            .py(12)
+            .gap(10)
+            .items_center()
+            .children(|ui| {
+                if narrow && !NavPage::PRIMARY.contains(&page) {
+                    if ui
+                        .button(t(zh, "Back", "返回"))
+                        .icon(IconName::ChevronLeft)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        app.client.page = page.primary();
+                    }
                 }
-            }
-            ui.text(nav_label(page, zh)).text_size(22.0).font_bold();
-            ui.spacer();
-            let badge = ui.badge(status_label(app.client.health, zh));
-            match app.client.health {
-                Health::Connected => badge.success(),
-                Health::Error => badge.danger(),
-                Health::Connecting | Health::ManagedStarting | Health::ManagedStopping => {
-                    badge.warning()
+                ui.heading(nav_label(page, zh));
+                ui.spacer();
+                match app.client.health {
+                    Health::Connected => {
+                        if !narrow {
+                            if let Some(v) = &app.client.version {
+                                ui.text(&v.version).text_sm().mono().muted();
+                            }
+                        }
+                        let c = health_color(&theme, app.client.health);
+                        dot(ui, c);
+                        ui.text(status_label(app.client.health, zh))
+                            .text_sm()
+                            .muted();
+                    }
+                    _ => health_badge(ui, app.client.health, zh),
                 }
-                Health::Disconnected => badge,
-            };
-        });
+            });
+        divider(ui);
+    });
 }
 
-pub fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
+fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let theme = ui.theme();
     ui.column()
+        .w_fill()
         .fill()
-        .h_fill()
-        .p(if narrow { 16 } else { 24 })
-        .gap(18)
         .bg(theme.background)
         .children(|ui| {
             page_header(app, ui, narrow);
+            notices(app, ui, narrow);
             match app.client.page {
-                NavPage::Home => home::view(app, ui, narrow),
-                NavPage::Proxies => proxies::view(app, ui),
-                NavPage::Profiles => profiles::view(app, ui, narrow),
-                NavPage::Connections => connections::view(app, ui, narrow),
-                NavPage::Rules => rules::view(app, ui),
-                NavPage::Logs => logs::view(app, ui),
-                NavPage::Settings => settings::view(app, ui),
+                NavPage::Home | NavPage::Profiles | NavPage::Settings => {
+                    ui.scroll().w_fill().fill().children(|ui| {
+                        let pad = if narrow { 18 } else { 28 };
+                        let gap = if narrow { 24 } else { 32 };
+                        ui.column()
+                            .w_fill()
+                            .px(pad)
+                            .py(pad)
+                            .gap(gap)
+                            .children(|ui| match app.client.page {
+                                NavPage::Home => home::view(app, ui, narrow),
+                                NavPage::Profiles => profiles::view(app, ui, narrow),
+                                _ => settings::view(app, ui),
+                            });
+                    });
+                }
+                NavPage::Proxies | NavPage::Connections | NavPage::Rules | NavPage::Logs => {
+                    let pad = if narrow { 18 } else { 28 };
+                    ui.column()
+                        .w_fill()
+                        .fill()
+                        .px(pad)
+                        .pt(20)
+                        .pb(if narrow { 16 } else { 24 })
+                        .gap(14)
+                        .children(|ui| match app.client.page {
+                            NavPage::Proxies => proxies::view(app, ui),
+                            NavPage::Connections => connections::view(app, ui, narrow),
+                            NavPage::Rules => rules::view(app, ui),
+                            _ => logs::view(app, ui),
+                        });
+                }
             }
         });
 }
 
 pub fn shell(app: &mut RclashApp, ui: &mut Ui<'_>) {
-    let width = ui.available_width();
-    let narrow = width < 1000.0 || cfg!(any(target_os = "android", target_os = "ios"));
-    let theme = ui.theme();
-    ui.column()
-        .w_fill()
-        .h_fill()
-        .gap(0)
-        .bg(theme.background)
-        .children(|ui| {
-            notices(app, ui);
-            if narrow {
+    let (width, _) = ui.window_size();
+    let narrow = width < 920.0 || cfg!(any(target_os = "android", target_os = "ios"));
+    let bg = ui.theme().background;
+    ui.column().w_fill().h_fill().bg(bg).children(|ui| {
+        if narrow {
+            ui.column()
+                .w_fill()
+                .fill()
+                .children(|ui| content(app, ui, true));
+            bottom_nav(app, ui);
+        } else {
+            ui.row().w_fill().fill().items_stretch().children(|ui| {
+                sidebar(app, ui);
                 ui.column()
-                    .w_fill()
                     .fill()
-                    .children(|ui| content(app, ui, true));
-                bottom_nav(app, ui);
-            } else {
-                ui.row().w_fill().fill().gap(0).children(|ui| {
-                    sidebar(app, ui);
-                    ui.column()
-                        .fill()
-                        .h_fill()
-                        .children(|ui| content(app, ui, false));
-                });
-            }
-        });
+                    .h_fill()
+                    .children(|ui| content(app, ui, false));
+            });
+        }
+    });
 }

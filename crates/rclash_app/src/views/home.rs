@@ -1,7 +1,8 @@
-use super::{card, format_bytes, status_label, t};
+use super::{block, divider, dot, format_bytes, format_rate, health_color, status_label, t};
 use crate::app::RclashApp;
 use crate::client::{Health, ServiceProbeStatus};
-use cpui::{Color, Rect, Sizing, Theme, Ui};
+use crate::theme::{chart_colors, delay_color};
+use cpui::{Color, FillRule, GradientShape, IconName, Path, Rect, Sizing, StrokeStyle, Style, Ui};
 use rclash_core::models::{ProxyGroup, RoutingMode};
 
 fn is_desktop() -> bool {
@@ -12,90 +13,187 @@ fn can_run_local_core() -> bool {
     is_desktop() || cfg!(target_os = "android")
 }
 
-fn delay_color(theme: Theme, delay: Option<u32>) -> Color {
-    match delay {
-        Some(ms) if ms < 150 => theme.success,
-        Some(ms) if ms < 400 => theme.warning,
-        Some(_) => theme.danger,
-        None => theme.muted_foreground,
-    }
-}
-
-fn delay_label(delay: Option<u32>) -> String {
-    match delay {
-        Some(ms) => format!("{ms} ms"),
-        None => "—".into(),
-    }
-}
-
-fn metric(ui: &mut Ui<'_>, label: &str, value: &str, sub: &str, color: Color) {
-    ui.column().gap(2).children(|ui| {
-        ui.text(label).text_sm().text_color(color);
-        ui.text(value).text_size(26.0).font_bold();
-        ui.text(sub).text_sm().muted();
-    });
-}
-
-fn uptime_label(secs: u64) -> String {
-    let h = secs / 3600;
-    let m = (secs % 3600) / 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02}")
-}
-
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
-    ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(18).children(|ui| {
-            hero(app, ui, zh, narrow);
-            traffic(app, ui, zh);
-            let stacked = narrow || ui.available_width() < 880.0;
-            if stacked {
-                quick_nodes(app, ui, zh, true);
-                service_card(app, ui, zh);
-                runtime_card(app, ui, zh);
-            } else {
-                ui.row().w_fill().gap(18).children(|ui| {
-                    ui.column().fill().gap(18).children(|ui| {
-                        quick_nodes(app, ui, zh, false);
-                    });
-                    ui.column().w(340.0).gap(18).children(|ui| {
-                        service_card(app, ui, zh);
-                        runtime_card(app, ui, zh);
-                    });
-                });
-            }
+    hero(app, ui, zh, narrow);
+    traffic_section(app, ui, zh, narrow);
+    let stacked = narrow || ui.available_width() < 900.0;
+    if stacked {
+        quick_nodes(app, ui, zh);
+        service_section(app, ui, zh);
+        runtime_section(app, ui, zh);
+    } else {
+        ui.row().w_fill().gap(32).items_start().children(|ui| {
+            ui.column().w(Sizing::Grow(1.55)).gap(32).children(|ui| {
+                quick_nodes(app, ui, zh);
+            });
+            ui.column().w(Sizing::Grow(1.0)).gap(32).children(|ui| {
+                service_section(app, ui, zh);
+                runtime_section(app, ui, zh);
+            });
         });
-    });
+    }
 }
 
 fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
     let theme = ui.theme();
-    card(ui, |ui| {
+    let panel = Style::column()
+        .w_fill()
+        .p(if narrow { 16.0 } else { 22.0 })
+        .gap(16.0)
+        .bg(theme.muted)
+        .rounded(theme.radius_lg)
+        .border(1, theme.border);
+
+    ui.container(panel).children(|ui| {
         ui.row()
             .w_fill()
-            .gap(10)
+            .gap(20)
             .flex_wrap()
             .items_center()
             .children(|ui| {
-                let badge = ui.badge(status_label(app.client.health, zh));
-                match app.client.health {
-                    Health::Connected => badge.success(),
-                    Health::Error => badge.danger(),
-                    Health::Connecting | Health::ManagedStarting | Health::ManagedStopping => {
-                        badge.warning()
-                    }
-                    Health::Disconnected => badge,
-                };
-                if let Some(info) = &app.client.exit_ip {
-                    if !info.country_code.is_empty() {
-                        ui.badge(info.country_code.clone());
-                    }
-                }
+                ui.column()
+                    .w(Sizing::Grow(1.0))
+                    .min_w(220)
+                    .gap(6)
+                    .children(|ui| {
+                        ui.row().gap(8).items_center().children(|ui| {
+                            let c = health_color(&theme, app.client.health);
+                            dot(ui, c);
+                            ui.text(status_label(app.client.health, zh))
+                                .text_sm()
+                                .font_medium();
+                            if let Some(info) = &app.client.exit_ip {
+                                if !info.country_code.is_empty() {
+                                    ui.text("·").text_sm().muted();
+                                    ui.text(&info.country_code).text_sm().mono().muted();
+                                }
+                            }
+                        });
+                        let ip = if let Some(info) = &app.client.exit_ip {
+                            info.ip.clone()
+                        } else if app.client.exit_ip_loading {
+                            t(zh, "Looking up…", "正在获取出口…").to_owned()
+                        } else {
+                            t(zh, "Not fetched", "未获取").to_owned()
+                        };
+                        ui.row().gap(8).items_center().children(|ui| {
+                            ui.text(ip)
+                                .text_size(if narrow { 24.0 } else { 30.0 })
+                                .font_semibold()
+                                .mono()
+                                .selectable();
+                            if ui
+                                .button("")
+                                .icon(IconName::Refresh)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .tooltip(t(zh, "Refresh exit IP", "刷新出口 IP"))
+                                .loading(app.client.exit_ip_loading)
+                                .clicked()
+                            {
+                                app.client.refresh_exit_ip();
+                            }
+                        });
+                        if let Some(info) = &app.client.exit_ip {
+                            if !info.org.is_empty() {
+                                ui.text(&info.org).text_sm().muted().truncate();
+                            }
+                        } else if app.client.exit_ip_failed {
+                            ui.text(t(zh, "Exit IP lookup failed", "出口 IP 获取失败"))
+                                .text_sm()
+                                .text_color(theme.danger);
+                        } else {
+                            ui.text(t(zh, "Exit address unavailable", "暂无出口地址"))
+                                .text_sm()
+                                .muted();
+                        }
+                    });
+
+                ui.column()
+                    .w(Sizing::Grow(1.0))
+                    .min_w(260)
+                    .gap(12)
+                    .items_end()
+                    .children(|ui| {
+                        let modes = [
+                            (RoutingMode::Rule, t(zh, "Rule", "规则")),
+                            (RoutingMode::Global, t(zh, "Global", "全局")),
+                            (RoutingMode::Direct, t(zh, "Direct", "直连")),
+                        ];
+                        let mut current = app.client.config.mode;
+                        let enabled = app.client.capabilities.allow_runtime_config_patch
+                            && app.client.backend.is_some();
+                        let seg_w = ui.available_width().min(320.0);
+                        let changed = ui.row().w(seg_w).children(|ui| {
+                            ui.segmented(&mut current)
+                                .w_fill()
+                                .aria_label("Routing mode")
+                                .children(|g| {
+                                    for (mode, label) in modes {
+                                        g.item(mode, label).disabled(!enabled);
+                                    }
+                                })
+                        });
+                        if changed && enabled && current != app.client.config.mode {
+                            app.client.set_routing_mode(current);
+                        }
+
+                        ui.row()
+                            .w_fill()
+                            .justify_end()
+                            .gap(20)
+                            .flex_wrap()
+                            .items_center()
+                            .children(|ui| {
+                                if is_desktop() {
+                                    let can_sys = app.client.capabilities.can_control_sysproxy
+                                        && app.client.backend.is_some();
+                                    let mut sys = app.client.prefs.sysproxy_enabled;
+                                    if ui
+                                        .switch(&mut sys, t(zh, "System proxy", "系统代理"))
+                                        .disabled(!can_sys || app.client.sysproxy_busy)
+                                        .changed()
+                                    {
+                                        app.client.toggle_system_proxy();
+                                    }
+                                    if can_run_local_core() {
+                                        let mut tun = app.client.prefs.tun_enabled;
+                                        if ui
+                                            .switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
+                                            .disabled(app.client.tun_busy)
+                                            .changed()
+                                        {
+                                            app.client.toggle_tun();
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        divider(ui);
+
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                ui.text(format!(
+                    ":{} · {}",
+                    app.client.config.mixed_port,
+                    t(zh, "Mixed port", "混合端口")
+                ))
+                .text_sm()
+                .mono()
+                .muted();
                 ui.spacer();
                 if ui
                     .button(t(zh, "Refresh", "刷新"))
-                    .ghost()
+                    .icon(IconName::Refresh)
+                    .outline()
                     .small()
                     .clicked()
                 {
@@ -105,25 +203,39 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 }
                 if is_desktop() && app.has_tray() {
                     if ui
-                        .button(t(zh, "Lightweight mode", "轻量模式"))
+                        .button(t(zh, "Lightweight", "轻量模式"))
                         .outline()
                         .small()
+                        .icon(IconName::Moon)
                         .clicked()
                     {
                         app.client.enter_lightweight();
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         crate::platform::reclaim_memory();
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         ui.close_window();
                     }
                 }
                 if can_run_local_core() {
                     let connected = app.client.health == Health::Connected;
+                    let busy = matches!(
+                        app.client.health,
+                        Health::ManagedStarting | Health::ManagedStopping
+                    );
                     if connected {
                         let label = if is_desktop() {
                             t(zh, "Stop core", "停止内核")
                         } else {
                             t(zh, "Stop VPN", "停止 VPN")
                         };
-                        if ui.button(label).danger().clicked() {
+                        if ui
+                            .button(label)
+                            .icon(IconName::Power)
+                            .danger()
+                            .small()
+                            .disabled(busy)
+                            .clicked()
+                        {
                             app.client.stop_managed();
                         }
                     } else {
@@ -132,171 +244,214 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         } else {
                             t(zh, "Start VPN", "启动 VPN")
                         };
-                        if ui.button(label).primary().clicked() {
+                        if ui
+                            .button(label)
+                            .icon(IconName::Play)
+                            .primary()
+                            .small()
+                            .disabled(busy)
+                            .clicked()
+                        {
                             app.client.start_managed();
                         }
                     }
                 }
             });
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            let ip = if let Some(info) = &app.client.exit_ip {
-                info.ip.clone()
-            } else if app.client.exit_ip_loading {
-                t(zh, "Loading...", "获取中...").to_owned()
-            } else {
-                t(zh, "Not fetched", "未获取").to_owned()
-            };
-            ui.text(ip)
-                .text_size(if narrow { 26.0 } else { 30.0 })
-                .font_bold();
-            if ui
-                .button(t(zh, "Refresh IP", "刷新 IP"))
-                .ghost()
-                .small()
-                .loading(app.client.exit_ip_loading)
-                .clicked()
-            {
-                app.client.refresh_exit_ip();
-            }
-        });
-        if let Some(info) = &app.client.exit_ip {
-            if !info.org.is_empty() {
-                ui.text(format!("{} · {}", info.country_code, info.org))
-                    .text_sm()
-                    .muted();
-            }
-        } else if app.client.exit_ip_failed {
-            ui.text(t(zh, "Exit IP lookup failed", "出口 IP 获取失败"))
-                .text_sm()
-                .text_color(theme.danger);
-        }
-        ui.row()
-            .w_fill()
-            .gap(14)
-            .flex_wrap()
-            .items_center()
-            .children(|ui| {
-                let modes = [
-                    (RoutingMode::Rule, t(zh, "Rule", "规则")),
-                    (RoutingMode::Global, t(zh, "Global", "全局")),
-                    (RoutingMode::Direct, t(zh, "Direct", "直连")),
-                ];
-                let mut current = app.client.config.mode;
-                let enabled = app.client.capabilities.allow_runtime_config_patch
-                    && app.client.backend.is_some();
-                let mut changed = false;
-                ui.row()
-                    .w(if narrow { 210.0 } else { 280.0 })
-                    .children(|ui| {
-                        changed = ui.segmented(&mut current).w_fill().children(|g| {
-                            for (mode, label) in modes {
-                                g.item(mode, label).disabled(!enabled);
-                            }
-                        });
-                    });
-                if changed && enabled && current != app.client.config.mode {
-                    app.client.set_routing_mode(current);
+    });
+}
+
+fn nice_peak(raw: f32) -> f32 {
+    if raw <= 1024.0 {
+        return 1024.0;
+    }
+    let exp = raw.log10().floor();
+    let base = 10f32.powf(exp);
+    let frac = raw / base;
+    let mult = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    mult * base
+}
+
+fn traffic_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
+    let note = t(zh, "60s window", "60 秒窗口");
+    block(ui, t(zh, "Live traffic", "实时流量"), note, |ui| {
+        let dark = ui.theme().is_dark();
+        let (up_col, down_col) = chart_colors(
+            &app.client.prefs.palette,
+            dark,
+            &app.client.prefs.custom_theme,
+        );
+        // History in B/s
+        let history: Vec<(f32, f32)> = app
+            .client
+            .traffic
+            .iter()
+            .map(|(u, d)| (*u as f32 * 1024.0, *d as f32 * 1024.0))
+            .collect();
+        let max_v = nice_peak(
+            history
+                .iter()
+                .map(|(u, d)| u.max(*d))
+                .fold(1.0_f32, f32::max),
+        );
+
+        let draw_chart = move |ui: &mut Ui<'_>| {
+            ui.canvas(Sizing::FILL, 168.0).paint(move |p| {
+                let (w, h) = p.size();
+                let border = p.theme().border.alpha(0.6);
+                for i in 0..=2 {
+                    let y = (h - 1.0 - (h - 10.0) * (i as f32 / 2.0)).max(0.5);
+                    p.line((0.0, y), (w, y), 1.0, border);
                 }
-                if is_desktop() {
-                    let can_sys = app.client.capabilities.can_control_sysproxy
-                        && app.client.backend.is_some();
-                    let mut sys = app.client.prefs.sysproxy_enabled;
-                    ui.switch(&mut sys, t(zh, "System proxy", "系统代理"))
-                        .disabled(!can_sys || app.client.sysproxy_busy);
-                    if sys != app.client.prefs.sysproxy_enabled {
-                        app.client.toggle_system_proxy();
-                    }
+                let n = history.len();
+                if n < 2 {
+                    return;
                 }
-                // Desktop-only TUN switch: on Android, VpnService TUN IS the VPN connection itself,
-                // so a separate switch duplicated Start/Stop VPN and confused users. Android uses
-                // the Rule / Global / Direct segmented control above to choose how traffic is routed.
-                if is_desktop() && can_run_local_core() {
-                    let mut tun = app.client.prefs.tun_enabled;
-                    ui.switch(&mut tun, t(zh, "TUN", "虚拟网卡"))
-                        .disabled(app.client.tun_busy);
-                    if tun != app.client.prefs.tun_enabled {
-                        app.client.toggle_tun();
+                let coords = |down: bool| -> Vec<(f32, f32)> {
+                    history
+                        .iter()
+                        .enumerate()
+                        .map(|(i, pair)| {
+                            let x =
+                                i as f32 / (crate::client::TRAFFIC_HISTORY.max(2) - 1) as f32 * w;
+                            let v = if down { pair.1 } else { pair.0 };
+                            let y = h - 1.0 - (v / max_v).clamp(0.0, 1.0) * (h - 10.0);
+                            (x, y)
+                        })
+                        .collect()
+                };
+                let smooth = |pts: &[(f32, f32)]| -> Path {
+                    let mut path = Path::new();
+                    path.move_to(pts[0].0, pts[0].1);
+                    for i in 0..pts.len() - 1 {
+                        let (x0, y0) = pts[i];
+                        let (x1, y1) = pts[i + 1];
+                        let dx = (x1 - x0) / 2.0;
+                        path.cubic_to(x0 + dx, y0, x1 - dx, y1, x1, y1);
                     }
+                    path
+                };
+                for (pts, col) in [(coords(true), down_col), (coords(false), up_col)] {
+                    let mut area = smooth(&pts);
+                    area.line_to(pts[pts.len() - 1].0, h);
+                    area.line_to(pts[0].0, h);
+                    area.close();
+                    let stops = [
+                        cpui::ColorStop::new(col.alpha(0.18), 0.0),
+                        cpui::ColorStop::new(col.alpha(0.0), 1.0),
+                    ];
+                    p.fill_path_gradient(
+                        &area,
+                        FillRule::NonZero,
+                        GradientShape::Linear(180.0),
+                        &stops,
+                        Rect::new(0.0, 0.0, w, h),
+                    );
+                    p.stroke_path(&smooth(&pts), StrokeStyle::new(1.8), col);
                 }
             });
+            ui.row().w_fill().justify_between().children(|ui| {
+                ui.text(t(zh, "60s ago", "60 秒前")).text_sm().muted();
+                ui.text(t(zh, "Now", "现在")).text_sm().muted();
+            });
+        };
+
+        if narrow {
+            draw_chart(ui);
+            ui.row().w_fill().gap(24).children(|ui| {
+                rate_stat(
+                    ui,
+                    zh,
+                    true,
+                    app.client.latest_traffic.down,
+                    app.client.total_down,
+                    down_col,
+                );
+                rate_stat(
+                    ui,
+                    zh,
+                    false,
+                    app.client.latest_traffic.up,
+                    app.client.total_up,
+                    up_col,
+                );
+            });
+        } else {
+            ui.row().w_fill().gap(24).items_stretch().children(|ui| {
+                ui.column().w(Sizing::Grow(1.0)).gap(6).children(draw_chart);
+                ui.column()
+                    .w(240)
+                    .px(18)
+                    .gap(16)
+                    .justify_center()
+                    .children(|ui| {
+                        rate_stat(
+                            ui,
+                            zh,
+                            true,
+                            app.client.latest_traffic.down,
+                            app.client.total_down,
+                            down_col,
+                        );
+                        divider(ui);
+                        rate_stat(
+                            ui,
+                            zh,
+                            false,
+                            app.client.latest_traffic.up,
+                            app.client.total_up,
+                            up_col,
+                        );
+                    });
+            });
+        }
     });
 }
 
-fn traffic(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
-    let (upload_color, download_color) = crate::theme::semantic();
-    card(ui, |ui| {
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text(t(zh, "Live traffic", "实时流量"))
-                .text_size(16.0)
-                .font_bold();
-            ui.spacer();
-            ui.text(t(zh, "60s", "60 秒")).text_sm().muted();
+fn rate_stat(ui: &mut Ui<'_>, zh: bool, down: bool, bps: u64, total: u64, color: Color) {
+    ui.column().w_fill().gap(2).children(|ui| {
+        ui.row().gap(6).items_center().children(|ui| {
+            ui.icon(if down {
+                IconName::ArrowDown
+            } else {
+                IconName::ArrowUp
+            })
+            .size(13)
+            .text_color(color);
+            ui.text(if down {
+                t(zh, "Download", "下载速率")
+            } else {
+                t(zh, "Upload", "上传速率")
+            })
+            .text_sm()
+            .muted();
         });
-        ui.row().w_fill().gap(32).items_center().children(|ui| {
-            metric(
-                ui,
-                &format!("↓ {}", t(zh, "Download", "下载速率")),
-                &format!("{}/s", format_bytes(app.client.latest_traffic.down)),
-                &format!(
-                    "{} {}",
-                    t(zh, "Total", "累计"),
-                    format_bytes(app.client.total_down)
-                ),
-                download_color,
-            );
-            metric(
-                ui,
-                &format!("↑ {}", t(zh, "Upload", "上传速率")),
-                &format!("{}/s", format_bytes(app.client.latest_traffic.up)),
-                &format!(
-                    "{} {}",
-                    t(zh, "Total", "累计"),
-                    format_bytes(app.client.total_up)
-                ),
-                upload_color,
-            );
-        });
-        ui.canvas(Sizing::FILL, 180.0).paint(|p| {
-            let (w, h) = p.size();
-            let bg = p.theme().background;
-            let border = p.theme().border;
-            p.rect(Rect::new(0.0, 0.0, w, h), bg);
-            for i in 1..4 {
-                let y = h * i as f32 / 4.0;
-                p.line((0.0, y), (w, y), 1.0, border.alpha(0.45));
-            }
-            let len = app.client.traffic.len();
-            if len > 1 {
-                let max = app
-                    .client
-                    .traffic
-                    .iter()
-                    .map(|(up, down)| (*up).max(*down))
-                    .max()
-                    .unwrap_or(1)
-                    .max(1024) as f32;
-                let mut prev: Option<((f32, f32), (f32, f32))> = None;
-                for (i, (up, down)) in app.client.traffic.iter().enumerate() {
-                    let x = i as f32 / (super::super::client::TRAFFIC_HISTORY - 1) as f32 * w;
-                    let yu = h - (*up as f32 / max * (h - 8.0)).clamp(0.0, h);
-                    let yd = h - (*down as f32 / max * (h - 8.0)).clamp(0.0, h);
-                    if let Some((pu, pd)) = prev {
-                        p.line(pu, (x, yu), 2.0, upload_color);
-                        p.line(pd, (x, yd), 2.0, download_color);
-                    }
-                    prev = Some(((x, yu), (x, yd)));
-                }
-            }
-        });
-        ui.row().w_fill().justify_between().children(|ui| {
-            ui.text(t(zh, "60s ago", "60 秒前")).text_sm().muted();
-            ui.text(t(zh, "Now", "现在")).text_sm().muted();
-        });
+        ui.text(format_rate(bps))
+            .text_size(22.0)
+            .font_semibold()
+            .mono()
+            .tabular_nums(true)
+            .text_color(color);
+        ui.text(format!(
+            "{} {}",
+            t(zh, "Total", "累计"),
+            format_bytes(total)
+        ))
+        .text_sm()
+        .mono()
+        .muted();
     });
 }
 
-fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
-    card(ui, |ui| {
+fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    ui.column().w_fill().gap(14).children(|ui| {
         let groups: Vec<ProxyGroup> = app
             .client
             .proxies
@@ -316,44 +471,47 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
         } else {
             groups
         };
+
         let Some(group) = groups
             .iter()
             .find(|g| Some(g.name.as_str()) == app.client.proxies_group.as_deref())
             .or_else(|| groups.first())
             .cloned()
         else {
-            ui.text(t(zh, "No proxy groups yet", "暂无代理分组"))
-                .text_sm()
-                .muted();
+            divider(ui);
+            ui.text(t(zh, "Nodes", "节点选择")).font_medium();
+            ui.text(t(
+                zh,
+                "No proxy groups yet — start the core or connect an endpoint.",
+                "暂无代理分组，请启动内核或连接端点。",
+            ))
+            .text_sm()
+            .muted();
             return;
         };
+
+        divider(ui);
         ui.row()
             .w_fill()
             .gap(10)
             .flex_wrap()
             .items_center()
             .children(|ui| {
-                ui.text(t(zh, "Node selection", "节点选择"))
-                    .font_bold()
-                    .text_size(16.0)
-                    .font_bold();
+                ui.text(t(zh, "Nodes", "节点选择")).font_medium();
                 let options: Vec<(String, String)> = groups
                     .iter()
                     .map(|g| (g.name.clone(), g.name.clone()))
                     .collect();
                 let mut selected = group.name.clone();
-                if ui
-                    .select(&mut selected, &options)
-                    .w(if narrow { 150.0 } else { 220.0 })
-                    .changed()
-                {
+                if ui.select(&mut selected, &options).w(200).small().changed() {
                     app.client.proxies_group = Some(selected);
                 }
                 ui.spacer();
                 let testing = app.client.testing_groups.contains(&group.name);
                 if ui
                     .button(t(zh, "Test", "测速"))
-                    .ghost()
+                    .icon(IconName::Zap)
+                    .outline()
                     .small()
                     .loading(testing)
                     .clicked()
@@ -361,7 +519,8 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     app.client.test_group_delay(group.name.clone());
                 }
                 if ui
-                    .button(t(zh, "All proxies →", "查看所有 →"))
+                    .button(t(zh, "All", "全部"))
+                    .icon_end(IconName::ChevronRight)
                     .ghost()
                     .small()
                     .clicked()
@@ -369,6 +528,7 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     app.client.page = rclash_core::navigation::NavPage::Proxies;
                 }
             });
+
         let mut names: Vec<String> = group
             .all
             .iter()
@@ -394,6 +554,7 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
             rclash_core::config::ProxySortMode::Default => {}
         }
         names.truncate(8);
+
         if names.is_empty() {
             ui.text(t(zh, "No nodes in this group", "该分组暂无节点"))
                 .text_sm()
@@ -401,18 +562,22 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
             return;
         }
         let avail = ui.available_width();
-        let columns = (((avail + 10.0) / 240.0).floor() as usize).clamp(1, 5);
+        let columns = (((avail + 12.0) / 215.0).floor() as usize).clamp(1, 4);
         for chunk in names.chunks(columns) {
             ui.row().w_fill().gap(10).children(|ui| {
                 for name in chunk {
-                    node_cell(app, ui, &group, name, zh);
+                    home_node_cell(app, ui, &group, name, zh);
+                }
+                for _ in chunk.len()..columns {
+                    ui.container(Style::default().w_fill().h(40))
+                        .children(|_| {});
                 }
             });
         }
     });
 }
 
-fn node_cell(app: &mut RclashApp, ui: &mut Ui<'_>, group: &ProxyGroup, name: &str, _zh: bool) {
+fn home_node_cell(app: &mut RclashApp, ui: &mut Ui<'_>, group: &ProxyGroup, name: &str, _zh: bool) {
     let theme = ui.theme();
     let selected = group.now == name;
     let delay = app
@@ -423,13 +588,21 @@ fn node_cell(app: &mut RclashApp, ui: &mut Ui<'_>, group: &ProxyGroup, name: &st
         .flatten()
         .or_else(|| app.client.proxies.nodes.get(name).and_then(|n| n.delay));
     let bg = if selected {
-        theme.accent.alpha(0.20)
+        theme.accent.alpha(0.14)
     } else {
-        theme.background
+        theme.surface
     };
-    let hover = theme.accent.alpha(0.14);
-    let active = theme.accent.alpha(0.28);
-    let text_color = if selected {
+    let hover = if selected {
+        theme.accent.alpha(0.2)
+    } else {
+        theme.muted
+    };
+    let border = if selected {
+        theme.accent.alpha(0.45)
+    } else {
+        theme.border
+    };
+    let fg = if selected {
         theme.accent
     } else {
         theme.foreground
@@ -437,129 +610,141 @@ fn node_cell(app: &mut RclashApp, ui: &mut Ui<'_>, group: &ProxyGroup, name: &st
     let (_, resp) = ui
         .row()
         .w_fill()
-        .p(12)
+        .h(40)
+        .px(11)
         .gap(8)
         .items_center()
-        .rounded(10)
+        .rounded(theme.radius)
         .bg(bg)
-        .bordered()
+        .border(1, border)
         .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(active))
         .children_with_response(|ui| {
-            ui.text(name).w_fill().text_color(text_color);
+            ui.text(name)
+                .w_fill()
+                .text_sm()
+                .truncate()
+                .font_medium()
+                .text_color(fg);
             ui.text(delay_label(delay))
                 .text_sm()
                 .mono()
-                .text_color(delay_color(theme, delay));
+                .tabular_nums(true)
+                .text_color(delay_color(&theme, delay));
         });
     if resp.clicked() {
         app.client.select_proxy(group.name.clone(), name.to_owned());
     }
 }
 
-fn service_card(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
-    let theme = ui.theme();
-    card(ui, |ui| {
-        let any_probing = app
-            .client
-            .service_probes
-            .iter()
-            .any(|p| p.status == ServiceProbeStatus::Probing);
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text(t(zh, "Service connectivity", "服务连通性"))
-                .text_size(16.0)
-                .font_bold();
-            ui.spacer();
-            if ui
-                .button(t(zh, "Test", "测试"))
-                .ghost()
-                .small()
-                .loading(any_probing)
-                .clicked()
-            {
-                app.client.probe_service_statuses(None);
-            }
-        });
-        let probes = app.client.service_probes.clone();
+fn delay_label(delay: Option<u32>) -> String {
+    match delay {
+        Some(ms) => format!("{ms} ms"),
+        None => "—".into(),
+    }
+}
+
+fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let probes = app.client.service_probes.clone();
+    let any_probing = probes
+        .iter()
+        .any(|p| p.status == ServiceProbeStatus::Probing);
+    ui.column().w_fill().gap(10).children(|ui| {
+        divider(ui);
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.text(t(zh, "Connectivity", "服务连通性")).font_medium();
+                if ui
+                    .button(t(zh, "Test", "测试"))
+                    .icon(IconName::Refresh)
+                    .ghost()
+                    .small()
+                    .loading(any_probing)
+                    .clicked()
+                {
+                    app.client.probe_service_statuses(None);
+                }
+            });
+        if probes.is_empty() {
+            ui.text(t(zh, "No services configured", "暂无探测项"))
+                .text_sm()
+                .muted();
+        }
         for chunk in probes.chunks(2) {
-            ui.row().w_fill().gap(10).children(|ui| {
+            ui.row().w_fill().gap(12).children(|ui| {
                 for probe in chunk {
+                    let theme = ui.theme();
                     let (text, color) = match probe.status {
                         ServiceProbeStatus::Idle => ("—".to_owned(), theme.muted_foreground),
                         ServiceProbeStatus::Probing => ("…".to_owned(), theme.muted_foreground),
                         ServiceProbeStatus::Ok(ms) => {
-                            (format!("{ms} ms"), delay_color(theme, Some(ms)))
+                            (format!("{ms} ms"), delay_color(&theme, Some(ms)))
                         }
                         ServiceProbeStatus::Failed => {
                             (t(zh, "Failed", "失败").to_owned(), theme.danger)
                         }
                     };
-                    ui.row()
+                    let id = probe.id;
+                    let (_, resp) = ui
+                        .row()
                         .w_fill()
-                        .p(10)
+                        .h(32)
+                        .px(6)
                         .gap(8)
                         .items_center()
-                        .rounded(8)
-                        .bg(theme.background)
-                        .children(|ui| {
-                            ui.text(probe.name).w_fill().text_sm();
-                            ui.text(text).text_sm().mono().text_color(color);
+                        .rounded(theme.radius)
+                        .hover(move |s| s.bg(theme.muted))
+                        .children_with_response(|ui| {
+                            ui.text(probe.name).w_fill().text_sm().truncate();
+                            ui.text(text)
+                                .text_sm()
+                                .mono()
+                                .tabular_nums(true)
+                                .text_color(color);
                         });
+                    if resp.clicked() {
+                        app.client.probe_service_statuses(Some(id));
+                    }
+                }
+                if chunk.len() == 1 {
+                    ui.container(Style::default().w_fill().h(32))
+                        .children(|_| {});
                 }
             });
         }
     });
 }
 
-fn runtime_card(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
-    let theme = ui.theme();
-    card(ui, |ui| {
-        let uptime = app.client.started_at.elapsed().as_secs();
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.text(t(zh, "Runtime status", "运行状态"))
-                .text_size(16.0)
-                .font_bold();
-            ui.spacer();
-            ui.text(format!(
+fn runtime_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let uptime = uptime_label(app.client.started_at.elapsed().as_secs());
+    block(ui, t(zh, "Runtime", "运行状态"), &uptime, |ui| {
+        ui.description_list().children(|list| {
+            list.item(t(zh, "Core memory", "内核内存"))
+                .text(format_bytes(app.client.latest_memory.inuse));
+            list.item(t(zh, "Active connections", "活跃连接"))
+                .text(app.client.connections.active_count().to_string());
+            list.item(t(zh, "Loaded rules", "已加载规则"))
+                .text(app.client.rules.len().to_string());
+            list.item(t(zh, "Engine", "内核引擎")).text(format!(
                 "{} {}",
-                t(zh, "Uptime", "运行时长"),
-                uptime_label(uptime)
-            ))
-            .text_sm()
-            .muted();
-        });
-        let memory = if app.client.latest_memory.inuse > 0 {
-            format_bytes(app.client.latest_memory.inuse)
-        } else {
-            "—".into()
-        };
-        let active = app.client.connections.active_count().to_string();
-        let rules = app.client.rules.len().to_string();
-        ui.row().w_fill().gap(12).children(|ui| {
-            if is_desktop() {
-                mini_stat(ui, t(zh, "Core memory", "内核内存"), &memory);
-            } else {
-                // On Android Concord runs inside the UI process, so VmRSS includes UI + core.
-                mini_stat(
-                    ui,
-                    t(zh, "App memory (incl. UI)", "进程内存(含界面)"),
-                    &memory,
-                );
-            }
-            mini_stat(ui, t(zh, "Active connections", "活跃连接"), &active);
-            mini_stat(ui, t(zh, "Rules", "规则"), &rules);
+                app.client.prefs.core_engine.display_name(),
+                app.client
+                    .version
+                    .as_ref()
+                    .map(|v| v.version.as_str())
+                    .unwrap_or("")
+            ));
         });
     });
-    let _ = theme;
 }
 
-fn mini_stat(ui: &mut Ui<'_>, label: &str, value: &str) {
-    let theme = ui.theme();
-    ui.column().w_fill().gap(2).children(|ui| {
-        ui.text(label).text_sm().muted();
-        ui.text(value)
-            .text_size(18.0)
-            .font_bold()
-            .text_color(theme.foreground);
-    });
+fn uptime_label(secs: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
 }

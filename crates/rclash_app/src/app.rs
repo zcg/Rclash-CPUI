@@ -89,6 +89,9 @@ impl RclashApp {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn ensure_tray(&mut self, app: &mut AppControl<'_>) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            return;
+        }
         if self.tray.is_some() {
             return;
         }
@@ -269,6 +272,10 @@ impl RclashApp {
             }
             self.theme_key = key;
             ui.request_repaint();
+        }
+        let zoom = prefs.ui_zoom.clamp(0.8, 1.5);
+        if (ui.zoom() - zoom).abs() > f32::EPSILON {
+            ui.set_zoom(zoom);
         }
         let locale = prefs.effective_locale();
         let locale_key = format!("{locale:?}");

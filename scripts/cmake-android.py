@@ -33,10 +33,12 @@ def main() -> None:
             continue
         args.append(a)
     cmd = [cmake_exe]
-    if tcs:
-        cmd.append(tcs[0])
-    elif ndk:
-        cmd.append("-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(ndk, "build", "cmake", "android.toolchain.cmake"))
+    build_only = "--build" in args or "--install" in args
+    if not build_only:
+        if tcs:
+            cmd.append(tcs[0])
+        elif ndk:
+            cmd.append("-DCMAKE_TOOLCHAIN_FILE=" + os.path.join(ndk, "build", "cmake", "android.toolchain.cmake"))
     cmd.extend(args)
     sys.exit(subprocess.call(cmd))
 

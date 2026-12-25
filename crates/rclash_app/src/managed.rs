@@ -82,6 +82,11 @@ mod desktop {
         prefs: &Preferences,
         endpoint: &rclash_core::models::CoreEndpoint,
     ) -> RuntimeInjection {
+        let interface_name = if prefs.tun_enabled {
+            rclash_backend::best_egress_interface_name()
+        } else {
+            None
+        };
         let injection = RuntimeInjection {
             engine: prefs.core_engine,
             mixed_port: prefs.managed_mixed_port,
@@ -90,6 +95,7 @@ mod desktop {
             log_level: prefs.managed_log_level,
             routing_mode: Some(prefs.routing_mode),
             tun_enable: Some(prefs.tun_enabled),
+            interface_name,
             ..Default::default()
         };
         if prefs.tun_enabled {

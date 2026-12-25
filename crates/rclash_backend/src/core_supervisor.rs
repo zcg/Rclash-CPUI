@@ -1483,6 +1483,47 @@ impl ManagedCoreBackend {
             .map_err(|_| CoreError::Transport(format!("Mixed port 127.0.0.1:{port} is not ready")))
     }
 
+    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
+    /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
+    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
+    /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
+    pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
+        let mut guard = self.runtime.lock().await;
+        match guard.as_mut() {
+            Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
+                ipc.reload_config(yaml.to_owned()).await
+            }
+            Some(ManagedRuntimeHandle::Unprivileged(sup)) => {
+                let dir = sup
+                    .config()
+                    .runtime_config_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(std::env::temp_dir);
+                let tmp = dir.join(format!("rclash_reload_{}.yaml", std::process::id()));
+                std::fs::write(&tmp, yaml)?;
+                let res = sup.reload_config(&tmp).await;
+                let _ = std::fs::remove_file(&tmp);
+                res
+            }
+            None => {
+                let tmp =
+                    std::env::temp_dir().join(format!("rclash_reload_{}.yaml", std::process::id()));
+                std::fs::write(&tmp, yaml)?;
+                let body =
+                    serde_json::to_vec(&serde_json::json!({ "path": tmp.display().to_string() }))
+                        .map_err(|e| CoreError::Serialization(e.to_string()))?;
+                let res = self
+                    .client
+                    .transport()
+                    .request(hyper::Method::PUT, "/configs?force=true", Some(body))
+                    .await;
+                let _ = std::fs::remove_file(&tmp);
+                res.map(|_| ())
+            }
+        }
+    }
+
     pub async fn reload_runtime_config(&self, path: &Path) -> Result<(), CoreError> {
         let mut guard = self.runtime.lock().await;
         match guard.as_mut() {

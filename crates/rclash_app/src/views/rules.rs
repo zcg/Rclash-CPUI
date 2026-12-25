@@ -1,85 +1,173 @@
-use super::t;
+use super::{divider, t};
 use crate::app::RclashApp;
-use cpui::Ui;
+use cpui::{Align, IconName, Style, TableColumn, Ui};
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
-    let theme = ui.theme();
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         ui.text_input(&mut app.client.rules_search)
             .placeholder(t(
                 zh,
-                "Search rules (type, payload, target)...",
-                "搜索规则（类型、内容、目标）...",
+                "Filter rules (type, payload, target)…",
+                "搜索规则（类型、内容、目标）…",
             ))
+            .icon(IconName::Search)
+            .clearable()
             .w_fill();
-        if ui.button(t(zh, "Refresh", "刷新")).clicked() {
+        if ui
+            .button(t(zh, "Refresh", "刷新"))
+            .icon(IconName::Refresh)
+            .outline()
+            .small()
+            .clicked()
+        {
             app.client.refresh();
         }
     });
+
     let query = app.client.rules_search.trim().to_lowercase();
-    let rows: Vec<_> = app
+    // Keep a fixed slice of row indices (cheap integers) for virtualization.
+    let indices: Vec<usize> = app
         .client
         .rules
         .iter()
-        .filter(|rule| {
+        .enumerate()
+        .filter(|(_, rule)| {
             query.is_empty()
                 || rule.rule_type.to_lowercase().contains(&query)
                 || rule.payload.to_lowercase().contains(&query)
                 || rule.proxy.to_lowercase().contains(&query)
         })
-        .take(1000)
+        .take(10_000)
+        .map(|(i, _)| i)
         .collect();
-    ui.text(format!(
-        "{} {} / {}",
-        t(zh, "Showing", "显示"),
-        rows.len(),
-        app.client.rules.len()
-    ))
-    .text_sm()
-    .muted();
 
-    ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(8).children(|ui| {
-            if rows.is_empty() {
-                ui.empty(t(zh, "No rules", "暂无规则"));
-            }
-            for rule in rows {
-                ui.row()
-                    .w_fill()
-                    .p(12)
-                    .gap(10)
-                    .items_center()
-                    .rounded(10)
-                    .bg(theme.surface)
-                    .bordered()
-                    .children(|ui| {
-                        ui.badge(rule.rule_type.as_str());
-                        ui.text(rule.payload.as_str()).text_sm().mono().w_fill();
-                        ui.text(rule.proxy.as_str()).text_sm().font_bold();
-                    });
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            ui.text(format!(
+                "{} {} / {}",
+                t(zh, "Showing", "显示"),
+                indices.len(),
+                app.client.rules.len()
+            ))
+            .text_sm()
+            .mono()
+            .muted();
+            if let Some(target) = app.client.rules.catch_all_target() {
+                ui.text(format!("{} → {}", t(zh, "Final", "兜底"), target))
+                    .text_sm()
+                    .mono()
+                    .muted();
             }
         });
-    });
 
     if !app.client.rule_providers.is_empty() {
-        ui.text(t(zh, "Rule providers", "规则提供者")).font_bold();
-        ui.scroll().w_fill().h(120.0).children(|ui| {
-            ui.column().w_fill().gap(4).children(|ui| {
-                let providers = app.client.rule_providers.clone();
-                for provider in providers {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text(&provider.name).w_fill();
-                        ui.badge(provider.behavior.clone());
-                        ui.text(format!("{} rules", provider.rule_count))
+        providers_block(app, ui, zh);
+    }
+
+    if ui.available_width() < 560.0 || cfg!(any(target_os = "android", target_os = "ios")) {
+        let rules = &app.client.rules;
+        ui.list(indices.len())
+            .row_height(44)
+            .h_fill()
+            .bordered()
+            .rounded_md()
+            .scrollbar_gutter()
+            .show(|ui, i| {
+                let rule = &rules[indices[i]];
+                ui.column()
+                    .w_fill()
+                    .h_fill()
+                    .px(10)
+                    .justify_center()
+                    .gap(2)
+                    .children(|ui| {
+                        ui.text(&rule.payload).text_sm().mono().truncate();
+                        ui.text(format!("{}  →  {}", rule.rule_type, rule.proxy))
                             .text_sm()
+                            .muted()
+                            .truncate();
+                    });
+            });
+        return;
+    }
+
+    let col_type = t(zh, "Type", "类型");
+    let col_payload = t(zh, "Payload", "匹配内容");
+    let col_proxy = t(zh, "Target", "目标策略");
+    let columns = [
+        TableColumn::new(col_type).w(140),
+        TableColumn::new(col_payload).w_fill(),
+        TableColumn::new(col_proxy).align(Align::End).w(180),
+    ];
+    let rules = &app.client.rules;
+    ui.table(&columns, indices.len())
+        .row_height(28)
+        .h_fill()
+        .scrollbar_gutter()
+        .show(|row, i| {
+            let rule = &rules[indices[i]];
+            row.cell(|ui| {
+                let accent = ui.theme().accent;
+                ui.text(&rule.rule_type).text_sm().mono().text_color(accent);
+            });
+            row.text(&rule.payload).mono().truncate();
+            row.text(&rule.proxy).font_medium();
+        });
+}
+
+fn providers_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let providers = app.client.rule_providers.clone();
+    ui.column().w_fill().gap(8).children(|ui| {
+        divider(ui);
+        ui.row()
+            .w_fill()
+            .items_center()
+            .justify_between()
+            .children(|ui| {
+                ui.text(t(zh, "Rule providers", "规则提供者")).font_medium();
+                ui.text(format!("{}", providers.len()))
+                    .text_sm()
+                    .mono()
+                    .muted();
+            });
+        let h = (providers.len() as f32 * 36.0).min(144.0);
+        ui.list(providers.len())
+            .row_height(36)
+            .h(h)
+            .bordered()
+            .rounded_md()
+            .show(|ui, i| {
+                let p = &providers[i];
+                ui.row()
+                    .w_fill()
+                    .h_fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.text(&p.name).w(180).truncate();
+                        ui.badge(&p.behavior);
+                        ui.text(format!("{} {}", p.rule_count, t(zh, "rules", "条规则")))
+                            .text_sm()
+                            .mono()
                             .muted();
-                        if ui.button(t(zh, "Refresh", "刷新")).small().clicked() {
-                            app.client.refresh_rule_provider(provider.name.clone());
+                        ui.spacer();
+                        if ui
+                            .button(t(zh, "Refresh", "刷新"))
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .clicked()
+                        {
+                            app.client.refresh_rule_provider(p.name.clone());
                         }
                     });
-                }
             });
-        });
-    }
+        ui.container(Style::default().w_fill().h(2))
+            .children(|_| {});
+    });
 }

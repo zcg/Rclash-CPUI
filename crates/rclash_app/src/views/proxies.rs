@@ -1,16 +1,513 @@
-use super::{card, t};
+use super::t;
 use crate::app::RclashApp;
-use cpui::{Color, Theme, Ui};
-use rclash_core::config::ProxySortMode;
-use rclash_core::models::ProxyGroup;
+use crate::theme::delay_color;
+use cpui::{IconName, Style, Ui};
+use rclash_core::config::{ProxySortMode, ProxyViewMode};
+use rclash_core::models::{ProxyGroup, ProxyProvider};
 
-fn delay_color(theme: Theme, delay: Option<u32>) -> Color {
-    match delay {
-        Some(ms) if ms < 150 => theme.success,
-        Some(ms) if ms < 400 => theme.warning,
-        Some(_) => theme.danger,
-        None => theme.muted_foreground,
+pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
+    let zh = app.is_zh();
+    if app.client.backend.is_none() && app.client.proxies.groups.is_empty() {
+        empty_proxies(app, ui, zh);
+        return;
     }
+
+    // Fixed toolbar (never scrolls away)
+    ui.row().w_fill().gap(8).items_center().children(|ui| {
+        ui.text_input(&mut app.client.proxies_search)
+            .placeholder(t(zh, "Filter nodes…", "搜索节点…"))
+            .icon(IconName::Search)
+            .clearable()
+            .w_fill();
+        let mut sort_index = match app.client.prefs.proxy_sort_mode {
+            ProxySortMode::Default => 0usize,
+            ProxySortMode::DelayAsc => 1,
+            ProxySortMode::NameAsc => 2,
+        };
+        let before_sort = sort_index;
+        ui.row().w(220).children(|ui| {
+            ui.segmented(&mut sort_index)
+                .small()
+                .w_fill()
+                .aria_label("Sort")
+                .children(|g| {
+                    g.item(0usize, t(zh, "Default", "默认"));
+                    g.item(1usize, t(zh, "Delay", "延迟"));
+                    g.item(2usize, t(zh, "Name", "名称"));
+                });
+        });
+        if sort_index != before_sort {
+            app.client.prefs.proxy_sort_mode = match sort_index {
+                1 => ProxySortMode::DelayAsc,
+                2 => ProxySortMode::NameAsc,
+                _ => ProxySortMode::Default,
+            };
+            app.client.save_prefs();
+        }
+
+        let before_hide = app.client.prefs.hide_unavailable_proxies;
+        ui.switch(
+            &mut app.client.prefs.hide_unavailable_proxies,
+            t(zh, "Available only", "仅可用"),
+        );
+        if app.client.prefs.hide_unavailable_proxies != before_hide {
+            app.client.save_prefs();
+        }
+
+        let mut view = match app.client.prefs.proxy_view_mode {
+            ProxyViewMode::Grid => 0usize,
+            ProxyViewMode::List => 1usize,
+        };
+        let vc = ui
+            .segmented(&mut view)
+            .small()
+            .aria_label("View")
+            .children(|g| {
+                g.item(0usize, "")
+                    .icon(IconName::Modules)
+                    .icon_only()
+                    .tooltip(t(zh, "Grid view", "网格视图"));
+                g.item(1usize, "")
+                    .icon(IconName::List)
+                    .icon_only()
+                    .tooltip(t(zh, "List view", "列表视图"));
+            });
+        if vc {
+            app.client.prefs.proxy_view_mode = if view == 1 {
+                ProxyViewMode::List
+            } else {
+                ProxyViewMode::Grid
+            };
+            app.client.save_prefs();
+        }
+        if ui
+            .button("")
+            .icon(IconName::Refresh)
+            .icon_only()
+            .outline()
+            .small()
+            .tooltip(t(zh, "Refresh", "刷新"))
+            .clicked()
+        {
+            app.client.refresh();
+        }
+    });
+
+    let groups: Vec<ProxyGroup> = app
+        .client
+        .proxies
+        .groups
+        .iter()
+        .filter(|g| !g.hidden)
+        .cloned()
+        .collect();
+    if groups.is_empty() {
+        ui.empty(t(zh, "No proxy groups", "暂无代理分组"));
+        return;
+    }
+    if !groups
+        .iter()
+        .any(|g| Some(&g.name) == app.client.proxies_group.as_ref())
+    {
+        app.client.proxies_group = groups.first().map(|g| g.name.clone());
+    }
+
+    // Group selector strip (hairline-bordered chips in a horizontal scroll strip)
+    let current = app.client.proxies_group.clone().unwrap_or_default();
+    let chip_theme = ui.theme();
+    ui.scroll().flex_row().w_fill().children(|ui| {
+        ui.row().gap(6).py(2).children(|ui| {
+            for group in &groups {
+                let selected = group.name == current;
+                let bg = if selected {
+                    chip_theme.accent.alpha(0.15)
+                } else {
+                    chip_theme.surface
+                };
+                let fg = if selected {
+                    chip_theme.accent
+                } else {
+                    chip_theme.foreground
+                };
+                let border = if selected {
+                    chip_theme.accent.alpha(0.45)
+                } else {
+                    chip_theme.border
+                };
+                let hover = if selected {
+                    chip_theme.accent.alpha(0.2)
+                } else {
+                    chip_theme.muted
+                };
+                let label = if group.is_selector() {
+                    group.name.clone()
+                } else {
+                    format!("{} · {}", group.name, group.group_type)
+                };
+                let ((), resp) = ui
+                    .row()
+                    .h(28)
+                    .px(10)
+                    .items_center()
+                    .gap(6)
+                    .rounded(chip_theme.radius)
+                    .bg(bg)
+                    .border(1, border)
+                    .hover(move |s| s.bg(hover))
+                    .children_with_response(|ui| {
+                        ui.text(label).text_sm().font_medium().text_color(fg);
+                    });
+                if resp.clicked() {
+                    app.client.proxies_group = Some(group.name.clone());
+                }
+            }
+        });
+    });
+
+    let Some(group) = groups
+        .iter()
+        .find(|g| g.name == app.client.proxies_group.as_deref().unwrap_or(""))
+        .cloned()
+    else {
+        return;
+    };
+
+    // Group summary bar
+    ui.row().w_fill().gap(10).items_center().children(|ui| {
+        ui.text(&group.name).font_semibold();
+        ui.text(format!("{} · {}", group.group_type, group.now))
+            .text_sm()
+            .muted()
+            .truncate();
+        ui.spacer();
+        ui.text(format!("{}", group.all.len()))
+            .text_sm()
+            .mono()
+            .muted();
+        let testing = app.client.testing_groups.contains(&group.name);
+        if ui
+            .button(t(zh, "Test group", "测速分组"))
+            .icon(IconName::Zap)
+            .outline()
+            .small()
+            .loading(testing)
+            .clicked()
+        {
+            app.client.test_group_delay(group.name.clone());
+        }
+    });
+
+    // Node list virtualized so thousands of proxies cost only visible rows.
+    let query = app.client.proxies_search.trim().to_lowercase();
+    let mut nodes: Vec<NodeEntry> = group
+        .all
+        .iter()
+        .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
+        .filter(|name| {
+            !app.client.prefs.hide_unavailable_proxies
+                || name.as_str() == group.now
+                || app.client.proxies.nodes.get(*name).is_none_or(|n| n.alive)
+        })
+        .map(|name| {
+            let node = app.client.proxies.nodes.get(name);
+            let kind = node.map(|n| n.node_type.clone()).unwrap_or_default();
+            let alive = node.map(|n| n.alive).unwrap_or(true);
+            let delay = app
+                .client
+                .delays
+                .get(name)
+                .copied()
+                .flatten()
+                .or_else(|| node.and_then(|n| n.delay));
+            NodeEntry {
+                name: name.clone(),
+                kind,
+                alive,
+                delay,
+            }
+        })
+        .collect();
+    match app.client.prefs.proxy_sort_mode {
+        ProxySortMode::DelayAsc => nodes.sort_by_key(|n| n.delay.unwrap_or(u32::MAX)),
+        ProxySortMode::NameAsc => nodes.sort_by(|a, b| a.name.cmp(&b.name)),
+        ProxySortMode::Default => {}
+    }
+
+    let is_selector = group.is_selector();
+    if is_selector && nodes.is_empty() {
+        ui.column().w_fill().fill().center().children(|ui| {
+            ui.empty(t(zh, "No matching nodes", "没有匹配的节点"));
+        });
+    } else if matches!(app.client.prefs.proxy_view_mode, ProxyViewMode::List) || !is_selector {
+        render_list_mode(app, ui, zh, &group, &nodes, is_selector);
+    } else {
+        render_grid_mode(app, ui, zh, &group, &nodes);
+    }
+
+    if !app.client.proxy_providers.is_empty() {
+        provider_section(app, ui, zh, &app.client.proxy_providers.clone());
+    }
+}
+
+struct NodeEntry {
+    name: String,
+    kind: String,
+    alive: bool,
+    delay: Option<u32>,
+}
+
+fn empty_proxies(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    ui.column().w_fill().fill().center().gap(12).children(|ui| {
+        ui.empty(t(
+            zh,
+            "Connect a core or endpoint to see proxies",
+            "启动内核或连接端点后显示代理节点",
+        ));
+        ui.row().gap(8).children(|ui| {
+            if ui
+                .button(t(zh, "Open Profiles", "前往配置"))
+                .primary()
+                .clicked()
+            {
+                app.client.page = rclash_core::navigation::NavPage::Profiles;
+            }
+            if ui.button(t(zh, "Retry", "重试")).outline().clicked() {
+                app.client.refresh();
+            }
+        });
+    });
+}
+
+fn render_grid_mode(
+    app: &mut RclashApp,
+    ui: &mut Ui<'_>,
+    zh: bool,
+    group: &ProxyGroup,
+    nodes: &[NodeEntry],
+) {
+    let avail = ui.available_width();
+    let cols = (((avail + 10.0) / 236.0).floor() as usize).clamp(1, 6);
+    let row_count = nodes.len().div_ceil(cols);
+    let group_name = group.name.clone();
+    ui.list(row_count)
+        .row_height(50)
+        .h_fill()
+        .scrollbar_gutter()
+        .show(move |ui, r| {
+            ui.row().w_fill().h_fill().gap(8).px(2).children(|ui| {
+                for c in 0..cols {
+                    let idx = r * cols + c;
+                    if idx >= nodes.len() {
+                        ui.container(Style::default().w_fill().h(44))
+                            .children(|_| {});
+                        continue;
+                    }
+                    let node = &nodes[idx];
+                    ui.row().w_fill().gap(4).items_center().children(|ui| {
+                        let is_now = group.now == node.name;
+                        let _ = &group_name;
+                        let theme = ui.theme();
+                        let bg = if is_now {
+                            theme.accent.alpha(0.14)
+                        } else {
+                            theme.surface
+                        };
+                        let hover = if is_now {
+                            theme.accent.alpha(0.2)
+                        } else {
+                            theme.muted
+                        };
+                        let border = if is_now {
+                            theme.accent.alpha(0.5)
+                        } else {
+                            theme.border
+                        };
+                        let fg = if is_now {
+                            theme.accent
+                        } else {
+                            theme.foreground
+                        };
+                        let name = node.name.clone();
+                        let kind = node.kind.clone();
+                        let delay = node.delay;
+                        let alive = node.alive;
+                        let (_, resp) = ui
+                            .row()
+                            .w_fill()
+                            .h(44)
+                            .px(11)
+                            .gap(8)
+                            .items_center()
+                            .rounded(theme.radius)
+                            .bg(bg)
+                            .border(1, border)
+                            .hover(move |s| s.bg(hover))
+                            .children_with_response(|ui| {
+                                ui.column().w_fill().gap(1).children(|ui| {
+                                    ui.text(&name)
+                                        .text_sm()
+                                        .truncate()
+                                        .text_color(fg)
+                                        .font_medium();
+                                    ui.text(if kind.is_empty() {
+                                        "Proxy".to_owned()
+                                    } else {
+                                        kind
+                                    })
+                                    .text_sm()
+                                    .muted()
+                                    .truncate();
+                                });
+                                if !alive {
+                                    ui.badge(t(zh, "Down", "离线")).danger();
+                                } else {
+                                    ui.text(delay_text(delay))
+                                        .text_sm()
+                                        .mono()
+                                        .tabular_nums(true)
+                                        .text_color(delay_color(&theme, delay));
+                                }
+                            });
+                        if resp.clicked() {
+                            app.client
+                                .select_proxy(group_name.clone(), node.name.clone());
+                        }
+                        let testing = app.client.testing_nodes.contains(&node.name);
+                        if ui
+                            .button("")
+                            .icon(IconName::Zap)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip(t(zh, "Test delay", "测试延迟"))
+                            .loading(testing)
+                            .clicked()
+                        {
+                            app.client.test_node_delay(node.name.clone());
+                        }
+                    });
+                }
+            });
+        });
+}
+
+fn render_list_mode(
+    app: &mut RclashApp,
+    ui: &mut Ui<'_>,
+    zh: bool,
+    group: &ProxyGroup,
+    nodes: &[NodeEntry],
+    selectable: bool,
+) {
+    let count = nodes.len();
+    let group_name = group.name.clone();
+    let current_now = group.now.clone();
+    ui.list(count)
+        .row_height(if selectable { 36 } else { 32 })
+        .h_fill()
+        .bordered()
+        .rounded_md()
+        .scrollbar_gutter()
+        .show(move |ui, i| {
+            let node = &nodes[i];
+            let is_now = node.name == current_now;
+            let theme = ui.theme();
+            if !selectable {
+                ui.row()
+                    .w_fill()
+                    .h_fill()
+                    .px(10)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        if is_now {
+                            ui.icon(IconName::Check).size(13).text_color(theme.accent);
+                        } else {
+                            ui.container(Style::default().size(13, 13)).children(|_| {});
+                        }
+                        ui.text(&node.name).w_fill().text_sm().truncate();
+                        ui.text(&node.kind).text_sm().muted();
+                        ui.text(delay_text(node.delay))
+                            .w(72)
+                            .text_sm()
+                            .mono()
+                            .text_color(delay_color(&theme, node.delay));
+                    });
+                return;
+            }
+            let bg = if is_now {
+                theme.accent.alpha(0.12)
+            } else {
+                theme.surface
+            };
+            let hover = theme.muted;
+            let fg = if is_now {
+                theme.accent
+            } else {
+                theme.foreground
+            };
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .gap(8)
+                .items_center()
+                .bg(bg)
+                .children(|ui| {
+                    let name = node.name.clone();
+                    let kind = node.kind.clone();
+                    let delay = node.delay;
+                    let alive = node.alive;
+                    let (_, resp) = ui
+                        .row()
+                        .w_fill()
+                        .h_fill()
+                        .px(10)
+                        .gap(10)
+                        .items_center()
+                        .hover(move |s| s.bg(hover))
+                        .children_with_response(|ui| {
+                            if is_now {
+                                ui.icon(IconName::Check).size(13).text_color(theme.accent);
+                            } else {
+                                ui.container(Style::default().size(13, 13)).children(|_| {});
+                            }
+                            ui.text(&name)
+                                .w_fill()
+                                .text_sm()
+                                .truncate()
+                                .text_color(fg)
+                                .font_medium();
+                            ui.text(kind).text_sm().mono().muted().w(90).truncate();
+                            if !alive {
+                                ui.badge(t(zh, "Offline", "不可用")).danger();
+                            } else {
+                                ui.text(delay_text(delay))
+                                    .w(76)
+                                    .text_sm()
+                                    .mono()
+                                    .tabular_nums(true)
+                                    .text_color(delay_color(&theme, delay));
+                            }
+                        });
+                    if resp.clicked() {
+                        app.client
+                            .select_proxy(group_name.clone(), node.name.clone());
+                    }
+                    let testing = app.client.testing_nodes.contains(&node.name);
+                    if ui
+                        .button("")
+                        .icon(IconName::Zap)
+                        .icon_only()
+                        .ghost()
+                        .small()
+                        .tooltip(t(zh, "Test delay", "测试延迟"))
+                        .loading(testing)
+                        .clicked()
+                    {
+                        app.client.test_node_delay(node.name.clone());
+                    }
+                });
+        });
 }
 
 fn delay_text(delay: Option<u32>) -> String {
@@ -20,333 +517,62 @@ fn delay_text(delay: Option<u32>) -> String {
     }
 }
 
-pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
-    let zh = app.is_zh();
-    if app.client.backend.is_none() {
-        card(ui, |ui| {
-            ui.empty(t(zh, "No core connected", "未连接内核"));
-            ui.text(t(
-                zh,
-                "Start the managed core or configure an endpoint in Profiles.",
-                "请在“配置”中启动托管内核或配置端点。",
-            ))
-            .text_sm()
-            .muted();
-            if ui
-                .button(t(zh, "Open Profiles", "前往配置"))
-                .primary()
-                .clicked()
-            {
-                app.client.page = rclash_core::navigation::NavPage::Profiles;
-            }
+fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &[ProxyProvider]) {
+    let border = ui.theme().border;
+    ui.container(Style::default().w_fill().h(1).bg(border))
+        .children(|_| {});
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            ui.text(t(zh, "Proxy providers", "代理提供者"))
+                .font_medium();
+            ui.text(format!("{}", providers.len()))
+                .text_sm()
+                .mono()
+                .muted();
         });
-        return;
-    }
-
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text_input(&mut app.client.proxies_search)
-            .placeholder(t(zh, "Search nodes...", "搜索节点..."))
-            .w_fill();
-        if ui.button(t(zh, "Refresh", "刷新")).clicked() {
-            app.client.refresh();
-        }
-    });
-
-    let groups: Vec<ProxyGroup> = app.client.proxies.groups.clone();
-    if groups.is_empty() {
-        ui.empty(t(zh, "No proxy groups", "暂无代理分组"));
-        return;
-    }
-    if app.client.proxies_group.is_none() {
-        app.client.proxies_group = groups
-            .iter()
-            .find(|g| !g.hidden && g.name != "GLOBAL")
-            .or_else(|| groups.first())
-            .map(|g| g.name.clone());
-    }
-    ui.scroll().w_fill().fill().children(|ui| {
-        ui.column().w_fill().gap(16).children(|ui| {
-            ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
-                let mut selected = app.client.proxies_group.clone().unwrap_or_default();
-                for group in groups.iter().filter(|g| !g.hidden) {
-                    let is_current = selected == group.name;
-                    if group_chip(ui, &group.name, is_current) {
-                        selected = group.name.clone();
-                    }
-                }
-                if app.client.proxies_group.as_deref() != Some(selected.as_str()) {
-                    app.client.proxies_group = Some(selected);
-                }
-            });
-            ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.text(t(zh, "Sort", "排序")).text_sm().muted();
-                let mut sort_index = match app.client.prefs.proxy_sort_mode {
-                    ProxySortMode::Default => 0usize,
-                    ProxySortMode::DelayAsc => 1,
-                    ProxySortMode::NameAsc => 2,
-                };
-                let mut changed = false;
-                ui.row().w(260.0).children(|ui| {
-                    changed = ui.segmented(&mut sort_index).w_fill().children(|g| {
-                        g.item(0usize, t(zh, "Default", "默认"));
-                        g.item(1usize, t(zh, "Latency", "延迟"));
-                        g.item(2usize, t(zh, "Name", "名称"));
-                    });
-                });
-                if changed {
-                    app.client.prefs.proxy_sort_mode = match sort_index {
-                        1 => ProxySortMode::DelayAsc,
-                        2 => ProxySortMode::NameAsc,
-                        _ => ProxySortMode::Default,
-                    };
-                    app.client.save_prefs();
-                }
-                let before = app.client.prefs.hide_unavailable_proxies;
-                ui.switch(
-                    &mut app.client.prefs.hide_unavailable_proxies,
-                    t(zh, "Hide unavailable", "隐藏不可用"),
-                );
-                if app.client.prefs.hide_unavailable_proxies != before {
-                    app.client.save_prefs();
-                }
-            });
-
-            let Some(group) = groups
-                .iter()
-                .find(|g| Some(g.name.as_str()) == app.client.proxies_group.as_deref())
-                .cloned()
-            else {
-                return;
-            };
-
-            card(ui, |ui| {
-                let theme = ui.theme();
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.text(&group.name).text_size(18.0).font_bold();
-                    ui.text(format!("{} · {}", group.group_type, group.now))
+    ui.list(providers.len())
+        .row_height(36)
+        .h(180)
+        .bordered()
+        .rounded_md()
+        .show(|ui, i| {
+            let p = &providers[i];
+            ui.row()
+                .w_fill()
+                .h_fill()
+                .px(10)
+                .gap(10)
+                .items_center()
+                .children(|ui| {
+                    ui.text(&p.name).font_medium().w(180).truncate();
+                    ui.text(&p.vehicle_type).text_sm().mono().muted();
+                    ui.text(format!("{} {}", p.proxy_count, t(zh, "nodes", "节点")))
                         .text_sm()
                         .muted();
+                    if let Some(info) = &p.subscription_info {
+                        let used = info.upload.saturating_add(info.download);
+                        ui.text(format!(
+                            "{}/{}",
+                            super::format_bytes(used),
+                            super::format_bytes(info.total)
+                        ))
+                        .text_sm()
+                        .mono()
+                        .muted();
+                    }
                     ui.spacer();
-                    let testing = app.client.testing_groups.contains(&group.name);
                     if ui
-                        .button(if testing {
-                            t(zh, "Testing...", "测速中...")
-                        } else {
-                            t(zh, "Test group", "测速分组")
-                        })
-                        .small()
+                        .button(t(zh, "Refresh", "刷新"))
+                        .icon(IconName::Refresh)
                         .outline()
-                        .loading(testing)
+                        .small()
                         .clicked()
                     {
-                        app.client.test_group_delay(group.name.clone());
+                        app.client.refresh_proxy_provider(p.name.clone());
                     }
                 });
-
-                let query = app.client.proxies_search.trim().to_lowercase();
-                let mut nodes: Vec<(String, String, bool, Option<u32>)> = group
-                    .all
-                    .iter()
-                    .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
-                    .filter(|name| {
-                        !app.client.prefs.hide_unavailable_proxies
-                            || name.as_str() == group.now
-                            || app.client.proxies.nodes.get(*name).is_none_or(|n| n.alive)
-                    })
-                    .map(|name| {
-                        let node = app.client.proxies.nodes.get(name);
-                        let kind = node.map(|n| n.node_type.clone()).unwrap_or_default();
-                        let alive = node.map(|n| n.alive).unwrap_or(true);
-                        let delay = app
-                            .client
-                            .delays
-                            .get(name)
-                            .copied()
-                            .flatten()
-                            .or_else(|| node.and_then(|n| n.delay));
-                        (name.clone(), kind, alive, delay)
-                    })
-                    .collect();
-                match app.client.prefs.proxy_sort_mode {
-                    ProxySortMode::DelayAsc => {
-                        nodes.sort_by_key(|(_, _, _, delay)| delay.unwrap_or(u32::MAX))
-                    }
-                    ProxySortMode::NameAsc => nodes.sort_by(|a, b| a.0.cmp(&b.0)),
-                    ProxySortMode::Default => {}
-                }
-
-                let avail = ui.available_width();
-                let columns = (((avail + 10.0) / 240.0).floor() as usize).clamp(1, 6);
-                if group.is_selector() {
-                    for chunk in nodes.chunks(columns) {
-                        ui.row().w_fill().gap(10).children(|ui| {
-                            for (name, kind, alive, delay) in chunk {
-                                node_card(app, ui, &group, name, kind, *alive, *delay, zh, theme);
-                            }
-                        });
-                    }
-                } else {
-                    ui.text(t(
-                        zh,
-                        "Automatic group (URLTest / Fallback / LoadBalance)",
-                        "自动策略组（URLTest / Fallback / LoadBalance）",
-                    ))
-                    .text_sm()
-                    .muted();
-                    for chunk in nodes.chunks(columns) {
-                        ui.row().w_fill().gap(10).children(|ui| {
-                            for (name, _kind, _alive, delay) in chunk {
-                                ui.row()
-                                    .w_fill()
-                                    .p(12)
-                                    .gap(8)
-                                    .items_center()
-                                    .rounded(10)
-                                    .bg(theme.background)
-                                    .bordered()
-                                    .children(|ui| {
-                                        ui.text(if *name == group.now {
-                                            format!("★ {name}")
-                                        } else {
-                                            name.clone()
-                                        })
-                                        .w_fill();
-                                        ui.text(delay_text(*delay))
-                                            .text_sm()
-                                            .mono()
-                                            .text_color(delay_color(theme, *delay));
-                                    });
-                            }
-                        });
-                    }
-                }
-            });
-
-            if !app.client.proxy_providers.is_empty() {
-                card(ui, |ui| {
-                    ui.text(t(zh, "Proxy providers", "代理提供者"))
-                        .text_size(16.0)
-                        .font_bold();
-                    let providers = app.client.proxy_providers.clone();
-                    for provider in providers {
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
-                            ui.text(format!(
-                                "{} ({} nodes)",
-                                provider.name, provider.proxy_count
-                            ))
-                            .w_fill();
-                            if ui
-                                .button(t(zh, "Refresh", "刷新"))
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                app.client.refresh_proxy_provider(provider.name.clone());
-                            }
-                        });
-                    }
-                });
-            }
         });
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn node_card(
-    app: &mut RclashApp,
-    ui: &mut Ui<'_>,
-    group: &ProxyGroup,
-    name: &str,
-    kind: &str,
-    alive: bool,
-    delay: Option<u32>,
-    zh: bool,
-    theme: Theme,
-) {
-    let selected = name == group.now;
-    let bg = if selected {
-        theme.accent.alpha(0.20)
-    } else {
-        theme.background
-    };
-    let hover = theme.accent.alpha(0.14);
-    let active = theme.accent.alpha(0.28);
-    let title_color = if selected {
-        theme.accent
-    } else {
-        theme.foreground
-    };
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        let (_, resp) = ui
-            .row()
-            .w_fill()
-            .p(12)
-            .gap(10)
-            .items_center()
-            .rounded(10)
-            .bg(bg)
-            .bordered()
-            .hover(move |s| s.bg(hover))
-            .active(move |s| s.bg(active))
-            .children_with_response(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(name).text_color(title_color);
-                    if !kind.is_empty() {
-                        ui.text(kind).text_sm().muted();
-                    }
-                });
-                if !alive {
-                    ui.badge(t(zh, "Offline", "不可用")).danger();
-                }
-                ui.text(delay_text(delay))
-                    .text_sm()
-                    .mono()
-                    .text_color(delay_color(theme, delay));
-            });
-        if resp.clicked() {
-            app.client.select_proxy(group.name.clone(), name.to_owned());
-        }
-        let testing = app.client.testing_nodes.contains(name);
-        if ui.button("⚡").small().outline().loading(testing).clicked() {
-            app.client.test_node_delay(name.to_owned());
-        }
-    });
-}
-
-fn group_chip(ui: &mut Ui<'_>, label: &str, selected: bool) -> bool {
-    let theme = ui.theme();
-    let bg = if selected {
-        theme.accent
-    } else {
-        theme.background
-    };
-    let fg = if selected {
-        theme.accent_foreground
-    } else {
-        theme.foreground
-    };
-    let hover = if selected {
-        theme.accent_hover
-    } else {
-        theme.accent.alpha(0.14)
-    };
-    let active = if selected {
-        theme.accent_active
-    } else {
-        theme.accent.alpha(0.28)
-    };
-    let (_, resp) = ui
-        .row()
-        .px(14)
-        .py(7)
-        .items_center()
-        .rounded(999)
-        .bg(bg)
-        .bordered()
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(active))
-        .children_with_response(|ui| {
-            ui.text(label).text_sm().text_color(fg);
-        });
-    resp.clicked()
 }

@@ -144,9 +144,16 @@ if (-not $DryRun) {
         if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }
         $Packages += $SetupPath
     }
-    Get-FileHash -Path $Packages -Algorithm SHA256 | ForEach-Object {
-        "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
-    } | Set-Content -Encoding ASCII (Join-Path $DistDir "SHA256SUMS.txt")
+    $Lines = foreach ($pkg in $Packages) {
+        $Sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $Stream = [System.IO.File]::OpenRead($pkg)
+            try { $HashBytes = $Sha.ComputeHash($Stream) } finally { $Stream.Dispose() }
+        } finally { $Sha.Dispose() }
+        $HashHex = ([System.BitConverter]::ToString($HashBytes) -replace '-', '').ToLowerInvariant()
+        "$HashHex  $(Split-Path -Leaf $pkg)"
+    }
+    $Lines | Set-Content -Encoding ASCII (Join-Path $DistDir "SHA256SUMS.txt")
 }
 
 Write-Host "[Rclash Windows] Staged bundle at $StageDir"

@@ -94,3 +94,21 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 更新助手收到回滚配置和明确的安装信号后，等待原进程退出，再将原安装移入备份目录。切换会短暂重启托管内核。新应用确认配置匹配、托管内核运行、端口可连、系统代理与 TUN 状态恢复后，助手才清理备份。外部内核由用户自行管理。
 
 正常启动失败时助手尝试恢复原安装和偏好设置并重新启动。若系统锁定文件导致无法复原目录，助手会尝试从同级 `.rclash-update-*/previous` 启动，并保留备份。遇到断电、磁盘损坏或回滚失败时，请保留该目录，先确认代理和应用的运行状态，再处理安装文件。
+
+
+## v0.2.8-beta.4（UI 官方化重构 + 代理断流根治 + 移动端适配）
+
+### 界面：全面对齐 CPUI 0.4.3 官方 Gallery 体系
+- 抛弃卡片堆叠与重阴影，采用官方细分隔线 `block`、`sidebar_item`/`sidebar_label` 侧栏（支持折叠为纯图标）、原生 `ui.table` 表格、`ui.form`/`ui.field` 表单、`ui.description_list` 键值说明与 `ui.color_picker` 自定义调色板。
+- 修正 `Theme` 几何 token（恢复官方 `spacing=8`、圆角 `4/6/10`、行高 `28`、控件高度 `24/32/40`），`ui_zoom` 改用官方 `ui.set_zoom` 等比缩放，彻底解决字体放大撑爆按钮的问题。
+- 代理节点支持网格/列表视图切换并按行虚拟化；连接、规则改用原生可排序表格；日志用虚拟化 `ui.list` + `.stick_to_end()` 自动跟随。
+- 移动端与窄屏：底栏扩展为全部 7 个页面（修复旧版手机上无法进入“连接/规则/日志”的问题），工具栏自适应换行，设置表单在窄屏自动改为上下堆叠并避免固定宽度溢出。
+- 清理 `AGENTS.md` 与 `docs/design/design-system.md` 中过时的 GPUI / `vendor/mark-ui` 规范，全面替换为 CPUI 0.4.3 官方设计规范。
+- 新增 `--ui-preview` 完全隔离预览模式（内存模拟后端 + 临时目录 + 拦截系统代理/内核启停/外部探测/磁盘写入）。
+
+### 网络：根治“代理显示开启但网页打不开，重启才好”
+- **TUN 出口网卡防黑洞**：新增 `net_egress` 模块，Windows 下自动识别并避开 Hyper-V (`Default Switch`)、VMware、VirtualBox 及第三方虚拟网卡，在运行时配置中显式注入真实物理网卡 `interface-name`（如 WLAN/以太网），避免内核出站 socket（尤其 Hysteria2/UDP 与 DNS）绑死到无公网路由的内部虚拟交换机。
+- **TUN MTU 收敛到 1500**：Concord 在配置未指定时默认 MTU 9000，桌面与 Android VPN 均修正为 1500，消除 Wi-Fi 抖动或 ICMP 受限下的 PMTUD 大包黑洞。
+- **数据面健康守护**：每 10 秒轻量巡检（轻量模式/休眠/断开时零网络开销），通过本地代理做真实 CONNECT+TLS 探测并与直连对照；连续 3 次失败且直连正常时，优先通过 `PUT /configs?force=true` **热重载配置免重启修复出口绑定**，无效再优雅重启内核；自动识别休眠唤醒时刻并立即复测；频率限制防止反复重启。
+- **系统代理可靠性**：开启系统代理时清理残留 `AutoConfigURL`（PAC）冲突、关闭 `AutoDetect`，备份/恢复保留原始 `ProxyServer` 与 `AutoConfigURL`；开启失败不再静默吞错（回滚开关并提示原因）；后台守护定期检测并修复被其他代理软件篡改的本地系统代理端口。
+- **工具链修复**：修复 `scripts/cmake-android.py` 包装器在 `cmake --build` 阶段错误前置 `-DCMAKE_TOOLCHAIN_FILE` 导致 CMake 报 `Unknown argument --parallel` 的问题；修复 `packaging/build-windows.ps1` 生成 SHA256 摘要的跨环境兼容性。

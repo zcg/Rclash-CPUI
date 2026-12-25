@@ -9,6 +9,7 @@ pub mod external_backend;
 pub mod geodb;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod importer;
+pub mod net_egress;
 pub mod override_pipeline;
 pub mod profile_sync;
 pub mod proxy_chain;
@@ -52,6 +53,10 @@ pub use geodb::{GeoDbAssetSpec, GeoDbFileStatus, GeoDbManager, GEODB_ASSETS};
 pub use importer::{
     default_clash_verge_dirs, detect_flclash_dir, import_profiles, ClashVergeImporter,
     ImportReport, ImportedCoreSettings, SkippedImportItem,
+};
+pub use net_egress::{
+    best_interface_name as best_egress_interface_name,
+    interface_fingerprint as egress_interface_fingerprint,
 };
 pub use override_pipeline::{
     apply_yaml_merge, ConfigValidator, OverridePipeline, PipelineOutcome, RuntimeInjection,

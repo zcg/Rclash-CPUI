@@ -11,6 +11,9 @@ use rclash_core::config::{AppPaths, Preferences};
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn main() -> Result<(), cpui::Error> {
+    if std::env::args().any(|a| a == "--ui-preview") {
+        return rclash_app::ui_preview::run_preview();
+    }
     let paths = AppPaths::resolve();
     if std::env::args().any(|a| a == "--import-verge") {
         let Some(src) = rclash_backend::ClashVergeImporter::detect_source_dir() else {
@@ -90,8 +93,9 @@ fn main() -> Result<(), cpui::Error> {
         prefs.reduce_motion,
     );
     let options = Options::new(APP_NAME)
-        .size(1120.0, 780.0)
-        .min_size(860.0, 600.0)
+        .size(1240.0, 840.0)
+        .min_size(960.0, 640.0)
+        .zoom(prefs.ui_zoom)
         .icon(rclash_app::app::app_icon(64))
         .themes(light, dark_theme);
 

@@ -13,7 +13,7 @@ import java.io.OutputStream;
 public class MainActivity extends CpuiActivity {
     private static final int REQ_VPN = 9001;
     private String pendingYaml = "";
-    private int pendingMtu = 9000;
+    private int pendingMtu = 1500;
     private String pendingLogLevel = "info";
 
     @Override

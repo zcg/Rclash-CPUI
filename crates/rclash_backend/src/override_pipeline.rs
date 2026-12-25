@@ -78,6 +78,9 @@ pub struct RuntimeInjection {
     pub external_controller_unix: Option<String>,
     pub external_controller_pipe: Option<String>,
     pub secret: Option<String>,
+    /// Explicit physical egress interface for kernel outbound sockets (avoids TUN loopbacks
+    /// and binding to Hyper-V / VMware virtual switches on Windows).
+    pub interface_name: Option<String>,
 }
 
 impl RuntimeInjection {
@@ -772,6 +775,14 @@ fn inject_runtime_params(doc: &mut Value, inj: &RuntimeInjection) {
                         Value::Sequence(vec![Value::String("any:53".into())]),
                     );
                 }
+                // Concord defaults to MTU 9000 when omitted; physical Wi-Fi/Ethernet links are
+                // 1500, and oversized TUN frames cause PMTUD blackholes when ICMP is filtered.
+                let mtu_key = Value::String("mtu".into());
+                if !tun_map.contains_key(&mtu_key)
+                    || tun_map.get(&mtu_key).and_then(Value::as_u64) == Some(0)
+                {
+                    tun_map.insert(mtu_key, Value::Number(1500u32.into()));
+                }
             }
         }
         if tun_en {
@@ -799,6 +810,15 @@ fn inject_runtime_params(doc: &mut Value, inj: &RuntimeInjection) {
                     );
                 }
             }
+        }
+    }
+    if let Some(iface) = &inj.interface_name {
+        let trimmed = iface.trim();
+        if !trimmed.is_empty() {
+            map.insert(
+                Value::String("interface-name".into()),
+                Value::String(trimmed.to_owned()),
+            );
         }
     }
     if let Some(ctrl) = &inj.external_controller {
@@ -992,5 +1012,49 @@ proxies:
                 .and_then(Value::as_str),
             Some("global")
         );
+    }
+
+    #[test]
+    fn tun_runtime_injects_mtu_1500_and_physical_interface_name() {
+        let yaml = "mixed-port: 7890\ntun:\n  enable: true\n";
+        let mut doc: Value = serde_yaml_ng::from_str(yaml).unwrap();
+        let inj = RuntimeInjection {
+            tun_enable: Some(true),
+            interface_name: Some("WLAN".into()),
+            ..Default::default()
+        };
+        inject_runtime_params(&mut doc, &inj);
+        let map = doc.as_mapping().unwrap();
+        assert_eq!(
+            map.get(Value::String("interface-name".into()))
+                .and_then(Value::as_str),
+            Some("WLAN")
+        );
+        let tun = map
+            .get(Value::String("tun".into()))
+            .unwrap()
+            .as_mapping()
+            .unwrap();
+        assert_eq!(
+            tun.get(Value::String("mtu".into())).and_then(Value::as_u64),
+            Some(1500)
+        );
+    }
+
+    #[test]
+    fn non_tun_runtime_does_not_force_interface_name() {
+        let yaml = "mixed-port: 7890\n";
+        let mut doc: Value = serde_yaml_ng::from_str(yaml).unwrap();
+        let inj = RuntimeInjection {
+            tun_enable: Some(false),
+            interface_name: None,
+            ..Default::default()
+        };
+        inject_runtime_params(&mut doc, &inj);
+        assert!(doc
+            .as_mapping()
+            .unwrap()
+            .get(Value::String("interface-name".into()))
+            .is_none());
     }
 }

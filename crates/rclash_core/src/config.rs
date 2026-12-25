@@ -494,6 +494,13 @@ impl AppPaths {
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     pub fn resolve() -> Self {
+        if let Some(root) = std::env::var_os("RCLASH_CPUI_DATA_DIR").filter(|v| !v.is_empty()) {
+            let base = PathBuf::from(root);
+            return Self {
+                config_dir: base.clone(),
+                data_dir: base,
+            };
+        }
         #[cfg(target_os = "windows")]
         {
             let exe_dir = std::env::current_exe()

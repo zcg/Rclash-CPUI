@@ -182,6 +182,22 @@ pub enum Event {
     SysProxy {
         enabled: bool,
         error: Option<String>,
+        silent: bool,
+    },
+    WatchdogTick {
+        generation: u64,
+    },
+    WatchdogProbe {
+        generation: u64,
+        proxy_ok: bool,
+        direct_ok: bool,
+        reason: String,
+    },
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    WatchdogReloaded {
+        generation: u64,
+        ok: bool,
+        message: String,
     },
     ServiceStatus {
         running: bool,
@@ -376,6 +392,13 @@ pub struct Client {
     core_restart_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_restart_attempts: u32,
+    watchdog_task: Option<tokio::task::JoinHandle<()>>,
+    watchdog_fails: u32,
+    watchdog_last_tick: std::time::Instant,
+    watchdog_cooldown_until: Option<Instant>,
+    watchdog_heal_times: Vec<Instant>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    sysproxy_repair_last: Option<Instant>,
     last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
@@ -514,6 +537,13 @@ impl Client {
             core_restart_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             core_restart_attempts: 0,
+            watchdog_task: None,
+            watchdog_fails: 0,
+            watchdog_last_tick: Instant::now(),
+            watchdog_cooldown_until: None,
+            watchdog_heal_times: Vec::new(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            sysproxy_repair_last: None,
             last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
@@ -531,6 +561,9 @@ impl Client {
     }
 
     pub fn save_prefs(&self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            return;
+        }
         if let Err(err) = self.prefs.save_atomic(&self.paths.preferences_file()) {
             eprintln!("[rclash] failed to save preferences: {err}");
         }
@@ -559,11 +592,27 @@ impl Client {
         }
     }
 
+    /// Attaches an in-memory preview backend without starting any core process or touching
+    /// the system proxy. Used only by the `--ui-preview` visual review binary mode.
+    pub fn preview_attach_backend(&mut self, backend: std::sync::Arc<dyn CoreBackend>) {
+        self.generation += 1;
+        let generation = self.generation;
+        self.start_requested = true;
+        self.prefs.managed_mode_enabled = true;
+        self.prefs.sysproxy_enabled = true;
+        self.prefs.tun_enabled = true;
+        self.health = Health::Connected;
+        self.attach_backend(generation, backend);
+    }
+
     pub fn startup(&mut self) {
         if self.start_requested {
             return;
         }
         self.start_requested = true;
+        if std::env::args().any(|a| a == "--ui-preview") {
+            return;
+        }
         if self.silent_autostart {
             // Autostart keeps running in the tray without showing the window.
         }
@@ -669,6 +718,15 @@ impl Client {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_managed(&mut self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.health = Health::Connected;
+            self.prefs.managed_mode_enabled = true;
+            if let Some(backend) = self.backend.clone() {
+                let generation = self.generation;
+                self.spawn_telemetry(generation, backend);
+            }
+            return;
+        }
         if matches!(
             self.health,
             Health::ManagedStarting | Health::ManagedStopping
@@ -771,7 +829,7 @@ impl Client {
             LogLevel::Error => "error",
             LogLevel::Silent => "silent",
         };
-        crate::android_vpn::request_vpn_start(yaml, 9000, log_level);
+        crate::android_vpn::request_vpn_start(yaml, 1500, log_level);
     }
 
     #[cfg(target_os = "ios")]
@@ -810,6 +868,12 @@ impl Client {
     }
 
     pub fn stop_managed(&mut self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.stop_telemetry();
+            self.health = Health::Disconnected;
+            self.prefs.managed_mode_enabled = false;
+            return;
+        }
         self.generation += 1;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -873,18 +937,36 @@ impl Client {
         self.spawn_telemetry(generation, backend);
         self.watch_exit(generation);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.prefs.sysproxy_enabled {
+        if self.prefs.sysproxy_enabled && !std::env::args().any(|a| a == "--ui-preview") {
             let paths = self.paths.clone();
-            let port = self.prefs.managed_mixed_port;
+            let port = if self.config.mixed_port > 0 {
+                self.config.mixed_port
+            } else {
+                self.prefs.managed_mixed_port
+            };
             let bypass = self.prefs.sysproxy_bypass.clone();
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
             self.runtime_handle.spawn_blocking(move || {
                 let proxy = rclash_backend::CrashSafeSystemProxy::new(
                     paths,
                     std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
                 );
-                let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                let result = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                emit(
+                    &tx,
+                    &waker,
+                    Event::SysProxy {
+                        enabled: result.is_ok(),
+                        error: result.err().map(|e| e.to_string()),
+                        silent: true,
+                    },
+                );
             });
         }
+        self.watchdog_fails = 0;
+        self.watchdog_last_tick = Instant::now();
+        self.spawn_watchdog(generation);
         self.refresh_exit_ip();
         self.probe_service_statuses(None);
     }
@@ -991,6 +1073,9 @@ impl Client {
         if let Some(task) = self.telemetry_task.take() {
             task.abort();
         }
+        if let Some(task) = self.watchdog_task.take() {
+            task.abort();
+        }
     }
 
     fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
@@ -1051,6 +1136,10 @@ impl Client {
     }
 
     pub fn enter_lightweight(&mut self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.lightweight = true;
+            return;
+        }
         if self.lightweight {
             return;
         }
@@ -1086,6 +1175,8 @@ impl Client {
         while self.rx.try_recv().is_ok() {}
         if let Some(backend) = self.backend.clone() {
             let generation = self.generation;
+            self.watchdog_last_tick = Instant::now();
+            self.spawn_watchdog(generation);
             self.spawn_snapshot(generation, backend.clone());
             self.spawn_telemetry(generation, backend);
             self.refresh_exit_ip();
@@ -1191,19 +1282,48 @@ impl Client {
                         }
                     }
                 }
-                Event::SysProxy { enabled, error } => {
+                Event::WatchdogTick { generation } => {
+                    self.handle_watchdog_tick(generation);
+                }
+                Event::WatchdogProbe {
+                    generation,
+                    proxy_ok,
+                    direct_ok,
+                    reason,
+                } => {
+                    self.handle_watchdog_probe(generation, proxy_ok, direct_ok, &reason);
+                }
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                Event::WatchdogReloaded {
+                    generation,
+                    ok,
+                    message,
+                } => {
+                    self.handle_watchdog_reloaded(generation, ok, message);
+                }
+                Event::SysProxy {
+                    enabled,
+                    error,
+                    silent,
+                } => {
                     self.sysproxy_busy = false;
                     match error {
-                        Some(err) => self.last_error = Some(err),
+                        Some(err) => {
+                            self.prefs.sysproxy_enabled = false;
+                            self.save_prefs();
+                            self.last_error = Some(format!("系统代理设置失败: {err}"));
+                        }
                         None => {
                             self.prefs.sysproxy_enabled = enabled;
                             self.save_prefs();
                             self.last_error = None;
-                            self.notice = Some(if enabled {
-                                "System proxy enabled".into()
-                            } else {
-                                "System proxy disabled".into()
-                            });
+                            if !silent {
+                                self.notice = Some(if enabled {
+                                    "System proxy enabled".into()
+                                } else {
+                                    "System proxy disabled".into()
+                                });
+                            }
                         }
                     }
                 }
@@ -2082,6 +2202,16 @@ impl Client {
     }
 
     pub fn refresh_exit_ip(&mut self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.exit_ip = Some(ExitIpInfo {
+                ip: "203.0.113.42".into(),
+                country_code: "JP".into(),
+                org: "Example Network · 东京".into(),
+            });
+            self.exit_ip_loading = false;
+            self.exit_ip_failed = false;
+            return;
+        }
         if self.health != Health::Connected || self.exit_ip_loading {
             return;
         }
@@ -2118,6 +2248,17 @@ impl Client {
     }
 
     pub fn probe_service_statuses(&mut self, only: Option<&'static str>) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            let demo = [38u32, 64, 112, 45, 158];
+            let mut idx = 0usize;
+            for probe in &mut self.service_probes {
+                if only.is_none_or(|id| probe.id == id) {
+                    probe.status = ServiceProbeStatus::Ok(demo[idx % demo.len()]);
+                    idx += 1;
+                }
+            }
+            return;
+        }
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -2173,6 +2314,10 @@ impl Client {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn toggle_system_proxy(&mut self) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.prefs.sysproxy_enabled = !self.prefs.sysproxy_enabled;
+            return;
+        }
         if self.sysproxy_busy
             || self.tun_busy
             || !self.capabilities.can_control_sysproxy
@@ -2206,6 +2351,7 @@ impl Client {
                 Event::SysProxy {
                     enabled,
                     error: result.err().map(|err| err.to_string()),
+                    silent: false,
                 },
             );
         });
@@ -2406,4 +2552,371 @@ pub fn init_android_bridge(
     app_data: std::path::PathBuf,
 ) {
     crate::android_vpn::set_bridge(tx, waker, app_data);
+}
+
+impl Client {
+    /// Spawns a lightweight 10s tick task. When idle/lightweight/disconnected the tick
+    /// handler exits without doing any network I/O.
+    fn spawn_watchdog(&mut self, generation: u64) {
+        if std::env::args().any(|a| a == "--ui-preview") {
+            return;
+        }
+        if let Some(task) = self.watchdog_task.take() {
+            task.abort();
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.watchdog_task = Some(self.runtime_handle.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                emit(&tx, &waker, Event::WatchdogTick { generation });
+            }
+        }));
+    }
+
+    fn handle_watchdog_tick(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let now = Instant::now();
+        let gap = now.duration_since(self.watchdog_last_tick);
+        self.watchdog_last_tick = now;
+        if self.lightweight || self.screen_sleep || self.health != Health::Connected {
+            return;
+        }
+        if self.tun_busy || self.sysproxy_busy {
+            return;
+        }
+        if self.watchdog_cooldown_until.is_some_and(|t| now < t) {
+            return;
+        }
+
+        // 1) OS system proxy drift repair (protects against other tools overwriting the port).
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.prefs.sysproxy_enabled && self.prefs.managed_mode_enabled {
+            let port = if self.config.mixed_port > 0 {
+                self.config.mixed_port
+            } else {
+                self.prefs.managed_mixed_port
+            };
+            let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                self.paths.clone(),
+                std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+            );
+            let mismatch = proxy
+                .current_server()
+                .ok()
+                .flatten()
+                .map_or(true, |(h, p)| {
+                    p != port || !(h == "127.0.0.1" || h == "localhost")
+                });
+            let due = self
+                .sysproxy_repair_last
+                .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
+            if mismatch && due {
+                self.sysproxy_repair_last = Some(now);
+                let bypass = self.prefs.sysproxy_bypass.clone();
+                self.runtime_handle.spawn_blocking(move || {
+                    let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                });
+            }
+        }
+
+        if self.exit_ip_loading {
+            return;
+        }
+        if !self.prefs.managed_mode_enabled {
+            // External remote endpoints do not expose their proxy port on local loopback.
+            return;
+        }
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let proxy_addr = None::<String>;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let proxy_addr = self.local_proxy_addr();
+        let Some(addr) = proxy_addr else { return };
+        let url = self.prefs.delay_test_url.clone();
+        let timeout_ms = self.prefs.delay_test_timeout_ms.clamp(1500, 8000);
+        let resumed = gap > Duration::from_secs(25);
+        let reason = if resumed {
+            "休眠唤醒后链路检查".to_owned()
+        } else {
+            "链路巡检".to_owned()
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let p_ok = matches!(
+                rclash_backend::probe_url_via_proxy(&url, &addr, timeout_ms).await,
+                rclash_backend::ProxyProbeOutcome::Ok(_)
+            );
+            if p_ok {
+                emit(
+                    &tx,
+                    &waker,
+                    Event::WatchdogProbe {
+                        generation,
+                        proxy_ok: true,
+                        direct_ok: true,
+                        reason,
+                    },
+                );
+                return;
+            }
+            let direct_ok = direct_reachability_ok(timeout_ms.min(3500)).await;
+            emit(
+                &tx,
+                &waker,
+                Event::WatchdogProbe {
+                    generation,
+                    proxy_ok: false,
+                    direct_ok,
+                    reason,
+                },
+            );
+        });
+    }
+}
+
+impl Client {
+    fn handle_watchdog_probe(
+        &mut self,
+        generation: u64,
+        proxy_ok: bool,
+        direct_ok: bool,
+        reason: &str,
+    ) {
+        if generation != self.generation || self.health != Health::Connected || self.lightweight {
+            return;
+        }
+        if proxy_ok {
+            self.watchdog_fails = 0;
+            return;
+        }
+        // If direct internet is also down, physical Wi-Fi/ISP is down — do not restart the core.
+        if !direct_ok {
+            self.watchdog_fails = 0;
+            return;
+        }
+        self.watchdog_fails = self.watchdog_fails.saturating_add(1);
+        if self.watchdog_fails < 3 {
+            return;
+        }
+        let now = Instant::now();
+        self.watchdog_heal_times
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(600));
+        if self.watchdog_heal_times.len() >= 3 {
+            self.watchdog_fails = 0;
+            self.watchdog_cooldown_until = Some(now + Duration::from_secs(300));
+            self.health_error =
+                Some("代理数据面持续不通且多次自愈无效，请检查当前节点是否可用。".into());
+            return;
+        }
+        self.watchdog_heal_times.push(now);
+        self.watchdog_fails = 0;
+        self.watchdog_cooldown_until = Some(now + Duration::from_secs(45));
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.attempt_egress_reload_or_restart(
+            generation,
+            format!("{reason}：直连正常但代理转发连续失败"),
+        );
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            self.notice = Some(format!("{reason}，请检查当前节点或切换网络"));
+            self.refresh();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn attempt_egress_reload_or_restart(&mut self, generation: u64, _reason: String) {
+        let Some(managed) = self.managed.clone() else {
+            // External endpoint: refresh snapshot, do not restart local processes.
+            self.refresh();
+            return;
+        };
+        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
+            return;
+        };
+        let paths = self.paths.clone();
+        let index = self.profile_index.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.health_error = Some("检测到代理转发异常，正在热修复出口路由…".into());
+
+        self.runtime_handle.spawn(async move {
+            let iface = rclash_backend::best_egress_interface_name();
+            let endpoint =
+                rclash_backend::managed_controller_endpoint(&paths, prefs.core_engine).ok();
+            let mut inj = match endpoint.as_ref() {
+                Some(ep) => crate::managed::runtime_injection(&prefs, ep),
+                None => rclash_backend::RuntimeInjection {
+                    engine: prefs.core_engine,
+                    mixed_port: prefs.managed_mixed_port,
+                    tun_enable: Some(prefs.tun_enabled),
+                    routing_mode: Some(prefs.routing_mode),
+                    interface_name: iface.clone(),
+                    ..Default::default()
+                },
+            };
+            inj.interface_name = iface.clone();
+            inj.tun_enable = Some(prefs.tun_enabled);
+            let outcome =
+                crate::managed::prepare_outcome(&paths, &index, &profile, &prefs, &inj, None).await;
+            if !outcome.success {
+                emit(
+                    &tx,
+                    &waker,
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    Event::WatchdogReloaded {
+                        generation,
+                        ok: false,
+                        message: outcome.error.unwrap_or_else(|| "pipeline failed".into()),
+                    },
+                );
+                return;
+            }
+            let yaml = outcome.runtime_yaml.unwrap_or(outcome.base_yaml);
+            match managed.reload_runtime(&yaml).await {
+                Ok(()) => {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    let label = iface.unwrap_or_else(|| "auto".into());
+                    emit(
+                        &tx,
+                        &waker,
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        Event::WatchdogReloaded {
+                            generation,
+                            ok: true,
+                            message: format!("出口已绑定至 {label}，无需重启内核"),
+                        },
+                    );
+                }
+                Err(err) => {
+                    emit(
+                        &tx,
+                        &waker,
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        Event::WatchdogReloaded {
+                            generation,
+                            ok: false,
+                            message: err.to_string(),
+                        },
+                    );
+                }
+            }
+        });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn handle_watchdog_reloaded(&mut self, generation: u64, ok: bool, message: String) {
+        if generation != self.generation {
+            return;
+        }
+        self.health_error = None;
+        if ok {
+            self.watchdog_fails = 0;
+            self.notice = Some(format!("代理已自动恢复：{message}"));
+            self.refresh();
+            self.refresh_exit_ip();
+            self.probe_service_statuses(None);
+        } else {
+            self.notice = Some(format!("自动热修复未生效（{message}），正在重启内核…"));
+            self.watchdog_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
+            self.restart_managed_preserving_proxy();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn restart_managed_preserving_proxy(&mut self) {
+        if matches!(
+            self.health,
+            Health::ManagedStarting | Health::ManagedStopping
+        ) {
+            return;
+        }
+        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
+            return;
+        };
+        self.generation += 1;
+        if let Some(task) = self.exit_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.core_restart_task.take() {
+            task.abort();
+        }
+        self.stop_telemetry();
+        let generation = self.generation;
+        let previous_managed = self.managed.take();
+        self.health = Health::ManagedStarting;
+        self.health_error = None;
+        self.backend = None;
+        self.prefs.managed_mode_enabled = true;
+        self.save_prefs();
+
+        let paths = self.paths.clone();
+        let index = self.profile_index.clone();
+        let prefs = self.prefs.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            if let Some(old) = previous_managed {
+                managed::stop(&old).await;
+            }
+            let result = match tokio::time::timeout(
+                Duration::from_secs(45),
+                managed::start(&paths, &index, &profile, &prefs),
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(rclash_core::CoreError::Transport(
+                    "Timed out restarting managed core".into(),
+                )),
+            };
+            match result {
+                Ok(m) => {
+                    let backend = std::sync::Arc::clone(&m)
+                        as std::sync::Arc<dyn rclash_core::traits::CoreBackend>;
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::Connect {
+                            generation,
+                            backend: Some(backend),
+                            managed: Some(m),
+                            error: None,
+                        },
+                    );
+                }
+                Err(err) => emit(
+                    &tx,
+                    &waker,
+                    Event::Connect {
+                        generation,
+                        backend: None,
+                        managed: None,
+                        error: Some(err.to_string()),
+                    },
+                ),
+            }
+        });
+    }
+}
+
+async fn direct_reachability_ok(timeout_ms: u32) -> bool {
+    let limit = Duration::from_millis(timeout_ms as u64);
+    for octets in [[223, 5, 5, 5], [119, 29, 29, 29]] {
+        let addr = std::net::SocketAddr::from((octets, 53));
+        if matches!(
+            tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await,
+            Ok(Ok(_))
+        ) {
+            return true;
+        }
+    }
+    false
 }

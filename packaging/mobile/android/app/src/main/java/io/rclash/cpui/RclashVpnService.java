@@ -47,7 +47,7 @@ public class RclashVpnService extends VpnService {
         }
         if (ACTION_START.equals(action) && intent != null) {
             String yaml = intent.getStringExtra(EXTRA_YAML);
-            int mtu = intent.getIntExtra(EXTRA_MTU, 9000);
+            int mtu = intent.getIntExtra(EXTRA_MTU, 1500);
             String home = intent.getStringExtra(EXTRA_HOME);
             String logLevel = intent.getStringExtra(EXTRA_LOG_LEVEL);
             if (yaml == null || yaml.trim().isEmpty() || home == null) {

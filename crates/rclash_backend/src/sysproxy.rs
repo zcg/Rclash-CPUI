@@ -27,6 +27,10 @@ pub struct SystemProxyBackup {
     pub schema_version: u32,
     pub captured_at_secs: u64,
     pub interfaces: Vec<NicProxySnapshot>,
+    #[serde(default)]
+    pub raw_proxy_server: Option<String>,
+    #[serde(default)]
+    pub auto_config_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +60,13 @@ pub trait SystemProxyDriver: Send + Sync {
     fn apply_proxy(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), CoreError>;
     fn restore_snapshot(&self, snapshot: &[NicProxySnapshot]) -> Result<(), CoreError>;
     fn is_enabled(&self) -> Result<bool, CoreError>;
+    fn current_server(&self) -> Result<Option<(String, u16)>, CoreError> {
+        Ok(None)
+    }
+    fn capture_raw_windows(&self) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+    fn restore_raw_windows(&self, _raw_server: Option<&str>, _pac_url: Option<&str>) {}
     fn needs_shell_export_fallback(&self) -> bool {
         false
     }
@@ -322,10 +333,13 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
         // Capture original NIC state only when transitioning from clean -> dirty.
         let initial_backup = if !lock_path.exists() {
             let interfaces = self.driver.capture_snapshot()?;
+            let (raw_proxy_server, auto_config_url) = self.driver.capture_raw_windows();
             let backup = SystemProxyBackup {
                 schema_version: 1,
                 captured_at_secs: Self::now_secs(),
                 interfaces,
+                raw_proxy_server,
+                auto_config_url,
             };
             let backup_bytes = serde_json::to_vec_pretty(&backup)
                 .map_err(|e| CoreError::Serialization(e.to_string()))?;
@@ -396,6 +410,10 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
             let backup: SystemProxyBackup = serde_json::from_str(&raw)
                 .map_err(|e| CoreError::Serialization(format!("invalid sysproxy backup: {e}")))?;
             self.driver.restore_snapshot(&backup.interfaces)?;
+            self.driver.restore_raw_windows(
+                backup.raw_proxy_server.as_deref(),
+                backup.auto_config_url.as_deref(),
+            );
         } else {
             self.driver.restore_snapshot(&[])?;
         }
@@ -407,6 +425,10 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
 
     pub fn is_system_proxy_enabled(&self) -> Result<bool, CoreError> {
         self.driver.is_enabled()
+    }
+
+    pub fn current_server(&self) -> Result<Option<(String, u16)>, CoreError> {
+        self.driver.current_server()
     }
 }
 
@@ -840,6 +862,9 @@ mod os_impl {
             let server = format!("{host}:{port}");
             let override_str = bypass.join(";");
             let res = (|| {
+                // A leftover PAC URL from another client overrides static ProxyServer in Chromium.
+                write_sz(hkey, "AutoConfigURL", "")?;
+                write_dword(hkey, "AutoDetect", 0)?;
                 write_sz(hkey, "ProxyServer", &server)?;
                 write_sz(hkey, "ProxyOverride", &override_str)?;
                 write_dword(hkey, "ProxyEnable", 1)
@@ -882,6 +907,72 @@ mod os_impl {
         fn is_enabled(&self) -> Result<bool, CoreError> {
             let snap = self.capture_snapshot()?;
             Ok(snap.first().is_some_and(|n| n.http_enabled))
+        }
+
+        fn current_server(&self) -> Result<Option<(String, u16)>, CoreError> {
+            let wsub = to_wide(SUBKEY);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            let rc =
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey) };
+            if rc != ERROR_SUCCESS {
+                return Err(CoreError::Transport(format!("RegOpenKeyExW failed: {rc}")));
+            }
+            let enabled = read_dword(hkey, "ProxyEnable") != 0;
+            let raw = read_sz(hkey, "ProxyServer");
+            unsafe { RegCloseKey(hkey) };
+            if !enabled {
+                return Ok(None);
+            }
+            let raw = raw?;
+            // Handle both "127.0.0.1:7890" and "http=...;https=..." forms.
+            let target = if raw.contains("http=") || raw.contains("socks=") {
+                let pick = raw
+                    .split(';')
+                    .find(|seg| seg.starts_with("https="))
+                    .or_else(|| raw.split(';').next());
+                pick.and_then(|seg| seg.split_once('=').map(|(_, v)| v))
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                raw.trim().to_string()
+            };
+            let (h, p) = target.rsplit_once(':').unwrap_or(("", "0"));
+            let h = h.trim_start_matches('[').trim_end_matches(']');
+            Ok(Some((h.to_owned(), p.parse::<u16>().unwrap_or(0))))
+        }
+
+        fn capture_raw_windows(&self) -> (Option<String>, Option<String>) {
+            let wsub = to_wide(SUBKEY);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_READ, &mut hkey) }
+                != ERROR_SUCCESS
+            {
+                return (None, None);
+            }
+            let srv = read_sz(hkey, "ProxyServer").ok().filter(|s| !s.is_empty());
+            let pac = read_sz(hkey, "AutoConfigURL")
+                .ok()
+                .filter(|s| !s.is_empty());
+            unsafe { RegCloseKey(hkey) };
+            (srv, pac)
+        }
+
+        fn restore_raw_windows(&self, raw_server: Option<&str>, pac_url: Option<&str>) {
+            let wsub = to_wide(SUBKEY);
+            let mut hkey: HKEY = std::ptr::null_mut();
+            if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_WRITE, &mut hkey) }
+                != ERROR_SUCCESS
+            {
+                return;
+            }
+            if let Some(srv) = raw_server {
+                let _ = write_sz(hkey, "ProxyServer", srv);
+            }
+            if let Some(pac) = pac_url.filter(|s| !s.is_empty()) {
+                let _ = write_sz(hkey, "AutoConfigURL", pac);
+            }
+            unsafe { RegCloseKey(hkey) };
+            notify_wininet_proxy_changed();
         }
     }
 }
