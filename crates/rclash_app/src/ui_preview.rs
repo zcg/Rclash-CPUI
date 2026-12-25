@@ -191,7 +191,7 @@ impl PreviewBackend {
                     source_port: format!("{}", 51234 + i * 37).into(),
                     destination_port: (*port).to_string().into(),
                     host: (*host).into(),
-                    process: "chrome.exe".into(),
+                    process: ["chrome.exe", "msedge.exe", "Code.exe", "Telegram.exe"][i % 4].into(),
                     process_path: String::new(),
                     remote_destination: "".into(),
                 },
@@ -201,6 +201,7 @@ impl PreviewBackend {
                 chains: vec![(*chain).into(), "DIRECT".into()],
                 rule: (*rule).into(),
                 rule_payload: (*host).into(),
+                rule_index: Some(i as u32),
             });
         }
         Self {

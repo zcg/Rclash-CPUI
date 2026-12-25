@@ -33,6 +33,7 @@ fn make_connections(count: usize) -> ConnectionSnapshot {
             chains: vec!["Tokyo-01".into(), "Proxy".into()],
             rule: "DOMAIN-SUFFIX".into(),
             rule_payload: "example.com".into(),
+            rule_index: None,
         })
         .collect();
     ConnectionSnapshot {

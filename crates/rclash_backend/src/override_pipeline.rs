@@ -1058,3 +1058,106 @@ proxies:
             .is_none());
     }
 }
+
+/// Rewrites only `interface-name` on an existing live runtime YAML, preserving every other
+/// field (external-controller, secret, mode, DNS, rule providers, selectors) untouched.
+pub fn rewrite_interface_in_yaml(
+    base_yaml: &str,
+    interface_name: Option<&str>,
+    live_controller: Option<&rclash_core::models::CoreEndpoint>,
+) -> Result<String, CoreError> {
+    let mut doc: Value = serde_yaml_ng::from_str(base_yaml)
+        .map_err(|e| CoreError::Serialization(format!("parse runtime yaml: {e}")))?;
+    if let Some(map) = doc.as_mapping_mut() {
+        match interface_name.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                map.insert(
+                    Value::String("interface-name".into()),
+                    Value::String(name.to_owned()),
+                );
+            }
+            None => {
+                map.remove(Value::String("interface-name".into()));
+            }
+        }
+    }
+    if let Some(ep) = live_controller {
+        if let Some(map) = doc.as_mapping_mut() {
+            // Pin controller keys to the live endpoint the client is already connected to,
+            // so hot reload never moves or closes the active controller listener.
+            let remove_key = |map: &mut serde_yaml_ng::Mapping, k: &str| {
+                map.remove(Value::String(k.into()));
+            };
+            remove_key(map, "external-controller-unix");
+            remove_key(map, "external-controller-pipe");
+            match &ep.transport {
+                rclash_core::models::EndpointTransport::Http { base_url, .. } => {
+                    if let Some(addr) = base_url.strip_prefix("http://") {
+                        map.insert(
+                            Value::String("external-controller".into()),
+                            Value::String(addr.to_owned()),
+                        );
+                    }
+                }
+                rclash_core::models::EndpointTransport::UnixSocket { path } => {
+                    remove_key(map, "external-controller");
+                    map.insert(
+                        Value::String("external-controller-unix".into()),
+                        Value::String(path.display().to_string()),
+                    );
+                }
+                rclash_core::models::EndpointTransport::NamedPipe { path } => {
+                    remove_key(map, "external-controller");
+                    map.insert(
+                        Value::String("external-controller-pipe".into()),
+                        Value::String(path.clone()),
+                    );
+                }
+            }
+            match &ep.secret {
+                Some(sec) if !sec.is_empty() => {
+                    map.insert(Value::String("secret".into()), Value::String(sec.clone()));
+                }
+                _ => {
+                    remove_key(map, "secret");
+                }
+            }
+        }
+    }
+    serde_yaml_ng::to_string(&doc)
+        .map_err(|e| CoreError::Serialization(format!("serialize runtime yaml: {e}")))
+}
+
+#[cfg(test)]
+mod interface_rewrite_tests {
+    use super::rewrite_interface_in_yaml;
+    use rclash_core::models::{CoreEndpoint, EndpointTransport, TlsMode};
+
+    #[test]
+    fn rewrite_interface_keeps_live_controller_and_secret_untouched() {
+        let yaml = "mixed-port: 7890
+mode: global
+external-controller: 127.0.0.1:9999
+secret: oldsecret
+interface-name: Ethernet
+";
+        let ep = CoreEndpoint {
+            id: "live".into(),
+            name: "Live".into(),
+            transport: EndpointTransport::Http {
+                base_url: "http://127.0.0.1:49686".into(),
+                tls_mode: TlsMode::SystemRoots,
+            },
+            secret: Some("realsecret".into()),
+            is_auto_discovered: false,
+            is_verge_managed: false,
+            allow_runtime_config_patch: Some(true),
+        };
+        let out = rewrite_interface_in_yaml(yaml, Some("WLAN"), Some(&ep)).unwrap();
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(&out).unwrap();
+        assert_eq!(v["interface-name"].as_str(), Some("WLAN"));
+        assert_eq!(v["external-controller"].as_str(), Some("127.0.0.1:49686"));
+        assert_eq!(v["secret"].as_str(), Some("realsecret"));
+        assert_eq!(v["mode"].as_str(), Some("global"));
+    }
+}

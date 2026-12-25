@@ -1,4 +1,4 @@
-use super::{divider, format_bytes, t};
+use super::{divider, format_bytes, format_rate, t};
 use crate::app::RclashApp;
 use cpui::{Align, IconName, Sort, SortDirection as UiSortDir, TableColumn, Ui};
 use rclash_core::models::{
@@ -10,10 +10,12 @@ fn col_for(c: usize) -> ConnectionSortColumn {
     match c {
         0 => ConnectionSortColumn::Host,
         1 => ConnectionSortColumn::Network,
-        2 => ConnectionSortColumn::Rule,
-        3 => ConnectionSortColumn::Download,
-        4 => ConnectionSortColumn::Upload,
-        _ => ConnectionSortColumn::Speed,
+        2 => ConnectionSortColumn::Chain,
+        3 => ConnectionSortColumn::Rule,
+        4 => ConnectionSortColumn::Download,
+        5 => ConnectionSortColumn::Upload,
+        6 => ConnectionSortColumn::DownloadSpeed,
+        _ => ConnectionSortColumn::UploadSpeed,
     }
 }
 
@@ -26,48 +28,52 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         ConnectionStatusFilter::All => 2,
     };
 
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text_input(&mut app.client.conn_search)
-            .placeholder(t(
-                zh,
-                "Filter host, rule, chain or process…",
-                "搜索主机、规则、链路或进程…",
-            ))
-            .icon(IconName::Search)
-            .clearable()
-            .w_fill();
-        let before = index;
-        ui.segmented(&mut index)
-            .small()
-            .aria_label("Status")
-            .children(|g| {
-                g.item(0usize, t(zh, "Active", "活动"));
-                g.item(1usize, t(zh, "Closed", "已关闭"));
-                g.item(2usize, t(zh, "All", "全部"));
-            });
-        if index != before {
-            status = match index {
-                0 => ConnectionStatusFilter::Active,
-                1 => ConnectionStatusFilter::Closed,
-                _ => ConnectionStatusFilter::All,
-            };
-            app.client.conn_status = status;
-            app.client.conn_selected = None;
-        }
-        if ui
-            .button(t(zh, "Close all", "全部关闭"))
-            .outline()
-            .small()
-            .disabled(app.client.connections.active_count() == 0)
-            .clicked()
-        {
-            app.client.close_all_connections();
-        }
-    });
+    ui.row()
+        .w_fill()
+        .gap(8)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            ui.text_input(&mut app.client.conn_search)
+                .placeholder(t(
+                    zh,
+                    "Filter host, rule, process or chain…",
+                    "搜索主机、规则、进程或链路…",
+                ))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            let before = index;
+            ui.segmented(&mut index)
+                .small()
+                .aria_label("Status")
+                .children(|g| {
+                    g.item(0usize, t(zh, "Active", "活动"));
+                    g.item(1usize, t(zh, "Closed", "已关闭"));
+                    g.item(2usize, t(zh, "All", "全部"));
+                });
+            if index != before {
+                status = match index {
+                    0 => ConnectionStatusFilter::Active,
+                    1 => ConnectionStatusFilter::Closed,
+                    _ => ConnectionStatusFilter::All,
+                };
+                app.client.conn_status = status;
+                app.client.conn_selected = None;
+            }
+            if ui
+                .button(t(zh, "Close all", "全部关闭"))
+                .outline()
+                .small()
+                .disabled(app.client.connections.active_count() == 0)
+                .clicked()
+            {
+                app.client.close_all_connections();
+            }
+        });
 
-    // Local table sort state (also mirrored to client.conn_sort for compatibility)
-    let mut sort: Option<Sort> = ui.local("conn-table-sort", || Some(Sort::descending(3)));
-    let active_col = sort.map_or(3, |s| s.column);
+    let mut sort: Option<Sort> = ui.local("conn-table-sort-v2", || Some(Sort::descending(6)));
+    let active_col = sort.map_or(6, |s| s.column);
     let dir = match sort.map_or(UiSortDir::Descending, |s| s.direction) {
         UiSortDir::Ascending => SortDirection::Ascending,
         UiSortDir::Descending => SortDirection::Descending,
@@ -84,24 +90,29 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         .as_ref()
         .and_then(|k| rows.iter().position(|r| r.key() == *k));
 
-    if narrow {
+    if narrow || ui.available_width() < 620.0 {
         narrow_list(app, ui, zh, &rows);
     } else {
         let columns = [
             TableColumn::new(t(zh, "Host", "主机")).sortable().w_fill(),
-            TableColumn::new(t(zh, "Net", "协议")).w(60),
-            TableColumn::new(t(zh, "Rule", "规则")).w(150),
-            TableColumn::new(t(zh, "Down", "下载"))
+            TableColumn::new(t(zh, "Process", "进程")).sortable().w(120),
+            TableColumn::new(t(zh, "Rule", "规则")).w(140),
+            TableColumn::new(t(zh, "↓ Total", "下载总量"))
                 .sortable()
                 .align(Align::End)
-                .w(96),
-            TableColumn::new(t(zh, "Up", "上传"))
+                .w(90),
+            TableColumn::new(t(zh, "↑ Total", "上传总量"))
                 .sortable()
                 .align(Align::End)
                 .w(88),
-            TableColumn::new(t(zh, "Speed", "速度"))
+            TableColumn::new(t(zh, "↓ Speed", "下载速度"))
+                .sortable()
                 .align(Align::End)
-                .w(108),
+                .w(102),
+            TableColumn::new(t(zh, "↑ Speed", "上传速度"))
+                .sortable()
+                .align(Align::End)
+                .w(102),
         ];
         let res = ui
             .table(&columns, rows.len())
@@ -118,25 +129,36 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 } else {
                     m.host.to_string()
                 };
+                let proc_name = m.process.to_string();
                 row.tooltip(host.clone());
                 row.text(host);
-                row.text(&m.network).muted().mono();
-                row.text(format!("{} {}", r.record.rule, r.record.rule_payload))
-                    .muted()
-                    .truncate();
+                row.text(if proc_name.is_empty() {
+                    "—".into()
+                } else {
+                    proc_name
+                })
+                .muted()
+                .truncate();
+                row.text(format!("{}", r.record.rule)).muted().truncate();
                 row.text(format_bytes(r.record.download)).mono().muted();
                 row.text(format_bytes(r.record.upload)).mono().muted();
-                if r.active {
-                    row.text(format!("↓{}", format_bytes(r.download_speed)))
-                        .mono();
+                row.text(if r.active {
+                    format_rate(r.download_speed)
                 } else {
-                    row.text("—").muted();
-                }
+                    "—".into()
+                })
+                .mono();
+                row.text(if r.active {
+                    format_rate(r.upload_speed)
+                } else {
+                    "—".into()
+                })
+                .mono();
             });
         if res.sort_changed() {
             ui.local_mut(
-                "conn-table-sort",
-                || Some(Sort::descending(3)),
+                "conn-table-sort-v2",
+                || Some(Sort::descending(6)),
                 |s| *s = sort,
             );
             if let Some(s) = sort {
@@ -146,12 +168,10 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         if res.changed() {
             app.client.conn_selected = sel_idx.and_then(|i| rows.get(i)).map(|r| r.key());
         }
-        if rows.is_empty() {
-            // hint below header handled by empty line below table
-        }
     }
 
-    detail_strip(app, ui, zh, &rows);
+    detail_panel(app, ui, zh, &rows);
+
     ui.row()
         .w_fill()
         .items_center()
@@ -169,10 +189,17 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .text_sm()
             .mono()
             .muted();
+            ui.text(t(
+                zh,
+                "Click a row for full details",
+                "点击任意行查看完整连接详情",
+            ))
+            .text_sm()
+            .muted();
         });
 }
 
-fn detail_strip(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<ConnectionRow>]) {
+fn detail_panel(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<ConnectionRow>]) {
     let Some(key) = app.client.conn_selected.clone() else {
         return;
     };
@@ -186,27 +213,31 @@ fn detail_strip(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
     let Some(row) = found else {
         return;
     };
+    let theme = ui.theme();
     divider(ui);
-    let m = &row.record.metadata;
-    let host = if m.host.is_empty() {
-        m.destination_ip.to_string()
-    } else {
-        m.host.to_string()
-    };
-    ui.column().w_fill().gap(4).children(|ui| {
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            ui.text(host).font_medium().mono().w_fill().truncate();
+    ui.column().w_fill().gap(8).py(2).children(|ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            let m = &row.record.metadata;
+            let host = if m.host.is_empty() {
+                m.destination_ip.to_string()
+            } else {
+                m.host.to_string()
+            };
+            ui.text(host).font_semibold().w_fill().truncate();
             if row.active {
                 ui.badge(t(zh, "Active", "活动")).success();
-                if ui
-                    .button(t(zh, "Close", "关闭连接"))
+            } else {
+                ui.badge(t(zh, "Closed", "已关闭"));
+            }
+            if row.active
+                && ui
+                    .button(t(zh, "Close connection", "关闭此连接"))
                     .icon(IconName::Close)
                     .outline()
                     .small()
                     .clicked()
-                {
-                    app.client.close_connection(row.record.id.clone());
-                }
+            {
+                app.client.close_connection(row.record.id.clone());
             }
             if ui
                 .button("")
@@ -214,32 +245,75 @@ fn detail_strip(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
                 .icon_only()
                 .small()
                 .ghost()
-                .tooltip(t(zh, "Dismiss", "收起"))
+                .tooltip(t(zh, "Dismiss", "收起详情"))
                 .clicked()
             {
                 app.client.conn_selected = None;
             }
         });
-        ui.text(format!(
-            "{} → {}:{}   ·   {}: {}   ·   {}: {}",
-            m.source_ip,
-            m.destination_ip,
-            m.destination_port,
-            t(zh, "Chain", "链路"),
-            row.record.chains.join(" → "),
-            t(zh, "Process", "进程"),
-            row.process_label()
-        ))
-        .text_sm()
-        .mono()
-        .muted()
-        .truncate();
+
+        let m = &row.record.metadata;
+        let chains = row.record.chains.join(" → ");
+        let rule_full = if row.record.rule_payload.is_empty() {
+            row.record.rule.to_string()
+        } else {
+            format!("{} ({})", row.record.rule, row.record.rule_payload)
+        };
+        ui.description_list().children(|list| {
+            list.item(t(zh, "Process", "进程")).children(|ui| {
+                let name = if m.process.is_empty() {
+                    t(zh, "Unknown / system", "未知或未上报")
+                } else {
+                    m.process.as_str()
+                };
+                ui.text(name).text_sm().mono().font_medium();
+            });
+            if !m.process_path.is_empty() {
+                list.item(t(zh, "Process path", "进程路径"))
+                    .text(&m.process_path);
+            }
+            list.item(t(zh, "Source → Target", "来源 → 目标"))
+                .text(format!(
+                    "{}:{}  →  {}:{}",
+                    m.source_ip, m.source_port, m.destination_ip, m.destination_port
+                ));
+            list.item(t(zh, "Chain", "代理链路"))
+                .text(if chains.is_empty() {
+                    t(zh, "Direct", "直连").into()
+                } else {
+                    chains
+                });
+            list.item(t(zh, "Matched rule", "命中规则")).text(rule_full);
+            if let Some(idx) = row.record.rule_index {
+                list.item(t(zh, "Rule index", "规则序号"))
+                    .text(format!("#{}", idx));
+            }
+            list.item(t(zh, "Speed (↓/↑)", "实时速度 (↓/↑)"))
+                .text(if row.active {
+                    format!(
+                        "{} / {}",
+                        format_rate(row.download_speed),
+                        format_rate(row.upload_speed)
+                    )
+                } else {
+                    t(zh, "Closed", "已关闭").into()
+                });
+            list.item(t(zh, "Total (↓/↑)", "累计流量 (↓/↑)"))
+                .text(format!(
+                    "{} / {}",
+                    format_bytes(row.record.download),
+                    format_bytes(row.record.upload)
+                ));
+            list.item(t(zh, "Network / Type", "网络 / 类型"))
+                .text(format!("{} / {}", m.network, m.conn_type));
+        });
+        let _ = theme;
     });
 }
 
 fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<ConnectionRow>]) {
     ui.list(rows.len())
-        .row_height(50)
+        .row_height(54)
         .h_fill()
         .bordered()
         .rounded_md()
@@ -252,6 +326,7 @@ fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conne
             } else {
                 m.host.to_string()
             };
+            let proc_name = m.process.to_string();
             let key = row.key();
             let selected = app.client.conn_selected.as_ref() == Some(&key);
             let id = row.record.id.clone();
@@ -277,14 +352,21 @@ fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conne
                         .children_with_response(|ui| {
                             ui.column().w_fill().gap(2).children(|ui| {
                                 ui.text(host).text_sm().truncate().font_medium();
-                                ui.text(format!(
-                                    "↓ {} · ↑ {}",
-                                    format_bytes(row.record.download),
-                                    format_bytes(row.record.upload)
-                                ))
-                                .text_sm()
-                                .mono()
-                                .muted();
+                                let sub = if proc_name.is_empty() {
+                                    format!(
+                                        "↓{}/s ↑{}/s",
+                                        format_bytes(row.download_speed),
+                                        format_bytes(row.upload_speed)
+                                    )
+                                } else {
+                                    format!(
+                                        "{} · ↓{}/s ↑{}/s",
+                                        proc_name,
+                                        format_bytes(row.download_speed),
+                                        format_bytes(row.upload_speed)
+                                    )
+                                };
+                                ui.text(sub).text_sm().mono().muted().truncate();
                             });
                         });
                     if r.clicked() {

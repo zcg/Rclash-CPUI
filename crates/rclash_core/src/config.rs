@@ -302,6 +302,9 @@ pub struct Preferences {
     pub tun_enabled: bool,
     pub subscription_user_agent: String,
     pub subscription_proxy_mode: SubscriptionProxyMode,
+    /// Explicit outbound network interface name. `None` or empty means Auto (best physical adapter).
+    #[serde(default)]
+    pub outbound_interface: Option<String>,
 }
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -350,6 +353,7 @@ impl Default for Preferences {
             tun_enabled: false,
             subscription_user_agent: "clash.meta/Rclash".to_string(),
             subscription_proxy_mode: SubscriptionProxyMode::AutoFallback,
+            outbound_interface: None,
         }
     }
 }

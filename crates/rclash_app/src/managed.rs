@@ -82,10 +82,16 @@ mod desktop {
         prefs: &Preferences,
         endpoint: &rclash_core::models::CoreEndpoint,
     ) -> RuntimeInjection {
+        let manual_iface = prefs
+            .outbound_interface
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let interface_name = if prefs.tun_enabled {
-            rclash_backend::best_egress_interface_name()
+            manual_iface.or_else(rclash_backend::best_egress_interface_name)
         } else {
-            None
+            manual_iface
         };
         let injection = RuntimeInjection {
             engine: prefs.core_engine,

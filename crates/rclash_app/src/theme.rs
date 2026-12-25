@@ -63,6 +63,11 @@ pub fn cpui_theme(
             Color::hex(0x000000).alpha(0.05)
         },
         motion: if reduce_motion { 0.0 } else { tuned.motion },
+        motion_effects: if reduce_motion {
+            cpui::MotionEffects { scroll: false, reorder: false, popup: false, feedback: false }
+        } else {
+            tuned.motion_effects
+        },
         ..tuned
     }
 }

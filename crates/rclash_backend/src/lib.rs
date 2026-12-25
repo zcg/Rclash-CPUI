@@ -55,12 +55,14 @@ pub use importer::{
     ImportReport, ImportedCoreSettings, SkippedImportItem,
 };
 pub use net_egress::{
-    best_interface_name as best_egress_interface_name,
-    interface_fingerprint as egress_interface_fingerprint,
+    best_interface_name as best_egress_interface_name, interface_exists as interface_exists_info,
+    is_virtual_candidate as is_virtual_interface_candidate,
+    list_interface_candidates as list_interface_candidates_info,
+    resolve_outbound_interface as resolve_outbound_interface_name,
 };
 pub use override_pipeline::{
-    apply_yaml_merge, ConfigValidator, OverridePipeline, PipelineOutcome, RuntimeInjection,
-    YamlSyntaxValidator,
+    apply_yaml_merge, rewrite_interface_in_yaml, ConfigValidator, OverridePipeline,
+    PipelineOutcome, RuntimeInjection, YamlSyntaxValidator,
 };
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use override_pipeline::{ConcordCliValidator, MihomoCliValidator};

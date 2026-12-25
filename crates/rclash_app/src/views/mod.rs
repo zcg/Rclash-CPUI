@@ -3,7 +3,7 @@
 
 use crate::app::RclashApp;
 use crate::client::Health;
-use cpui::{IconName, Sizing, Style, Ui};
+use cpui::{IconName, Style, Ui};
 use rclash_core::navigation::NavPage;
 
 pub mod connections;
@@ -394,48 +394,122 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
     let current = app.client.page;
-    ui.column().w_fill().bg(theme.surface).children(|ui| {
-        divider(ui);
-        ui.row()
-            .w_fill()
-            .px(4)
-            .py(6)
-            .gap(2)
-            .justify_between()
-            .children(|ui| {
-                for nav in NavPage::ALL {
-                    let active = current == nav;
-                    let bg = if active {
-                        theme.muted
-                    } else {
-                        theme.surface.alpha(0.0)
-                    };
-                    let hover = theme.muted;
-                    let fg = if active {
-                        theme.accent
-                    } else {
-                        theme.muted_foreground
-                    };
-                    let label = nav_label(nav, zh);
-                    let ((), resp) = ui
-                        .column()
-                        .w(Sizing::Grow(1.0))
-                        .py(4)
-                        .gap(2)
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.radius)
-                        .bg(bg)
-                        .hover(move |s| s.bg(hover))
-                        .children_with_response(|ui| {
-                            ui.icon(nav_icon(nav)).size(18).text_color(fg);
-                            ui.text(label).text_size(10).text_color(fg);
-                        });
-                    if resp.clicked() {
-                        app.client.page = nav;
-                    }
+    let is_primary = NavPage::PRIMARY.contains(&current);
+
+    // Non-primary pages stay reachable through a "More" sheet above the 4-item bar, so
+    // narrow phones (even 280-320dp) never squeeze 7 labels or overflow.
+    if !is_primary {
+        ui.column().w_fill().bg(theme.surface).children(|ui| {
+            divider(ui);
+            ui.column().w_fill().px(12).py(8).gap(4).children(|ui| {
+                for group in [[NavPage::Connections, NavPage::Rules, NavPage::Logs]] {
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        for nav in group {
+                            let active = current == nav;
+                            let bg = if active {
+                                theme.accent.alpha(0.16)
+                            } else {
+                                theme.muted
+                            };
+                            let fg = if active {
+                                theme.accent
+                            } else {
+                                theme.foreground
+                            };
+                            let hover = theme.muted;
+                            let ((), resp) = ui
+                                .row()
+                                .w_fill()
+                                .py(10)
+                                .gap(6)
+                                .rounded(theme.radius)
+                                .bg(bg)
+                                .hover(move |s| s.bg(hover))
+                                .center()
+                                .children_with_response(|ui| {
+                                    ui.icon(nav_icon(nav)).size(15).text_color(fg);
+                                    ui.text(nav_label(nav, zh)).text_sm().text_color(fg);
+                                });
+                            if resp.clicked() {
+                                app.client.page = nav;
+                            }
+                        }
+                    });
                 }
             });
+        });
+    }
+
+    ui.column().w_fill().bg(theme.surface).children(|ui| {
+        divider(ui);
+        ui.row().w_fill().px(8).py(6).gap(4).children(|ui| {
+            for nav in NavPage::PRIMARY {
+                let active = is_primary && current == nav;
+                let bg = if active {
+                    theme.muted
+                } else {
+                    theme.surface.alpha(0.0)
+                };
+                let hover = theme.muted;
+                let fg = if active {
+                    theme.accent
+                } else {
+                    theme.muted_foreground
+                };
+                let ((), resp) = ui
+                    .row()
+                    .w_fill()
+                    .py(6)
+                    .gap(4)
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius)
+                    .bg(bg)
+                    .hover(move |s| s.bg(hover))
+                    .children_with_response(|ui| {
+                        ui.icon(nav_icon(nav)).size(17).text_color(fg);
+                        ui.text(nav_label(nav, zh)).text_sm().text_color(fg);
+                    });
+                if resp.clicked() {
+                    app.client.page = nav;
+                }
+            }
+            // 5th slot: Connections/Observe switcher entry that keeps all secondary pages reachable
+            let more_active = !is_primary;
+            let bg = if more_active {
+                theme.muted
+            } else {
+                theme.surface.alpha(0.0)
+            };
+            let fg = if more_active {
+                theme.accent
+            } else {
+                theme.muted_foreground
+            };
+            let hover = theme.muted;
+            let ((), resp) = ui
+                .row()
+                .w_fill()
+                .py(6)
+                .gap(4)
+                .items_center()
+                .justify_center()
+                .rounded(theme.radius)
+                .bg(bg)
+                .hover(move |s| s.bg(hover))
+                .children_with_response(|ui| {
+                    ui.icon(IconName::Menu).size(17).text_color(fg);
+                    ui.text(t(zh, "More", "更多")).text_sm().text_color(fg);
+                });
+            if resp.clicked() {
+                // Toggle to Connections (top item in the non-primary strip) or back to primary
+                app.client.page = if more_active {
+                    NavPage::Home
+                } else {
+                    NavPage::Connections
+                };
+            }
+        });
     });
 }
 
@@ -522,7 +596,7 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         .children(|ui| match app.client.page {
                             NavPage::Proxies => proxies::view(app, ui),
                             NavPage::Connections => connections::view(app, ui, narrow),
-                            NavPage::Rules => rules::view(app, ui),
+                            NavPage::Rules => rules::view(app, ui, narrow),
                             _ => logs::view(app, ui),
                         });
                 }

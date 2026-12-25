@@ -1487,36 +1487,43 @@ impl ManagedCoreBackend {
     /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
     /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
     /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
+    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
+    /// toggling system proxy. Writes back to the kernel's canonical runtime_config_path so
+    /// the core keeps pointing at the same configuration file it was launched with.
     pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
         let mut guard = self.runtime.lock().await;
         match guard.as_mut() {
             Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
+                // Service writes atomically into the isolated runtime dir and preserves controller override.
                 ipc.reload_config(yaml.to_owned()).await
             }
             Some(ManagedRuntimeHandle::Unprivileged(sup)) => {
-                let dir = sup
-                    .config()
-                    .runtime_config_path
+                let target = &sup.config().runtime_config_path;
+                let parent = target
                     .parent()
                     .map(Path::to_path_buf)
                     .unwrap_or_else(std::env::temp_dir);
-                let tmp = dir.join(format!("rclash_reload_{}.yaml", std::process::id()));
+                let tmp = parent.join(format!(".runtime_reload_{}.tmp", std::process::id()));
                 std::fs::write(&tmp, yaml)?;
-                let res = sup.reload_config(&tmp).await;
-                let _ = std::fs::remove_file(&tmp);
-                res
+                std::fs::rename(&tmp, target)?;
+                sup.reload_config(target).await
             }
             None => {
-                let tmp =
-                    std::env::temp_dir().join(format!("rclash_reload_{}.yaml", std::process::id()));
-                std::fs::write(&tmp, yaml)?;
-                let body =
+                let body = serde_json::json!({ "payload": yaml });
+                // Fallback: send raw YAML body (mihomo supports raw YAML in PUT /configs body).
+                let raw = body["payload"].as_str().unwrap_or("").as_bytes().to_vec();
+                let tmp = std::env::temp_dir().join(format!(
+                    "rclash_fallback_reload_{}.yaml",
+                    std::process::id()
+                ));
+                std::fs::write(&tmp, &raw)?;
+                let b =
                     serde_json::to_vec(&serde_json::json!({ "path": tmp.display().to_string() }))
                         .map_err(|e| CoreError::Serialization(e.to_string()))?;
                 let res = self
                     .client
                     .transport()
-                    .request(hyper::Method::PUT, "/configs?force=true", Some(body))
+                    .request(hyper::Method::PUT, "/configs?force=true", Some(b))
                     .await;
                 let _ = std::fs::remove_file(&tmp);
                 res.map(|_| ())

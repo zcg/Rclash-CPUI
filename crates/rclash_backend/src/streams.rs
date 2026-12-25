@@ -322,6 +322,8 @@ fn compare_connection_rows(
             ConnectionSortColumn::Upload => a.record.upload.cmp(&b.record.upload),
             ConnectionSortColumn::Download => a.record.download.cmp(&b.record.download),
             ConnectionSortColumn::Speed => a.total_speed().cmp(&b.total_speed()),
+            ConnectionSortColumn::DownloadSpeed => a.download_speed.cmp(&b.download_speed),
+            ConnectionSortColumn::UploadSpeed => a.upload_speed.cmp(&b.upload_speed),
             ConnectionSortColumn::Start => a.record.start.cmp(&b.record.start),
         };
         let directed = match dir {

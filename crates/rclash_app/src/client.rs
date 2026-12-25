@@ -187,15 +187,11 @@ pub enum Event {
     WatchdogTick {
         generation: u64,
     },
-    WatchdogProbe {
-        generation: u64,
-        proxy_ok: bool,
-        direct_ok: bool,
-        reason: String,
+    InterfaceApplied {
+        ok: bool,
+        message: String,
     },
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    WatchdogReloaded {
-        generation: u64,
+    LinkTestFinished {
         ok: bool,
         message: String,
     },
@@ -378,6 +374,7 @@ pub struct Client {
     pub exit_ip_failed: bool,
     pub service_probes: Vec<ServiceProbeEntry>,
     pub sysproxy_busy: bool,
+    pub interface_busy: bool,
     pub tun_busy: bool,
     pub service_running: bool,
     pub service_busy: bool,
@@ -393,10 +390,8 @@ pub struct Client {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_restart_attempts: u32,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
-    watchdog_fails: u32,
     watchdog_last_tick: std::time::Instant,
-    watchdog_cooldown_until: Option<Instant>,
-    watchdog_heal_times: Vec<Instant>,
+    applied_interface: Option<String>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     sysproxy_repair_last: Option<Instant>,
     last_traffic_ts: u64,
@@ -523,6 +518,7 @@ impl Client {
             exit_ip_failed: false,
             service_probes: ServiceProbeEntry::defaults(),
             sysproxy_busy: false,
+            interface_busy: false,
             tun_busy: false,
             service_running: false,
             service_busy: false,
@@ -538,10 +534,8 @@ impl Client {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             core_restart_attempts: 0,
             watchdog_task: None,
-            watchdog_fails: 0,
             watchdog_last_tick: Instant::now(),
-            watchdog_cooldown_until: None,
-            watchdog_heal_times: Vec::new(),
+            applied_interface: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             sysproxy_repair_last: None,
             last_traffic_ts: 0,
@@ -964,8 +958,8 @@ impl Client {
                 );
             });
         }
-        self.watchdog_fails = 0;
         self.watchdog_last_tick = Instant::now();
+        self.applied_interface = current_bound_interface(&self.prefs);
         self.spawn_watchdog(generation);
         self.refresh_exit_ip();
         self.probe_service_statuses(None);
@@ -1285,21 +1279,24 @@ impl Client {
                 Event::WatchdogTick { generation } => {
                     self.handle_watchdog_tick(generation);
                 }
-                Event::WatchdogProbe {
-                    generation,
-                    proxy_ok,
-                    direct_ok,
-                    reason,
-                } => {
-                    self.handle_watchdog_probe(generation, proxy_ok, direct_ok, &reason);
+                Event::InterfaceApplied { ok, message } => {
+                    self.interface_busy = false;
+                    if ok {
+                        self.applied_interface = current_bound_interface(&self.prefs);
+                        self.notice = Some(message);
+                        self.last_error = None;
+                        self.refresh();
+                        self.refresh_exit_ip();
+                    } else {
+                        self.last_error = Some(message);
+                    }
                 }
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                Event::WatchdogReloaded {
-                    generation,
-                    ok,
-                    message,
-                } => {
-                    self.handle_watchdog_reloaded(generation, ok, message);
+                Event::LinkTestFinished { ok, message } => {
+                    self.interface_busy = false;
+                    self.notice = Some(message);
+                    if ok {
+                        self.last_error = None;
+                    }
                 }
                 Event::SysProxy {
                     enabled,
@@ -2575,7 +2572,6 @@ impl Client {
             }
         }));
     }
-
     fn handle_watchdog_tick(&mut self, generation: u64) {
         if generation != self.generation {
             return;
@@ -2586,337 +2582,321 @@ impl Client {
         if self.lightweight || self.screen_sleep || self.health != Health::Connected {
             return;
         }
-        if self.tun_busy || self.sysproxy_busy {
+        if self.tun_busy || self.sysproxy_busy || self.interface_busy {
             return;
         }
-        if self.watchdog_cooldown_until.is_some_and(|t| now < t) {
-            return;
+        // On resume after sleep (>25s tick gap), only refresh status — never reload core blindly.
+        if gap > Duration::from_secs(25) {
+            self.refresh_exit_ip();
+            self.probe_service_statuses(None);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if gap > Duration::from_secs(25) {
+            self.refresh_service_status();
         }
 
-        // 1) OS system proxy drift repair (protects against other tools overwriting the port).
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if self.prefs.sysproxy_enabled && self.prefs.managed_mode_enabled {
-            let port = if self.config.mixed_port > 0 {
-                self.config.mixed_port
-            } else {
-                self.prefs.managed_mixed_port
-            };
-            let proxy = rclash_backend::CrashSafeSystemProxy::new(
-                self.paths.clone(),
-                std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
-            );
-            let mismatch = proxy
-                .current_server()
-                .ok()
-                .flatten()
-                .map_or(true, |(h, p)| {
-                    p != port || !(h == "127.0.0.1" || h == "localhost")
-                });
-            let due = self
-                .sysproxy_repair_last
-                .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
-            if mismatch && due {
-                self.sysproxy_repair_last = Some(now);
-                let bypass = self.prefs.sysproxy_bypass.clone();
-                self.runtime_handle.spawn_blocking(move || {
-                    let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
-                });
-            }
+        {
+            self.check_iface_change(generation);
+            self.repair_sysproxy_drift(now);
         }
+    }
 
-        if self.exit_ip_loading {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn repair_sysproxy_drift(&mut self, now: Instant) {
+        if !(self.prefs.sysproxy_enabled && self.prefs.managed_mode_enabled) {
             return;
         }
-        if !self.prefs.managed_mode_enabled {
-            // External remote endpoints do not expose their proxy port on local loopback.
-            return;
-        }
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let proxy_addr = None::<String>;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let proxy_addr = self.local_proxy_addr();
-        let Some(addr) = proxy_addr else { return };
-        let url = self.prefs.delay_test_url.clone();
-        let timeout_ms = self.prefs.delay_test_timeout_ms.clamp(1500, 8000);
-        let resumed = gap > Duration::from_secs(25);
-        let reason = if resumed {
-            "休眠唤醒后链路检查".to_owned()
+        let port = if self.config.mixed_port > 0 {
+            self.config.mixed_port
         } else {
-            "链路巡检".to_owned()
+            self.prefs.managed_mixed_port
         };
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            let p_ok = matches!(
-                rclash_backend::probe_url_via_proxy(&url, &addr, timeout_ms).await,
-                rclash_backend::ProxyProbeOutcome::Ok(_)
-            );
-            if p_ok {
-                emit(
-                    &tx,
-                    &waker,
-                    Event::WatchdogProbe {
-                        generation,
-                        proxy_ok: true,
-                        direct_ok: true,
-                        reason,
-                    },
-                );
-                return;
-            }
-            let direct_ok = direct_reachability_ok(timeout_ms.min(3500)).await;
-            emit(
-                &tx,
-                &waker,
-                Event::WatchdogProbe {
-                    generation,
-                    proxy_ok: false,
-                    direct_ok,
-                    reason,
-                },
-            );
-        });
+        let proxy = rclash_backend::CrashSafeSystemProxy::new(
+            self.paths.clone(),
+            std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+        );
+        let mismatch = proxy
+            .current_server()
+            .ok()
+            .flatten()
+            .map_or(true, |(h, p)| {
+                p != port || !(h == "127.0.0.1" || h == "localhost")
+            });
+        let due = self
+            .sysproxy_repair_last
+            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
+        if mismatch && due {
+            self.sysproxy_repair_last = Some(now);
+            let bypass = self.prefs.sysproxy_bypass.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+            });
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn check_iface_change(&mut self, generation: u64) {
+        // Auto mode only: strictly locked out when the user manually picked an interface.
+        let is_manual = self
+            .prefs
+            .outbound_interface
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if is_manual || !self.prefs.managed_mode_enabled {
+            return;
+        }
+        let Some(best) = rclash_backend::best_egress_interface_name() else {
+            return;
+        };
+        let current = self
+            .applied_interface
+            .clone()
+            .unwrap_or_else(|| best.clone());
+        if current == best {
+            return;
+        }
+        self.interface_busy = true;
+        self.spawn_interface_reload(generation, Some(best), true, false);
     }
 }
 
 impl Client {
-    fn handle_watchdog_probe(
-        &mut self,
-        generation: u64,
-        proxy_ok: bool,
-        direct_ok: bool,
-        reason: &str,
-    ) {
-        if generation != self.generation || self.health != Health::Connected || self.lightweight {
-            return;
-        }
-        if proxy_ok {
-            self.watchdog_fails = 0;
-            return;
-        }
-        // If direct internet is also down, physical Wi-Fi/ISP is down — do not restart the core.
-        if !direct_ok {
-            self.watchdog_fails = 0;
-            return;
-        }
-        self.watchdog_fails = self.watchdog_fails.saturating_add(1);
-        if self.watchdog_fails < 3 {
-            return;
-        }
-        let now = Instant::now();
-        self.watchdog_heal_times
-            .retain(|t| now.duration_since(*t) < Duration::from_secs(600));
-        if self.watchdog_heal_times.len() >= 3 {
-            self.watchdog_fails = 0;
-            self.watchdog_cooldown_until = Some(now + Duration::from_secs(300));
-            self.health_error =
-                Some("代理数据面持续不通且多次自愈无效，请检查当前节点是否可用。".into());
-            return;
-        }
-        self.watchdog_heal_times.push(now);
-        self.watchdog_fails = 0;
-        self.watchdog_cooldown_until = Some(now + Duration::from_secs(45));
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        self.attempt_egress_reload_or_restart(
-            generation,
-            format!("{reason}：直连正常但代理转发连续失败"),
-        );
-
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            self.notice = Some(format!("{reason}，请检查当前节点或切换网络"));
-            self.refresh();
-        }
-    }
-
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn attempt_egress_reload_or_restart(&mut self, generation: u64, _reason: String) {
+    fn spawn_interface_reload(
+        &self,
+        generation: u64,
+        iface: Option<String>,
+        auto_mode: bool,
+        with_test: bool,
+    ) {
         let Some(managed) = self.managed.clone() else {
-            // External endpoint: refresh snapshot, do not restart local processes.
-            self.refresh();
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            emit(
+                &tx,
+                &waker,
+                Event::InterfaceApplied {
+                    ok: true,
+                    message: if auto_mode {
+                        "已设为自动选择出口网卡（启动内核后自动绑定最佳物理网卡）".into()
+                    } else {
+                        format!(
+                            "已保存出口网卡：{}（启动内核后生效）",
+                            iface.as_deref().unwrap_or("")
+                        )
+                    },
+                },
+            );
             return;
         };
-        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
-            return;
-        };
-        let paths = self.paths.clone();
-        let index = self.profile_index.clone();
-        let prefs = self.prefs.clone();
+        let base_yaml_path = self.paths.runtime_config_file();
+        let old_bound = self.applied_interface.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.health_error = Some("检测到代理转发异常，正在热修复出口路由…".into());
+        let proxy_addr = self.local_proxy_addr();
+        let test_url = self.prefs.delay_test_url.clone();
+        let timeout_ms = self.prefs.delay_test_timeout_ms.clamp(1500, 8000);
+        let _ = generation;
 
         self.runtime_handle.spawn(async move {
-            let iface = rclash_backend::best_egress_interface_name();
-            let endpoint =
-                rclash_backend::managed_controller_endpoint(&paths, prefs.core_engine).ok();
-            let mut inj = match endpoint.as_ref() {
-                Some(ep) => crate::managed::runtime_injection(&prefs, ep),
-                None => rclash_backend::RuntimeInjection {
-                    engine: prefs.core_engine,
-                    mixed_port: prefs.managed_mixed_port,
-                    tun_enable: Some(prefs.tun_enabled),
-                    routing_mode: Some(prefs.routing_mode),
-                    interface_name: iface.clone(),
-                    ..Default::default()
-                },
+            let target_iface = if auto_mode {
+                rclash_backend::best_egress_interface_name()
+            } else {
+                iface.clone()
             };
-            inj.interface_name = iface.clone();
-            inj.tun_enable = Some(prefs.tun_enabled);
-            let outcome =
-                crate::managed::prepare_outcome(&paths, &index, &profile, &prefs, &inj, None).await;
-            if !outcome.success {
+            let label = target_iface
+                .clone()
+                .unwrap_or_else(|| "系统默认路由".into());
+
+            // Base on the actual live runtime config on disk so external-controller / secret /
+            // current routing mode and provider chains are never disturbed.
+            let base_raw = match std::fs::read_to_string(&base_yaml_path) {
+                Ok(raw) => raw,
+                Err(e) => {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::InterfaceApplied {
+                            ok: false,
+                            message: format!("读取当前运行配置失败：{e}"),
+                        },
+                    );
+                    return;
+                }
+            };
+            let yaml = match rclash_backend::rewrite_interface_in_yaml(
+                &base_raw,
+                target_iface.as_deref(),
+                Some(managed.client().endpoint()),
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::InterfaceApplied {
+                            ok: false,
+                            message: format!("生成网卡配置失败：{e}"),
+                        },
+                    );
+                    return;
+                }
+            };
+            if let Err(err) = managed.reload_runtime(&yaml).await {
                 emit(
                     &tx,
                     &waker,
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    Event::WatchdogReloaded {
-                        generation,
+                    Event::InterfaceApplied {
                         ok: false,
-                        message: outcome.error.unwrap_or_else(|| "pipeline failed".into()),
+                        message: format!("应用网卡配置失败：{err}"),
                     },
                 );
                 return;
             }
-            let yaml = outcome.runtime_yaml.unwrap_or(outcome.base_yaml);
-            match managed.reload_runtime(&yaml).await {
-                Ok(()) => {
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                    let label = iface.unwrap_or_else(|| "auto".into());
+
+            if auto_mode {
+                let msg = match &old_bound {
+                    Some(old) if old != &label => format!("出口网卡已自动切换：{old} → {label}"),
+                    _ => format!("已确认出口网卡：{label}"),
+                };
+                if with_test {
                     emit(
                         &tx,
                         &waker,
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        Event::WatchdogReloaded {
-                            generation,
+                        Event::LinkTestFinished {
                             ok: true,
-                            message: format!("出口已绑定至 {label}，无需重启内核"),
+                            message: msg,
                         },
                     );
-                }
-                Err(err) => {
+                } else {
                     emit(
                         &tx,
                         &waker,
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        Event::WatchdogReloaded {
-                            generation,
-                            ok: false,
-                            message: err.to_string(),
+                        Event::InterfaceApplied {
+                            ok: true,
+                            message: msg,
                         },
                     );
                 }
+            } else if with_test {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let msg = match &proxy_addr {
+                    Some(addr) => {
+                        match rclash_backend::probe_url_via_proxy(&test_url, addr, timeout_ms).await
+                        {
+                            rclash_backend::ProxyProbeOutcome::Ok(ms) => {
+                                format!("已绑定 {label}，链路测试通过（{ms} ms）")
+                            }
+                            _ => format!("已绑定 {label}，但链路探测超时——请检查当前节点是否可用"),
+                        }
+                    }
+                    None => format!("已绑定 {label}（内核未在本地端口监听，未做链路测试）"),
+                };
+                emit(
+                    &tx,
+                    &waker,
+                    Event::InterfaceApplied {
+                        ok: true,
+                        message: msg,
+                    },
+                );
+            } else {
+                emit(
+                    &tx,
+                    &waker,
+                    Event::InterfaceApplied {
+                        ok: true,
+                        message: format!("已绑定出口网卡：{label}"),
+                    },
+                );
             }
         });
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_watchdog_reloaded(&mut self, generation: u64, ok: bool, message: String) {
-        if generation != self.generation {
+    pub fn apply_outbound_interface(&mut self, selected: Option<String>, test_after: bool) {
+        let normalized = selected
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        self.prefs.outbound_interface = normalized.clone();
+        self.save_prefs();
+
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let _ = test_after;
+            self.notice = Some(if let Some(ref name) = normalized {
+                format!("已保存出口网卡偏好 {name}；移动端由系统 VPN 保护出站，不绑定具体网卡")
+            } else {
+                "已设为自动选择（由系统 VPN 保护出站）".into()
+            });
             return;
         }
-        self.health_error = None;
-        if ok {
-            self.watchdog_fails = 0;
-            self.notice = Some(format!("代理已自动恢复：{message}"));
-            self.refresh();
-            self.refresh_exit_ip();
-            self.probe_service_statuses(None);
-        } else {
-            self.notice = Some(format!("自动热修复未生效（{message}），正在重启内核…"));
-            self.watchdog_cooldown_until = Some(Instant::now() + Duration::from_secs(60));
-            self.restart_managed_preserving_proxy();
+
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if self.interface_busy
+                || matches!(
+                    self.health,
+                    Health::ManagedStarting | Health::ManagedStopping
+                )
+            {
+                self.notice = Some("出口网卡设置已保存，将在内核就绪后生效".into());
+                return;
+            }
+            self.interface_busy = true;
+            let auto_mode = normalized.is_none();
+            let generation = self.generation;
+            self.spawn_interface_reload(generation, normalized, auto_mode, test_after);
         }
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn restart_managed_preserving_proxy(&mut self) {
-        if matches!(
-            self.health,
-            Health::ManagedStarting | Health::ManagedStopping
-        ) {
-            return;
-        }
-        let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
+    pub fn applied_iface_display(&self) -> Option<String> {
+        self.applied_interface.clone()
+    }
+
+    pub fn test_link_now(&mut self) {
+        let Some(addr) = self.local_proxy_addr() else {
+            self.notice = Some("代理未在本地端口连接，无法测试链路".into());
             return;
         };
-        self.generation += 1;
-        if let Some(task) = self.exit_task.take() {
-            task.abort();
-        }
-        if let Some(task) = self.core_restart_task.take() {
-            task.abort();
-        }
-        self.stop_telemetry();
-        let generation = self.generation;
-        let previous_managed = self.managed.take();
-        self.health = Health::ManagedStarting;
-        self.health_error = None;
-        self.backend = None;
-        self.prefs.managed_mode_enabled = true;
-        self.save_prefs();
-
-        let paths = self.paths.clone();
-        let index = self.profile_index.clone();
-        let prefs = self.prefs.clone();
+        let url = self.prefs.delay_test_url.clone();
+        let timeout_ms = self.prefs.delay_test_timeout_ms.clamp(1500, 10000);
+        self.interface_busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
-            if let Some(old) = previous_managed {
-                managed::stop(&old).await;
-            }
-            let result = match tokio::time::timeout(
-                Duration::from_secs(45),
-                managed::start(&paths, &index, &profile, &prefs),
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(rclash_core::CoreError::Transport(
-                    "Timed out restarting managed core".into(),
-                )),
-            };
-            match result {
-                Ok(m) => {
-                    let backend = std::sync::Arc::clone(&m)
-                        as std::sync::Arc<dyn rclash_core::traits::CoreBackend>;
+            match rclash_backend::probe_url_via_proxy(&url, &addr, timeout_ms).await {
+                rclash_backend::ProxyProbeOutcome::Ok(ms) => {
                     emit(
                         &tx,
                         &waker,
-                        Event::Connect {
-                            generation,
-                            backend: Some(backend),
-                            managed: Some(m),
-                            error: None,
+                        Event::LinkTestFinished {
+                            ok: true,
+                            message: format!("当前链路正常，延迟 {ms} ms"),
                         },
                     );
                 }
-                Err(err) => emit(
-                    &tx,
-                    &waker,
-                    Event::Connect {
-                        generation,
-                        backend: None,
-                        managed: None,
-                        error: Some(err.to_string()),
-                    },
-                ),
+                _ => {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::LinkTestFinished {
+                            ok: false,
+                            message: "链路探测超时：当前节点响应过慢或不可达，建议切换节点".into(),
+                        },
+                    );
+                }
             }
         });
     }
 }
 
-async fn direct_reachability_ok(timeout_ms: u32) -> bool {
-    let limit = Duration::from_millis(timeout_ms as u64);
-    for octets in [[223, 5, 5, 5], [119, 29, 29, 29]] {
-        let addr = std::net::SocketAddr::from((octets, 53));
-        if matches!(
-            tokio::time::timeout(limit, tokio::net::TcpStream::connect(addr)).await,
-            Ok(Ok(_))
-        ) {
-            return true;
-        }
-    }
-    false
+fn current_bound_interface(prefs: &Preferences) -> Option<String> {
+    prefs
+        .outbound_interface
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(rclash_backend::best_egress_interface_name)
 }

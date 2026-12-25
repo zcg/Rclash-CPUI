@@ -609,6 +609,7 @@ fn parse_conn_record(v: &Value) -> ConnectionRecord {
         chains,
         rule: (v.get("rule").and_then(|x| x.as_str()).unwrap_or("")).into(),
         rule_payload: (v.get("rulePayload").and_then(|x| x.as_str()).unwrap_or("")).into(),
+        rule_index: None,
     }
 }
 

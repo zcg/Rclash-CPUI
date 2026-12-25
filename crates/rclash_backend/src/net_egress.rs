@@ -102,6 +102,10 @@ pub fn score_candidate(c: &AdapterCandidate) -> Option<u32> {
     Some(score.max(0) as u32)
 }
 
+pub fn is_virtual_candidate(c: &AdapterCandidate) -> bool {
+    virtual_penalty(&c.name, &c.description, c.if_type).map_or(true, |p| p >= 500)
+}
+
 pub fn best_physical_interface(candidates: &[AdapterCandidate]) -> Option<&AdapterCandidate> {
     candidates
         .iter()
@@ -112,19 +116,19 @@ pub fn best_physical_interface(candidates: &[AdapterCandidate]) -> Option<&Adapt
 
 #[cfg(windows)]
 mod imp {
-    use super::{best_physical_interface, AdapterCandidate};
+    use super::{best_physical_interface, is_virtual_candidate, AdapterCandidate};
     use std::collections::HashMap;
     use std::ffi::OsString;
     use std::net::Ipv4Addr;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        FreeMibTable, GetAdaptersAddresses, GetIpForwardTable2, GAA_FLAG_INCLUDE_GATEWAYS,
-        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
-        MIB_IPFORWARD_TABLE2,
+        FreeMibTable, GetAdaptersAddresses, GetBestRoute2, GetIpForwardTable2,
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IPFORWARD_ROW2, MIB_IPFORWARD_TABLE2,
     };
     use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_UNSPEC};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_INET};
 
     unsafe fn wide_string(ptr: *const u16) -> String {
         if ptr.is_null() {
@@ -137,6 +141,46 @@ mod imp {
         OsString::from_wide(unsafe { std::slice::from_raw_parts(ptr, len) })
             .to_string_lossy()
             .into_owned()
+    }
+
+    /// Asks the Windows TCP/IP stack which interface would carry traffic from `src` to `dest`.
+    fn os_best_route(
+        if_index: u32,
+        src: Option<Ipv4Addr>,
+        dest: [u8; 4],
+    ) -> Option<(u32, [u8; 4])> {
+        unsafe {
+            let mut sa_src: SOCKADDR_INET = std::mem::zeroed();
+            if let Some(ip) = src {
+                sa_src.Ipv4.sin_family = AF_INET;
+                sa_src.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(ip.octets());
+            }
+            let mut sa_dst: SOCKADDR_INET = std::mem::zeroed();
+            sa_dst.Ipv4.sin_family = AF_INET;
+            sa_dst.Ipv4.sin_addr.S_un.S_addr = u32::from_ne_bytes(dest);
+            let mut best: MIB_IPFORWARD_ROW2 = std::mem::zeroed();
+            let mut best_src: SOCKADDR_INET = std::mem::zeroed();
+            let rc = GetBestRoute2(
+                std::ptr::null(),
+                if_index,
+                if src.is_some() {
+                    &sa_src
+                } else {
+                    std::ptr::null()
+                },
+                &sa_dst,
+                0,
+                &mut best,
+                &mut best_src,
+            );
+            if rc != NO_ERROR {
+                return None;
+            }
+            Some((
+                best.InterfaceIndex,
+                best_src.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(),
+            ))
+        }
     }
 
     pub fn candidates() -> Vec<AdapterCandidate> {
@@ -157,14 +201,14 @@ mod imp {
             }
         }
 
-        let mut out = Vec::new();
+        let mut raw_adapters = Vec::new();
         let mut size = 16_000u32;
         for _ in 0..4 {
             let mut buf = vec![0u64; (size as usize).div_ceil(8)];
             let head = buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
             let rc = unsafe {
                 GetAdaptersAddresses(
-                    u32::from(AF_UNSPEC),
+                    u32::from(AF_INET),
                     GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST,
                     std::ptr::null(),
                     head,
@@ -181,8 +225,8 @@ mod imp {
                 let mut cur = head.as_ref();
                 while let Some(adapter) = cur {
                     cur = adapter.Next.as_ref();
-                    let if_type: u32 = adapter.IfType;
                     let idx = adapter.Anonymous1.Anonymous.IfIndex;
+                    let mut first_v4 = None;
                     let mut has_private_v4 = false;
                     let mut unicast = adapter.FirstUnicastAddress.as_ref();
                     while let Some(node) = unicast {
@@ -196,24 +240,71 @@ mod imp {
                                 raw[4] as u8,
                                 raw[5] as u8,
                             );
-                            if ip.is_private() && !ip.is_loopback() {
-                                has_private_v4 = true;
+                            if !ip.is_loopback() {
+                                if first_v4.is_none() {
+                                    first_v4 = Some(ip);
+                                }
+                                if ip.is_private() {
+                                    has_private_v4 = true;
+                                }
                             }
                         }
                         unicast = node.Next.as_ref();
                     }
-                    out.push(AdapterCandidate {
-                        name: wide_string(adapter.FriendlyName),
-                        description: wide_string(adapter.Description),
-                        is_up: adapter.OperStatus == IfOperStatusUp,
-                        has_gateway: !adapter.FirstGatewayAddress.is_null(),
+                    raw_adapters.push((
+                        wide_string(adapter.FriendlyName),
+                        wide_string(adapter.Description),
+                        adapter.OperStatus == IfOperStatusUp,
+                        !adapter.FirstGatewayAddress.is_null(),
                         has_private_v4,
-                        metric: metrics.get(&idx).copied().unwrap_or(500),
-                        if_type,
-                    });
+                        metrics.get(&idx).copied().unwrap_or(500),
+                        adapter.IfType as u32,
+                        first_v4,
+                    ));
                 }
             }
             break;
+        }
+
+        let mut verified_os_sources = std::collections::HashSet::new();
+        for r in &raw_adapters {
+            let cand = AdapterCandidate {
+                name: r.0.clone(),
+                description: r.1.clone(),
+                is_up: r.2,
+                has_gateway: r.3,
+                has_private_v4: r.4,
+                metric: r.5,
+                if_type: r.6,
+            };
+            if !is_virtual_candidate(&cand) && r.2 && r.3 {
+                if let Some(src) = r.7 {
+                    if let Some((_, best_src)) = os_best_route(0, Some(src), [223, 5, 5, 5]) {
+                        if best_src == src.octets() {
+                            verified_os_sources.insert(src);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = Vec::new();
+        for r in raw_adapters {
+            let mut metric = r.5;
+            if let Some(src) = r.7 {
+                if verified_os_sources.contains(&src) {
+                    metric = metric.saturating_sub(200);
+                }
+            }
+            out.push(AdapterCandidate {
+                name: r.0,
+                description: r.1,
+                is_up: r.2,
+                has_gateway: r.3,
+                has_private_v4: r.4,
+                metric,
+                if_type: r.6,
+            });
         }
         out
     }
@@ -232,6 +323,12 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use super::AdapterCandidate;
+
+    pub fn candidates() -> Vec<AdapterCandidate> {
+        Vec::new()
+    }
+
     pub fn best_interface_name() -> Option<String> {
         None
     }
@@ -239,6 +336,24 @@ mod imp {
     pub fn interface_fingerprint() -> String {
         "iface:default".to_string()
     }
+}
+
+pub fn interface_exists(name: &str) -> bool {
+    list_interface_candidates().iter().any(|c| c.name == name)
+}
+
+pub fn list_interface_candidates() -> Vec<AdapterCandidate> {
+    imp::candidates()
+}
+
+/// Resolves configured interface setting: explicit name wins (when present on system),
+/// otherwise Auto selects best physical interface. Returns None when user wants OS default.
+pub fn resolve_outbound_interface(preference: Option<&str>) -> Option<String> {
+    let configured = preference.map(str::trim).unwrap_or("");
+    if !configured.is_empty() {
+        return Some(configured.to_owned());
+    }
+    best_interface_name()
 }
 
 pub use imp::{best_interface_name, interface_fingerprint};

@@ -140,6 +140,11 @@ fn appearance(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if app.client.prefs.reduce_motion != before {
                 app.client.save_prefs();
             }
+            ui.text(t(
+                zh,
+                "Disables hover transitions, switch sliding, popup fade and smooth scrolling — widgets respond instantly.",
+                "开启后悬停渐变、开关滑动、弹窗淡入淡出与滚轮平滑滚动全部关闭，界面即时响应、重绘更少。",
+            )).text_sm().muted();
         });
     });
 }
@@ -295,6 +300,9 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             }
         });
         extra_runtime_fields(app, ui, zh);
+        if is_desktop() {
+            outbound_interface_block(app, ui, zh);
+        }
     });
 }
 
@@ -317,6 +325,10 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         }
         ui.field(t(zh, "Log level", "日志级别")).children(|ui| {
             let opts = [
+                (
+                    LogLevel::Silent,
+                    t(zh, "Silent (no logs)", "Silent（完全静默，不记录）"),
+                ),
                 (LogLevel::Error, "Error"),
                 (LogLevel::Warning, "Warning"),
                 (LogLevel::Info, "Info"),
@@ -548,4 +560,130 @@ fn form_rows<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     } else {
         ui.form().children(f)
     }
+}
+
+fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let border = ui.theme().border;
+    ui.container(cpui::Style::default().w_fill().h(1).bg(border))
+        .children(|_| {});
+    ui.text(t(zh, "Outbound network interface", "出口网卡绑定"))
+        .font_medium();
+    ui.text(t(
+        zh,
+        "Auto selects the OS-verified physical gateway adapter. Manual selection locks to your choice.",
+        "Auto（自动）由系统真实路由判定最佳物理网卡；手动指定后严格锁定为你选的网卡，后台不会擅自更换。",
+    )).text_sm().muted();
+
+    let candidates = rclash_backend::list_interface_candidates_info();
+    let auto_best = rclash_backend::best_egress_interface_name()
+        .unwrap_or_else(|| t(zh, "System default", "系统默认路由").into());
+    let auto_label = format!("{} · {}", t(zh, "Auto", "自动"), auto_best);
+    let mut opts: Vec<(String, String)> = vec![(String::new(), auto_label)];
+    let mut seen = std::collections::HashSet::new();
+    for c in &candidates {
+        if !seen.insert(c.name.clone()) {
+            continue;
+        }
+        let tag = if rclash_backend::is_virtual_interface_candidate(c) {
+            t(zh, "virtual", "虚拟")
+        } else {
+            t(zh, "physical", "物理")
+        };
+        let state_tag = if c.is_up {
+            ""
+        } else {
+            t(zh, " / down", " / 未连接")
+        };
+        opts.push((
+            c.name.clone(),
+            format!("{}  [{} · {}{}]", c.name, c.description, tag, state_tag),
+        ));
+    }
+
+    let current_val = app
+        .client
+        .prefs
+        .outbound_interface
+        .clone()
+        .unwrap_or_default();
+    let mut pending: String = ui.local(("outbound-iface-choice", current_val.clone()), || {
+        current_val.clone()
+    });
+    if !opts.iter().any(|(v, _)| *v == pending) {
+        pending = current_val.clone();
+    }
+
+    ui.row()
+        .w_fill()
+        .gap(8)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            let before = pending.clone();
+            ui.row().w(320).children(|ui| {
+                ui.select(&mut pending, &opts).w_fill();
+            });
+            if pending != before {
+                ui.local_mut(
+                    ("outbound-iface-choice", current_val.clone()),
+                    || pending.clone(),
+                    |v| *v = pending.clone(),
+                );
+            }
+            let unsaved = app.client.prefs.outbound_interface.as_deref().unwrap_or("") != pending;
+            let label = if unsaved {
+                t(zh, "Apply & test", "应用并测试")
+            } else {
+                t(zh, "Apply now", "立即应用")
+            };
+            if ui
+                .button(label)
+                .primary()
+                .small()
+                .loading(app.client.interface_busy)
+                .disabled(
+                    app.client.interface_busy
+                        || app.client.health != crate::client::Health::Connected,
+                )
+                .clicked()
+            {
+                let sel = if pending.trim().is_empty() {
+                    None
+                } else {
+                    Some(pending.clone())
+                };
+                app.client.apply_outbound_interface(sel, true);
+            }
+            if ui
+                .button(t(zh, "Test link", "测试当前链路"))
+                .outline()
+                .small()
+                .loading(app.client.interface_busy)
+                .disabled(
+                    app.client.interface_busy
+                        || app.client.health != crate::client::Health::Connected,
+                )
+                .clicked()
+            {
+                app.client.test_link_now();
+            }
+        });
+    let bound = app
+        .client
+        .applied_iface_display()
+        .unwrap_or_else(|| auto_best.clone());
+    ui.text(format!(
+        "{}: {}   ·   {}: {}",
+        t(zh, "Configured", "当前设置"),
+        if current_val.is_empty() {
+            t(zh, "Auto", "自动").to_string()
+        } else {
+            current_val
+        },
+        t(zh, "Last bound", "最近绑定"),
+        bound,
+    ))
+    .text_sm()
+    .mono()
+    .muted();
 }

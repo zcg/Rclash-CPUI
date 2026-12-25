@@ -655,6 +655,8 @@ pub struct ConnectionRecord {
     pub rule: SmolStr,
     #[serde(rename = "rulePayload")]
     pub rule_payload: SmolStr,
+    #[serde(default, alias = "ruleIndex")]
+    pub rule_index: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -674,6 +676,8 @@ pub enum ConnectionSortColumn {
     Upload,
     Download,
     Speed,
+    DownloadSpeed,
+    UploadSpeed,
     Start,
 }
 
