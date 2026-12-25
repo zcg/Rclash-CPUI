@@ -570,8 +570,8 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .font_medium();
     ui.text(t(
         zh,
-        "Auto selects the OS-verified physical gateway adapter. Manual selection locks to your choice.",
-        "Auto（自动）由系统真实路由判定最佳物理网卡；手动指定后严格锁定为你选的网卡，后台不会擅自更换。",
+        "Auto uses the OS-verified physical gateway. Manually selecting a Wi-Fi or Ethernet card forces proxy traffic out through it. Choice applies immediately.",
+        "Auto（自动）由系统真实路由判定出口网卡。若同时连着网线和 Wi-Fi，手动选哪张，代理发往机场的流量就强制从哪张网卡出去（TUN 只是负责把流量收进内核，最后还得走一张物理网卡出门）。选择后立即生效。",
     )).text_sm().muted();
 
     let candidates = rclash_backend::list_interface_candidates_info();
@@ -584,15 +584,16 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         if !seen.insert(c.name.clone()) {
             continue;
         }
-        let tag = if rclash_backend::is_virtual_interface_candidate(c) {
-            t(zh, "virtual", "虚拟")
+        let virt = rclash_backend::is_virtual_interface_candidate(c);
+        let tag = if virt {
+            t(zh, "⚠ virtual", "⚠ 虚拟")
         } else {
             t(zh, "physical", "物理")
         };
         let state_tag = if c.is_up {
             ""
         } else {
-            t(zh, " / down", " / 未连接")
+            t(zh, " / ⚠ offline", " / ⚠ 未连接")
         };
         opts.push((
             c.name.clone(),
@@ -600,17 +601,98 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         ));
     }
 
-    let current_val = app
+    let mut selected = app
         .client
         .prefs
         .outbound_interface
         .clone()
         .unwrap_or_default();
-    let mut pending: String = ui.local(("outbound-iface-choice", current_val.clone()), || {
-        current_val.clone()
-    });
-    if !opts.iter().any(|(v, _)| *v == pending) {
-        pending = current_val.clone();
+    if !selected.is_empty() && !opts.iter().any(|(v, _)| *v == selected) {
+        opts.push((
+            selected.clone(),
+            format!(
+                "{}  (⚠ {})",
+                selected,
+                t(zh, "currently offline", "当前未连接")
+            ),
+        ));
+    }
+
+    ui.row()
+        .w_fill()
+        .gap(10)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            ui.row().w(360).children(|ui| {
+                ui.select(&mut selected, &opts).w_fill().changed();
+            });
+        });
+
+    if app.client.prefs.outbound_interface.as_deref().unwrap_or("") != selected {
+        let sel = if selected.trim().is_empty() {
+            None
+        } else {
+            Some(selected.clone())
+        };
+        app.client.apply_outbound_interface(sel, true);
+    }
+
+    let cur_setting = app
+        .client
+        .prefs
+        .outbound_interface
+        .clone()
+        .unwrap_or_default();
+
+    // Fool-proofing warnings for risky manual selections or failed link tests
+    let mut selected_warning: Option<String> = None;
+    if !cur_setting.is_empty() {
+        let found = candidates.iter().find(|c| c.name == cur_setting);
+        match found {
+            None => selected_warning = Some(t(zh, "The locked interface is currently not present on this system. Outbound proxy traffic may fail.", "你锁定的网卡当前不在系统中（可能已断开）。代理流量可能无法正常发出。").into()),
+            Some(c) if !c.is_up => selected_warning = Some(format!("{cur_setting} 当前处于未连接状态，代理可能无法通过它访问互联网。")),
+            Some(c) if rclash_backend::is_virtual_interface_candidate(c) => {
+                selected_warning = Some(format!("你手动指定的是虚拟网卡（{cur_setting}）。多数虚拟交换机没有独立公网出口，绑定它很可能导致代理完全断网。"));
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(w) = selected_warning {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.column().w_fill().children(|ui| {
+                ui.alert(w).warning();
+            });
+        });
+        if ui
+            .button(t(
+                zh,
+                "Switch back to Auto immediately",
+                "一键切回 Auto（推荐）",
+            ))
+            .primary()
+            .small()
+            .clicked()
+        {
+            app.client.link_warning = None;
+            app.client.apply_outbound_interface(None, true);
+        }
+    }
+    if let Some(lw) = app.client.link_warning.clone() {
+        ui.alert(lw).warning();
+        if ui
+            .button(t(
+                zh,
+                "Recover with Auto interface",
+                "用 Auto 自动网卡恢复并测试",
+            ))
+            .primary()
+            .small()
+            .clicked()
+        {
+            app.client.apply_outbound_interface(None, true);
+        }
     }
 
     ui.row()
@@ -619,26 +701,33 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .flex_wrap()
         .items_center()
         .children(|ui| {
-            let before = pending.clone();
-            ui.row().w(320).children(|ui| {
-                ui.select(&mut pending, &opts).w_fill();
-            });
-            if pending != before {
-                ui.local_mut(
-                    ("outbound-iface-choice", current_val.clone()),
-                    || pending.clone(),
-                    |v| *v = pending.clone(),
-                );
-            }
-            let unsaved = app.client.prefs.outbound_interface.as_deref().unwrap_or("") != pending;
-            let label = if unsaved {
-                t(zh, "Apply & test", "应用并测试")
+            if cur_setting.is_empty() {
+                ui.badge(t(zh, "Auto mode", "自动模式"));
+                ui.text(format!(
+                    "{}: {}",
+                    t(zh, "Effective interface", "当前生效网卡"),
+                    app.client
+                        .applied_iface_display()
+                        .unwrap_or_else(|| auto_best.clone())
+                ))
+                .text_sm()
+                .mono()
+                .muted();
             } else {
-                t(zh, "Apply now", "立即应用")
-            };
+                ui.badge(t(zh, "Manual lock", "手动锁定")).primary();
+                ui.text(format!(
+                    "{}: {}",
+                    t(zh, "Locked to", "已锁定网卡"),
+                    cur_setting
+                ))
+                .text_sm()
+                .mono()
+                .font_medium();
+            }
+            ui.spacer();
             if ui
-                .button(label)
-                .primary()
+                .button(t(zh, "Reapply & test", "重新应用并测试链路"))
+                .outline()
                 .small()
                 .loading(app.client.interface_busy)
                 .disabled(
@@ -647,16 +736,16 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 )
                 .clicked()
             {
-                let sel = if pending.trim().is_empty() {
+                let sel = if cur_setting.is_empty() {
                     None
                 } else {
-                    Some(pending.clone())
+                    Some(cur_setting.clone())
                 };
                 app.client.apply_outbound_interface(sel, true);
             }
             if ui
-                .button(t(zh, "Test link", "测试当前链路"))
-                .outline()
+                .button(t(zh, "Test link only", "仅测试当前链路"))
+                .ghost()
                 .small()
                 .loading(app.client.interface_busy)
                 .disabled(
@@ -668,22 +757,4 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 app.client.test_link_now();
             }
         });
-    let bound = app
-        .client
-        .applied_iface_display()
-        .unwrap_or_else(|| auto_best.clone());
-    ui.text(format!(
-        "{}: {}   ·   {}: {}",
-        t(zh, "Configured", "当前设置"),
-        if current_val.is_empty() {
-            t(zh, "Auto", "自动").to_string()
-        } else {
-            current_val
-        },
-        t(zh, "Last bound", "最近绑定"),
-        bound,
-    ))
-    .text_sm()
-    .mono()
-    .muted();
 }

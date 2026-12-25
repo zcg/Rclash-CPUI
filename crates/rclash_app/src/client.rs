@@ -375,6 +375,7 @@ pub struct Client {
     pub service_probes: Vec<ServiceProbeEntry>,
     pub sysproxy_busy: bool,
     pub interface_busy: bool,
+    pub link_warning: Option<String>,
     pub tun_busy: bool,
     pub service_running: bool,
     pub service_busy: bool,
@@ -392,6 +393,8 @@ pub struct Client {
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
     watchdog_last_tick: std::time::Instant,
     applied_interface: Option<String>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    watchdog_cooldown_until: Option<Instant>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     sysproxy_repair_last: Option<Instant>,
     last_traffic_ts: u64,
@@ -519,6 +522,7 @@ impl Client {
             service_probes: ServiceProbeEntry::defaults(),
             sysproxy_busy: false,
             interface_busy: false,
+            link_warning: None,
             tun_busy: false,
             service_running: false,
             service_busy: false,
@@ -536,6 +540,8 @@ impl Client {
             watchdog_task: None,
             watchdog_last_tick: Instant::now(),
             applied_interface: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            watchdog_cooldown_until: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             sysproxy_repair_last: None,
             last_traffic_ts: 0,
@@ -1293,9 +1299,13 @@ impl Client {
                 }
                 Event::LinkTestFinished { ok, message } => {
                     self.interface_busy = false;
-                    self.notice = Some(message);
                     if ok {
+                        self.notice = Some(message);
                         self.last_error = None;
+                        self.link_warning = None;
+                    } else {
+                        self.link_warning = Some(message);
+                        self.notice = None;
                     }
                 }
                 Event::SysProxy {
@@ -1468,7 +1478,19 @@ impl Client {
                     }
                 }
                 Event::Log { generation, entry } => {
-                    if generation == self.generation && !self.logs_paused {
+                    if generation == self.generation
+                        && !self.logs_paused
+                        && (self.prefs.managed_log_level == LogLevel::Debug
+                            || (self.prefs.managed_log_level == LogLevel::Info
+                                && matches!(
+                                    entry.level,
+                                    LogLevel::Info | LogLevel::Warning | LogLevel::Error
+                                ))
+                            || (self.prefs.managed_log_level == LogLevel::Warning
+                                && matches!(entry.level, LogLevel::Warning | LogLevel::Error))
+                            || (self.prefs.managed_log_level == LogLevel::Error
+                                && entry.level == LogLevel::Error))
+                    {
                         self.logs.push_back(entry);
                         while self.logs.len() > MAX_LOGS {
                             self.logs.pop_front();
@@ -1656,14 +1678,22 @@ impl Client {
     pub fn set_core_log_level(&mut self, level: LogLevel) {
         self.prefs.managed_log_level = level;
         self.config.log_level = level;
+        if level == LogLevel::Silent {
+            self.logs.clear();
+        }
         self.save_prefs();
-        self.logs_level = if level == LogLevel::Silent {
-            LogLevel::Info
-        } else {
-            level
-        };
+        self.logs_level = level;
         if let Some(backend) = &self.backend {
             backend.set_log_stream_paused(level == LogLevel::Silent || self.logs_paused);
+        }
+        // Re-subscribe telemetry so /logs?level=... matches the new level (Concord opens a
+        // per-subscription log gate, so an old Info stream would otherwise keep delivering logs).
+        if self.health == Health::Connected {
+            let generation = self.generation;
+            if let Some(b) = self.backend.clone() {
+                self.spawn_telemetry(generation, b);
+                self.spawn_watchdog(generation);
+            }
         }
         let Some(backend) = self.backend.clone() else {
             return;
@@ -2656,6 +2686,13 @@ impl Client {
         if current == best {
             return;
         }
+        if self
+            .watchdog_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
+        self.watchdog_cooldown_until = Some(Instant::now() + Duration::from_secs(180));
         self.interface_busy = true;
         self.spawn_interface_reload(generation, Some(best), true, false);
     }
@@ -2781,26 +2818,47 @@ impl Client {
                 }
             } else if with_test {
                 tokio::time::sleep(Duration::from_millis(800)).await;
-                let msg = match &proxy_addr {
+                let mut probe_ok = true;
+                let mut detail = format!("已绑定 {label}");
+                match &proxy_addr {
                     Some(addr) => {
                         match rclash_backend::probe_url_via_proxy(&test_url, addr, timeout_ms).await
                         {
                             rclash_backend::ProxyProbeOutcome::Ok(ms) => {
-                                format!("已绑定 {label}，链路测试通过（{ms} ms）")
+                                detail = format!("已绑定 {label}，链路测试通过（{ms} ms）");
                             }
-                            _ => format!("已绑定 {label}，但链路探测超时——请检查当前节点是否可用"),
+                            _ => {
+                                probe_ok = false;
+                                detail = format!(
+                                    "已绑定 {label}，但链路探测超时——这张网卡可能无法访问互联网。"
+                                );
+                            }
                         }
                     }
-                    None => format!("已绑定 {label}（内核未在本地端口监听，未做链路测试）"),
-                };
-                emit(
-                    &tx,
-                    &waker,
-                    Event::InterfaceApplied {
-                        ok: true,
-                        message: msg,
-                    },
-                );
+                    None => {
+                        probe_ok = false;
+                        detail = format!("已绑定 {label}，但内核未在本地端口监听，链路未验证。");
+                    }
+                }
+                if probe_ok {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::InterfaceApplied {
+                            ok: true,
+                            message: detail,
+                        },
+                    );
+                } else {
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::LinkTestFinished {
+                            ok: false,
+                            message: detail,
+                        },
+                    );
+                }
             } else {
                 emit(
                     &tx,

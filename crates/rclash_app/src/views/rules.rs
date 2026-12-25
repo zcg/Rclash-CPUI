@@ -1,6 +1,7 @@
 use super::t;
 use crate::app::RclashApp;
 use cpui::{Align, IconName, Sort, SortDirection as UiSortDir, TableColumn, Ui};
+use std::sync::Arc;
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
@@ -31,27 +32,32 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         });
 
     let total_rules = app.client.rules.len();
-    // Cache hit counts for 500ms so we never re-allocate connection vectors on every frame.
     let now_ms = ui.elapsed().as_millis() as u64;
-    let cache: std::sync::Arc<(u64, usize, Vec<usize>)> = ui.local_mut(
+    let cache: Arc<(u64, usize, Vec<usize>)> = ui.local_mut(
         "rules-hits-cache",
-        || std::sync::Arc::new((0u64, 0usize, Vec::new())),
+        || Arc::new((0u64, 0usize, Vec::new())),
         |c| {
             if now_ms.saturating_sub(c.0) > 500 || c.2.len() != total_rules {
-                *c = std::sync::Arc::new(compute_hits(app, total_rules));
+                *c = Arc::new(compute_hits(app, total_rules, now_ms));
             }
-            std::sync::Arc::clone(c)
+            Arc::clone(c)
         },
     );
     let attributed = cache.1;
     let hits = &cache.2;
+    let pct_of = |h: usize| -> f32 {
+        if attributed == 0 {
+            0.0
+        } else {
+            (h as f32 / attributed as f32) * 100.0
+        }
+    };
 
     let query = app.client.rules_search.trim().to_lowercase();
-    let mut sort: Option<Sort> = ui.local("rules-sort", || None::<Sort>);
-    // Local toggle state for sort-by-hits button (works on narrow too)
-    let sort_hits_only: bool = ui.local("rules-sort-hits-only", || false);
+    // Sort mode: 0 = config order, 1 = hits desc, 2 = hits asc, 3 = type asc, 4 = payload asc.
+    let mut sort_mode: i32 = ui.local("rules-sort-mode", || 0);
+    let mut sort_changed = false;
 
-    // Build row view list of (rule_index, hits)
     let mut indices: Vec<usize> = app
         .client
         .rules
@@ -63,34 +69,9 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 || rule.payload.to_lowercase().contains(&query)
                 || rule.proxy.to_lowercase().contains(&query)
         })
-        .take(20_000)
         .map(|(i, _)| i)
         .collect();
-
-    let mut sort_hits = sort_hits_only;
-    let mut sort_desc = true;
-    if let Some(s) = sort {
-        if s.column == 3 {
-            sort_hits = true;
-            sort_desc = matches!(s.direction, UiSortDir::Descending);
-        } else {
-            sort_hits = false;
-        }
-    }
-    if sort_hits {
-        indices.sort_by_key(|&i| (hits[i], std::cmp::Reverse(i)));
-        if !sort_desc {
-            indices.reverse();
-        }
-    }
-
-    let pct_of = |h: usize| -> f32 {
-        if attributed == 0 {
-            0.0
-        } else {
-            (h as f32 / attributed as f32) * 100.0
-        }
-    };
+    apply_sort(&mut indices, sort_mode, app, hits);
 
     ui.row()
         .w_fill()
@@ -110,88 +91,49 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .text_sm()
             .mono()
             .muted();
-            ui.row().gap(8).items_center().children(|ui| {
-                if sort_hits {
-                    let label = if sort_desc {
-                        t(
-                            zh,
-                            "Hits ↓ (click to restore order)",
-                            "按命中率排序 ↓（点此恢复原顺序）",
-                        )
-                    } else {
-                        t(
-                            zh,
-                            "Hits ↑ (click to restore order)",
-                            "按命中率排序 ↑（点此恢复原顺序）",
-                        )
-                    };
-                    if ui
-                        .button(label)
-                        .outline()
-                        .small()
-                        .icon(IconName::Sort)
-                        .clicked()
-                    {
-                        ui.local_mut("rules-sort-hits-only", || false, |v| *v = false);
-                        ui.local_mut("rules-sort", || None::<Sort>, |s| *s = None);
-                    }
-                } else if ui
-                    .button(t(zh, "Sort by hit rate", "按命中率排序"))
-                    .ghost()
+            ui.row().gap(8).items_center().flex_wrap().children(|ui| {
+                let label = match sort_mode {
+                    1 => t(zh, "Hits ↓ (click for ↑)", "命中率 ↓（点此切为升序）"),
+                    2 => t(zh, "Hits ↑ (click to reset)", "命中率 ↑（点此恢复原顺序）"),
+                    _ => t(zh, "Sort by hit rate", "按命中率排序"),
+                };
+                if ui
+                    .button(label)
+                    .outline()
                     .small()
                     .icon(IconName::Sort)
                     .clicked()
                 {
-                    ui.local_mut("rules-sort-hits-only", || false, |v| *v = true);
-                    ui.local_mut(
-                        "rules-sort",
-                        || None::<Sort>,
-                        |s| *s = Some(Sort::descending(3)),
-                    );
+                    sort_mode = match sort_mode {
+                        1 => 2,
+                        2 => 0,
+                        _ => 1,
+                    };
+                    sort_changed = true;
                 }
-                if let Some(target) = app.client.rules.catch_all_target() {
-                    ui.text(format!("{} → {}", t(zh, "Final", "兜底"), target))
-                        .text_sm()
-                        .mono()
-                        .muted();
+                if sort_mode != 0
+                    && ui
+                        .button(t(zh, "Reset", "恢复原顺序"))
+                        .ghost()
+                        .small()
+                        .clicked()
+                {
+                    sort_mode = 0;
+                    sort_changed = true;
                 }
             });
         });
-
-    let narrow = narrow || ui.available_width() < 600.0;
-    if !app.client.rule_providers.is_empty() {
-        let providers = app.client.rule_providers.clone();
-        let title = format!(
-            "{} ({})",
-            t(zh, "Rule providers", "规则提供者"),
-            providers.len()
-        );
-        ui.accordion().children(|a| {
-            a.item(title).children(|ui| {
-                ui.column().w_fill().gap(4).children(|ui| {
-                    for p in &providers {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text(&p.name).text_sm().w_fill().truncate();
-                            ui.text(format!("{} ({})", p.rule_count, p.behavior))
-                                .text_sm()
-                                .mono()
-                                .muted();
-                            if ui
-                                .button(t(zh, "Refresh", "刷新"))
-                                .outline()
-                                .small()
-                                .clicked()
-                            {
-                                app.client.refresh_rule_provider(p.name.clone());
-                            }
-                        });
-                    }
-                });
-            });
-        });
+    if sort_changed {
+        ui.local_mut("rules-sort-mode", || 0, |v| *v = sort_mode);
+        apply_sort(&mut indices, sort_mode, app, hits);
     }
 
-    if narrow {
+    if !app.client.rule_providers.is_empty() {
+        providers_accordion(app, ui, zh);
+    }
+
+    if narrow || ui.available_width() < 600.0 {
+        let rules = &app.client.rules;
         ui.list(indices.len())
             .row_height(48)
             .h_fill()
@@ -200,7 +142,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .scrollbar_gutter()
             .show(|ui, i| {
                 let ri = indices[i];
-                let rule = &app.client.rules[ri];
+                let rule = &rules[ri];
                 let h = hits[ri];
                 ui.column()
                     .w_fill()
@@ -209,18 +151,16 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                     .justify_center()
                     .gap(3)
                     .children(|ui| {
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.text(if rule.payload.is_empty() {
-                                "—"
-                            } else {
-                                rule.payload.as_str()
-                            })
-                            .text_sm()
-                            .mono()
-                            .font_medium()
-                            .w_fill()
-                            .truncate();
-                        });
+                        ui.text(if rule.payload.is_empty() {
+                            "—"
+                        } else {
+                            rule.payload.as_str()
+                        })
+                        .text_sm()
+                        .mono()
+                        .font_medium()
+                        .w_fill()
+                        .truncate();
                         ui.text(format!(
                             "{}  →  {}   ·   {:.1}% ({})",
                             rule.rule_type,
@@ -236,19 +176,26 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         return;
     }
 
-    let col_type = t(zh, "Type", "类型");
-    let col_payload = t(zh, "Payload", "匹配内容");
-    let col_proxy = t(zh, "Target", "目标策略");
-    let col_hits = t(zh, "Hits", "命中率");
     let columns = [
-        TableColumn::new(col_type).w(136),
-        TableColumn::new(col_payload).w_fill(),
-        TableColumn::new(col_proxy).align(Align::End).w(170),
-        TableColumn::new(col_hits)
+        TableColumn::new(t(zh, "Type", "类型")).sortable().w(136),
+        TableColumn::new(t(zh, "Payload", "匹配内容"))
+            .sortable()
+            .w_fill(),
+        TableColumn::new(t(zh, "Target", "目标策略"))
+            .align(Align::End)
+            .w(170),
+        TableColumn::new(t(zh, "Hits", "命中率"))
             .sortable()
             .align(Align::End)
             .w(148),
     ];
+    let mut sort: Option<Sort> = match sort_mode {
+        1 => Some(Sort::descending(3)),
+        2 => Some(Sort::ascending(3)),
+        3 => Some(Sort::ascending(0)),
+        4 => Some(Sort::ascending(1)),
+        _ => None,
+    };
     let rules = &app.client.rules;
     let res = ui
         .table(&columns, indices.len())
@@ -271,13 +218,40 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 .text_sm();
         });
     if res.sort_changed() {
-        ui.local_mut("rules-sort", || None::<Sort>, |s| *s = sort);
-        ui.local_mut("rules-sort-hits-only", || false, |v| *v = sort_hits);
+        let new_mode = match sort {
+            Some(s) if s.column == 3 && matches!(s.direction, UiSortDir::Descending) => 1,
+            Some(s) if s.column == 3 => 2,
+            Some(s) if s.column == 0 && matches!(s.direction, UiSortDir::Ascending) => 3,
+            Some(s) if s.column == 0 => 5, // type desc -> keep simple config order
+            Some(s) if s.column == 1 => 4,
+            _ => 0,
+        };
+        let new_mode = if new_mode == 5 { 0 } else { new_mode };
+        ui.local_mut("rules-sort-mode", || 0, |v| *v = new_mode);
     }
 }
 
-fn compute_hits(app: &RclashApp, total_rules: usize) -> (u64, usize, Vec<usize>) {
-    let now_ms = app.client.started_at.elapsed().as_millis() as u64;
+fn apply_sort(indices: &mut Vec<usize>, mode: i32, app: &RclashApp, hits: &[usize]) {
+    match mode {
+        1 => indices.sort_by(|&a, &b| hits[b].cmp(&hits[a]).then(a.cmp(&b))),
+        2 => indices.sort_by(|&a, &b| hits[a].cmp(&hits[b]).then(a.cmp(&b))),
+        3 => indices.sort_by(|&a, &b| {
+            app.client.rules[a]
+                .rule_type
+                .cmp(&app.client.rules[b].rule_type)
+                .then(a.cmp(&b))
+        }),
+        4 => indices.sort_by(|&a, &b| {
+            app.client.rules[a]
+                .payload
+                .cmp(&app.client.rules[b].payload)
+                .then(a.cmp(&b))
+        }),
+        _ => {}
+    }
+}
+
+fn compute_hits(app: &RclashApp, total_rules: usize, now_ms: u64) -> (u64, usize, Vec<usize>) {
     let mut hits = vec![0usize; total_rules];
     let all_conns = app
         .client
@@ -308,4 +282,41 @@ fn compute_hits(app: &RclashApp, total_rules: usize) -> (u64, usize, Vec<usize>)
         }
     }
     (now_ms, attributed, hits)
+}
+
+fn providers_accordion(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let providers = app.client.rule_providers.clone();
+    let title = format!(
+        "{} ({})",
+        t(zh, "Rule providers", "规则提供者"),
+        providers.len()
+    );
+    ui.accordion().children(|a| {
+        a.item(title).children(|ui| {
+            ui.column().w_fill().gap(4).children(|ui| {
+                for p in &providers {
+                    ui.row()
+                        .w_fill()
+                        .gap(8)
+                        .flex_wrap()
+                        .items_center()
+                        .children(|ui| {
+                            ui.text(&p.name).text_sm().w_fill().truncate();
+                            ui.text(format!("{} ({})", p.rule_count, p.behavior))
+                                .text_sm()
+                                .mono()
+                                .muted();
+                            if ui
+                                .button(t(zh, "Refresh", "刷新"))
+                                .outline()
+                                .small()
+                                .clicked()
+                            {
+                                app.client.refresh_rule_provider(p.name.clone());
+                            }
+                        });
+                }
+            });
+        });
+    });
 }

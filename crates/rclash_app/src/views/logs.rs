@@ -1,6 +1,6 @@
 use super::t;
 use crate::app::RclashApp;
-use cpui::{IconName, Style, Ui};
+use cpui::{IconName, Ui};
 use rclash_core::models::LogLevel;
 
 fn level_label(level: LogLevel) -> &'static str {
@@ -32,14 +32,27 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             .clearable()
             .w_fill();
         let options = [
+            (LogLevel::Silent, t(zh, "Silent (off)", "Silent（静默）")),
             (LogLevel::Error, "Error"),
             (LogLevel::Warning, "Warning"),
             (LogLevel::Info, "Info"),
             (LogLevel::Debug, "Debug"),
         ];
-        let mut level = app.client.logs_level;
-        if ui.select(&mut level, &options).w(124).small().changed() {
-            app.client.logs_level = level;
+        ui.text(t(zh, "Output:", "输出级别:")).text_sm().muted();
+        let mut level = app.client.prefs.managed_log_level;
+        if ui
+            .select(&mut level, &options)
+            .w(165)
+            .small()
+            .aria_label("Core log level (synced with Settings)")
+            .tooltip(t(
+                zh,
+                "Controls core log output; synced with Settings",
+                "直接控制内核日志输出级别，与设置页双向同步",
+            ))
+            .changed()
+        {
+            app.client.set_core_log_level(level);
         }
         if app.client.logs_paused {
             if ui
@@ -102,6 +115,14 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             }
         });
 
+    if app.client.prefs.managed_log_level == LogLevel::Silent {
+        ui.alert(t(
+            zh,
+            "Silent mode is on: core log output is disabled and nothing is collected.",
+            "当前为 Silent（静默）模式：内核已停止输出日志，客户端也不收集任何日志。切换到 Info/Warning/Error 即可恢复。",
+        ));
+    }
+
     let count = indices.len();
     let logs = &app.client.logs;
     let theme = ui.theme();
@@ -135,8 +156,4 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
                 ui.text(&entry.payload).text_sm().mono().w_fill().truncate();
             });
     });
-    if count == 0 {
-        // overlay empty message subtly below list top using a compact hint bar? Keep list clean.
-        ui.container(Style::default().h(0)).children(|_| {});
-    }
 }
