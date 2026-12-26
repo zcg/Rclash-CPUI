@@ -9,12 +9,11 @@ use std::sync::Arc;
 fn col_for(c: usize) -> ConnectionSortColumn {
     match c {
         0 => ConnectionSortColumn::Host,
-        1 => ConnectionSortColumn::Network,
-        2 => ConnectionSortColumn::Chain,
-        3 => ConnectionSortColumn::Rule,
-        4 => ConnectionSortColumn::Download,
-        5 => ConnectionSortColumn::Upload,
-        6 => ConnectionSortColumn::DownloadSpeed,
+        1 => ConnectionSortColumn::Process,
+        2 => ConnectionSortColumn::Rule,
+        3 => ConnectionSortColumn::Download,
+        4 => ConnectionSortColumn::Upload,
+        5 => ConnectionSortColumn::DownloadSpeed,
         _ => ConnectionSortColumn::UploadSpeed,
     }
 }
@@ -72,8 +71,8 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             }
         });
 
-    let mut sort: Option<Sort> = ui.local("conn-table-sort-v2", || Some(Sort::descending(6)));
-    let active_col = sort.map_or(6, |s| s.column);
+    let mut sort: Option<Sort> = ui.local("conn-table-sort-v2", || Some(Sort::descending(5)));
+    let active_col = sort.map_or(5, |s| s.column);
     let dir = match sort.map_or(UiSortDir::Descending, |s| s.direction) {
         UiSortDir::Ascending => SortDirection::Ascending,
         UiSortDir::Descending => SortDirection::Descending,
@@ -158,7 +157,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         if res.sort_changed() {
             ui.local_mut(
                 "conn-table-sort-v2",
-                || Some(Sort::descending(6)),
+                || Some(Sort::descending(5)),
                 |s| *s = sort,
             );
             if let Some(s) = sort {

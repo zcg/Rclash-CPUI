@@ -309,6 +309,12 @@ fn compare_connection_rows(
                 .bytes()
                 .map(|c| c.to_ascii_lowercase())
                 .cmp(b.display_host().bytes().map(|c| c.to_ascii_lowercase())),
+            ConnectionSortColumn::Process => a
+                .record
+                .metadata
+                .process
+                .to_ascii_lowercase()
+                .cmp(&b.record.metadata.process.to_ascii_lowercase()),
             ConnectionSortColumn::Network => {
                 a.record.metadata.network.cmp(&b.record.metadata.network)
             }

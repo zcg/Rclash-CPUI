@@ -710,6 +710,7 @@ pub enum ConnectionStatusFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConnectionSortColumn {
     Host,
+    Process,
     Network,
     Chain,
     Rule,
