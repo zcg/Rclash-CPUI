@@ -1,4 +1,7 @@
-use super::{block, divider, dot, format_bytes, format_rate, health_color, status_label, t};
+use super::{
+    block, divider, dot, format_bytes, format_rate, global_now, health_color, is_builtin_outbound,
+    status_label, t,
+};
 use crate::app::RclashApp;
 use crate::client::{Health, ServiceProbeStatus};
 use crate::theme::{chart_colors, delay_color};
@@ -452,6 +455,25 @@ fn rate_stat(ui: &mut Ui<'_>, zh: bool, down: bool, bps: u64, total: u64, color:
 
 fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
     ui.column().w_fill().gap(14).children(|ui| {
+        match app.client.config.mode {
+            RoutingMode::Direct => {
+                divider(ui);
+                ui.text(t(zh, "Nodes", "节点选择")).font_medium();
+                ui.text(t(
+                    zh,
+                    "Direct mode: all traffic connects directly; no proxy node or strategy group is used.",
+                    "直连模式：所有流量直接连接，不经过代理节点或策略组。",
+                ))
+                .text_sm()
+                .muted();
+                return;
+            }
+            RoutingMode::Global => {
+                quick_global_nodes(app, ui, zh);
+                return;
+            }
+            RoutingMode::Rule => {}
+        }
         let groups: Vec<ProxyGroup> = app
             .client
             .proxies
@@ -633,6 +655,96 @@ fn home_node_cell(app: &mut RclashApp, ui: &mut Ui<'_>, group: &ProxyGroup, name
         });
     if resp.clicked() {
         app.client.select_proxy(group.name.clone(), name.to_owned());
+        if group.name == "GLOBAL" {
+            app.client.notice = Some(format!("{}: {}", t(_zh, "Global node", "全局节点"), name));
+        }
+    }
+}
+
+fn quick_global_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    divider(ui);
+    ui.row()
+        .w_fill()
+        .gap(10)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            ui.text(t(zh, "Global node", "全局出口")).font_medium();
+            ui.text(t(
+                zh,
+                "Global mode bypasses all strategy groups",
+                "全局模式：跳过所有策略组，直接使用所选节点",
+            ))
+            .text_sm()
+            .muted();
+            ui.spacer();
+            if ui
+                .button(t(zh, "All", "全部"))
+                .icon_end(IconName::ChevronRight)
+                .ghost()
+                .small()
+                .clicked()
+            {
+                app.client.page = rclash_core::navigation::NavPage::Proxies;
+            }
+        });
+    let now = global_now(app);
+    let group_names: Vec<&str> = app
+        .client
+        .proxies
+        .groups
+        .iter()
+        .map(|g| g.name.as_str())
+        .collect();
+    let mut names: Vec<String> = app
+        .client
+        .proxies
+        .nodes
+        .keys()
+        .filter(|n| !is_builtin_outbound(n) && !group_names.contains(&n.as_str()))
+        .cloned()
+        .collect();
+    names.sort();
+    if matches!(
+        app.client.prefs.proxy_sort_mode,
+        rclash_core::config::ProxySortMode::DelayAsc
+    ) {
+        names.sort_by_key(|name| {
+            app.client
+                .delays
+                .get(name)
+                .copied()
+                .flatten()
+                .or_else(|| app.client.proxies.nodes.get(name).and_then(|n| n.delay))
+                .unwrap_or(u32::MAX)
+        });
+    }
+    names.truncate(8);
+    if names.is_empty() {
+        ui.text(t(zh, "No nodes", "暂无节点")).text_sm().muted();
+        return;
+    }
+    let synthetic = ProxyGroup {
+        name: "GLOBAL".to_owned(),
+        group_type: "Selector".to_owned(),
+        now,
+        all: names.clone(),
+        hidden: false,
+        icon: String::new(),
+        delay: None,
+    };
+    let avail = ui.available_width();
+    let columns = (((avail + 12.0) / 215.0).floor() as usize).clamp(1, 4);
+    for chunk in names.chunks(columns) {
+        ui.row().w_fill().gap(10).children(|ui| {
+            for name in chunk {
+                home_node_cell(app, ui, &synthetic, name, zh);
+            }
+            for _ in chunk.len()..columns {
+                ui.container(Style::default().w_fill().h(40))
+                    .children(|_| {});
+            }
+        });
     }
 }
 

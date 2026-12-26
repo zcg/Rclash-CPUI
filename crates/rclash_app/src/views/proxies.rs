@@ -1,4 +1,4 @@
-use super::t;
+use super::{global_now, is_builtin_outbound, t};
 use crate::app::RclashApp;
 use crate::theme::delay_color;
 use cpui::{IconName, Style, Ui};
@@ -9,6 +9,11 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     if app.client.backend.is_none() && app.client.proxies.groups.is_empty() {
         empty_proxies(app, ui, zh);
+        return;
+    }
+
+    if app.client.config.mode == RoutingMode::Direct {
+        direct_mode_notice(app, ui, zh);
         return;
     }
 
@@ -93,6 +98,15 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         }
     });
 
+    if app.client.config.mode == RoutingMode::Global {
+        render_all_nodes(app, ui, zh);
+        let providers = real_providers(app);
+        if !providers.is_empty() {
+            provider_section(app, ui, zh, &providers);
+        }
+        return;
+    }
+
     let groups: Vec<ProxyGroup> = app
         .client
         .proxies
@@ -101,20 +115,15 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         .filter(|g| !g.hidden)
         .cloned()
         .collect();
-    let all_nodes_count = all_proxy_nodes(app).len();
-    if groups.is_empty() && all_nodes_count == 0 {
+    if groups.is_empty() {
         ui.empty(t(zh, "No proxy groups", "暂无代理分组"));
         return;
     }
-    if app.client.proxies_group.as_deref() != Some(ALL_NODES_TAB)
-        && !groups
-            .iter()
-            .any(|g| Some(&g.name) == app.client.proxies_group.as_ref())
+    if !groups
+        .iter()
+        .any(|g| Some(&g.name) == app.client.proxies_group.as_ref())
     {
-        app.client.proxies_group = groups
-            .first()
-            .map(|g| g.name.clone())
-            .or_else(|| Some(ALL_NODES_TAB.to_owned()));
+        app.client.proxies_group = groups.first().map(|g| g.name.clone());
     }
 
     // Group selector strip (hairline-bordered chips in a horizontal scroll strip)
@@ -122,46 +131,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let chip_theme = ui.theme();
     ui.scroll().flex_row().w_fill().children(|ui| {
         ui.row().gap(6).py(2).children(|ui| {
-            {
-                let selected = current == ALL_NODES_TAB;
-                let bg = if selected {
-                    chip_theme.accent.alpha(0.15)
-                } else {
-                    chip_theme.surface
-                };
-                let fg = if selected {
-                    chip_theme.accent
-                } else {
-                    chip_theme.foreground
-                };
-                let border = if selected {
-                    chip_theme.accent.alpha(0.45)
-                } else {
-                    chip_theme.border
-                };
-                let hover = if selected {
-                    chip_theme.accent.alpha(0.2)
-                } else {
-                    chip_theme.muted
-                };
-                let label = format!("{} · {}", t(zh, "All nodes", "全部节点"), all_nodes_count);
-                let ((), resp) = ui
-                    .row()
-                    .h(28)
-                    .px(10)
-                    .items_center()
-                    .gap(6)
-                    .rounded(chip_theme.radius)
-                    .bg(bg)
-                    .border(1, border)
-                    .hover(move |s| s.bg(hover))
-                    .children_with_response(|ui| {
-                        ui.text(label).text_sm().font_medium().text_color(fg);
-                    });
-                if resp.clicked() {
-                    app.client.proxies_group = Some(ALL_NODES_TAB.to_owned());
-                }
-            }
             for group in &groups {
                 let selected = group.name == current;
                 let bg = if selected {
@@ -208,15 +177,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             }
         });
     });
-
-    if app.client.proxies_group.as_deref() == Some(ALL_NODES_TAB) {
-        render_all_nodes(app, ui, zh);
-        let providers = real_providers(app);
-        if !providers.is_empty() {
-            provider_section(app, ui, zh, &providers);
-        }
-        return;
-    }
 
     let Some(group) = groups
         .iter()
@@ -307,15 +267,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     }
 }
 
-const ALL_NODES_TAB: &str = "__all_nodes__";
-
-fn is_builtin_outbound(name: &str) -> bool {
-    matches!(
-        name,
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
-    )
-}
-
 /// Real proxy-providers from the profile; the synthetic `default` entry that Concord/Mihomo
 /// bundles (inline nodes plus every strategy group) is not a subscription and is skipped.
 fn real_providers(app: &RclashApp) -> Vec<ProxyProvider> {
@@ -360,31 +311,8 @@ fn all_proxy_nodes(app: &RclashApp) -> Vec<NodeEntry> {
     entries
 }
 
-fn global_now(app: &RclashApp) -> String {
-    app.client
-        .proxies
-        .groups
-        .iter()
-        .find(|g| g.name == "GLOBAL")
-        .map(|g| g.now.clone())
-        .unwrap_or_default()
-}
-
-fn global_pick_notice(app: &RclashApp, zh: bool, node: &str) -> String {
-    if app.client.config.mode == RoutingMode::Global {
-        format!("{}: {}", t(zh, "Global node", "全局节点"), node)
-    } else {
-        format!(
-            "{}: {} · {}",
-            t(zh, "Global node", "全局节点"),
-            node,
-            t(
-                zh,
-                "switch to Global mode to take effect",
-                "切换到「全局」模式后生效"
-            )
-        )
-    }
+fn global_pick_notice(zh: bool, node: &str) -> String {
+    format!("{}: {}", t(zh, "Global node", "全局节点"), node)
 }
 
 fn render_all_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
@@ -401,7 +329,6 @@ fn render_all_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         ProxySortMode::Default => {}
     }
 
-    let is_global = app.client.config.mode == RoutingMode::Global;
     ui.row()
         .w_fill()
         .gap(10)
@@ -425,21 +352,15 @@ fn render_all_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             .mono()
             .muted();
             ui.spacer();
-            if is_global {
-                ui.badge(t(zh, "Global mode", "全局模式")).success();
-            } else if ui
-                .button(t(zh, "Switch to Global mode", "切换到全局模式"))
-                .outline()
-                .small()
-                .clicked()
-            {
-                app.client.set_routing_mode(RoutingMode::Global);
-            }
+            ui.badge(t(zh, "Global mode", "全局模式")).success();
         });
-    ui.text(t(zh,
-        "Picking a node here sets GLOBAL: in Global mode traffic skips every strategy group and uses it directly; in Rule mode the groups above still decide.",
-        "在这里点选节点即设置 GLOBAL：全局模式下流量会跳过上方所有策略组直接使用它；规则模式下仍由各策略组决定线路。"))
-        .text_sm().muted();
+    ui.text(t(
+        zh,
+        "Picking a node here sets the GLOBAL target: traffic skips every strategy group and uses it directly.",
+        "点选节点即设为 GLOBAL 全局出口：流量会跳过所有策略组，直接使用该节点。",
+    ))
+    .text_sm()
+    .muted();
 
     if nodes.is_empty() {
         ui.column().w_fill().fill().center().children(|ui| {
@@ -461,6 +382,40 @@ fn render_all_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
     } else {
         render_grid_mode(app, ui, zh, &synthetic, &nodes);
     }
+}
+
+fn direct_mode_notice(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let enabled = app.client.session_can_change_mode();
+    ui.column().w_fill().fill().center().gap(10).children(|ui| {
+        ui.text(t(zh, "Direct mode", "直连模式")).font_semibold();
+        ui.text(t(
+            zh,
+            "All traffic connects directly; no proxy node or strategy group is used.",
+            "当前所有流量直接连接，不经过任何代理节点或策略组。",
+        ))
+        .text_sm()
+        .muted();
+        ui.row().gap(8).children(|ui| {
+            if ui
+                .button(t(zh, "Switch to Rule mode", "切换到规则模式"))
+                .outline()
+                .small()
+                .disabled(!enabled)
+                .clicked()
+            {
+                app.client.set_routing_mode(RoutingMode::Rule);
+            }
+            if ui
+                .button(t(zh, "Switch to Global mode", "切换到全局模式"))
+                .outline()
+                .small()
+                .disabled(!enabled)
+                .clicked()
+            {
+                app.client.set_routing_mode(RoutingMode::Global);
+            }
+        });
+    });
 }
 
 struct NodeEntry {
@@ -586,7 +541,7 @@ fn render_grid_mode(
                             app.client
                                 .select_proxy(group_name.clone(), node.name.clone());
                             if group_name == "GLOBAL" {
-                                app.client.notice = Some(global_pick_notice(app, zh, &node.name));
+                                app.client.notice = Some(global_pick_notice(zh, &node.name));
                             }
                         }
                         let testing = app.client.testing_nodes.contains(&node.name);
@@ -710,7 +665,7 @@ fn render_list_mode(
                         app.client
                             .select_proxy(group_name.clone(), node.name.clone());
                         if group_name == "GLOBAL" {
-                            app.client.notice = Some(global_pick_notice(app, zh, &node.name));
+                            app.client.notice = Some(global_pick_notice(zh, &node.name));
                         }
                     }
                     let testing = app.client.testing_nodes.contains(&node.name);

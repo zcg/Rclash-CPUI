@@ -17,6 +17,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     appearance(app, ui, zh);
     runtime(app, ui, zh);
+    capabilities_section(app, ui, zh);
     subscriptions(app, ui, zh);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -378,6 +379,105 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                     }
                 });
         }
+    });
+}
+
+fn capabilities_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    use rclash_core::capabilities::BackendCapabilities;
+    let caps = app.client.capabilities;
+    let hint = if caps.is_managed {
+        app.client.prefs.core_engine.display_name()
+    } else {
+        ""
+    };
+    let vstr = app
+        .client
+        .version
+        .as_ref()
+        .map(|v| v.version.as_str())
+        .unwrap_or("");
+    let kind = BackendCapabilities::detect_engine_kind(hint, vstr);
+    let engine = match kind {
+        "concord" => "Concord",
+        "mihomo" => "Mihomo",
+        "meow" => "Meow",
+        "clash-rs" => "clash-rs",
+        _ => t(zh, "Unknown", "未识别"),
+    };
+    let rows = [
+        (
+            t(zh, "Rule disable / enable", "单条规则启用 / 禁用"),
+            caps.can_disable_rules,
+        ),
+        (
+            t(zh, "DNS / fake-ip cache flush", "DNS / fake-ip 缓存清理"),
+            caps.can_flush_caches,
+        ),
+        (
+            t(zh, "DNS query diagnostics", "DNS 查询诊断"),
+            caps.can_query_dns,
+        ),
+        (
+            t(
+                zh,
+                "Connection diagnostics (failure / timing)",
+                "连接诊断（失败原因 / 阶段耗时）",
+            ),
+            caps.can_inspect_connections,
+        ),
+        (
+            t(zh, "Provider healthcheck", "提供者健康检查"),
+            caps.can_healthcheck_providers,
+        ),
+        (
+            t(
+                zh,
+                "Runtime config patch (mode / TUN)",
+                "运行时配置热更新（模式 / TUN）",
+            ),
+            caps.allow_runtime_config_patch,
+        ),
+        (
+            t(zh, "System proxy control", "系统代理控制"),
+            caps.can_control_sysproxy,
+        ),
+        (
+            t(zh, "TUN control", "TUN 虚拟网卡控制"),
+            caps.can_control_tun,
+        ),
+    ];
+    block(ui, t(zh, "Core capabilities", "内核能力"), "", |ui| {
+        ui.text(format!(
+            "{}: {} · {}",
+            t(zh, "Detected engine", "已识别内核"),
+            engine,
+            if vstr.is_empty() {
+                t(zh, "not running", "未运行")
+            } else {
+                vstr
+            }
+        ))
+        .text_sm()
+        .mono()
+        .muted();
+        ui.description_list().children(|list| {
+            for (name, on) in rows {
+                list.item(name).children(|ui| {
+                    if on {
+                        ui.badge(t(zh, "Enabled", "已启用")).success();
+                    } else {
+                        ui.badge(t(zh, "Unsupported", "当前内核不支持"));
+                    }
+                });
+            }
+        });
+        ui.text(t(
+            zh,
+            "Capabilities are enabled from the detected engine and disabled automatically when the core rejects an API; unsupported actions are hidden instead of erroring.",
+            "能力按识别到的内核自动点亮；内核拒绝某接口时自动熔断禁用，界面上直接隐藏不支持的操作，不会报错弹窗。",
+        ))
+        .text_sm()
+        .muted();
     });
 }
 

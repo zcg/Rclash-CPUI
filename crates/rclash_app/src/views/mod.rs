@@ -22,6 +22,25 @@ pub fn t<'a>(zh: bool, en: &'a str, zh_s: &'a str) -> &'a str {
     }
 }
 
+/// Built-in outbounds and synthetic names that are never selectable proxy nodes.
+pub fn is_builtin_outbound(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    )
+}
+
+/// Current target of the kernel's GLOBAL selector (empty when unknown).
+pub fn global_now(app: &RclashApp) -> String {
+    app.client
+        .proxies
+        .groups
+        .iter()
+        .find(|g| g.name == "GLOBAL")
+        .map(|g| g.now.clone())
+        .unwrap_or_default()
+}
+
 /// Official Gallery `block`: hairline + medium title + optional mono/muted note.
 pub fn block_header(ui: &mut Ui<'_>, title: &str, note: &str) {
     let border = ui.theme().border;
