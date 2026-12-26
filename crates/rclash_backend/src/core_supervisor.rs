@@ -1192,6 +1192,12 @@ impl CoreSupervisor {
                 .run_args(&config.paths.runtime_dir(), &config.runtime_config_path),
         )
         .env("CLASH_RS_COMPATIBILITY_MODE", "1")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
