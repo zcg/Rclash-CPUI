@@ -20,19 +20,9 @@ fn col_for(c: usize) -> ConnectionSortColumn {
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
-    let mut status = app.client.conn_status;
-    let mut index = match status {
-        ConnectionStatusFilter::Active => 0usize,
-        ConnectionStatusFilter::Closed => 1,
-        ConnectionStatusFilter::All => 2,
-    };
-
-    ui.row()
-        .w_fill()
-        .gap(8)
-        .flex_wrap()
-        .items_center()
-        .children(|ui| {
+    let narrow_tb = ui.available_width() < 640.0;
+    if narrow_tb {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text_input(&mut app.client.conn_search)
                 .placeholder(t(
                     zh,
@@ -42,34 +32,27 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 .icon(IconName::Search)
                 .clearable()
                 .w_fill();
-            let before = index;
-            ui.segmented(&mut index)
-                .small()
-                .aria_label("Status")
-                .children(|g| {
-                    g.item(0usize, t(zh, "Active", "活动"));
-                    g.item(1usize, t(zh, "Closed", "已关闭"));
-                    g.item(2usize, t(zh, "All", "全部"));
-                });
-            if index != before {
-                status = match index {
-                    0 => ConnectionStatusFilter::Active,
-                    1 => ConnectionStatusFilter::Closed,
-                    _ => ConnectionStatusFilter::All,
-                };
-                app.client.conn_status = status;
-                app.client.conn_selected = None;
-            }
-            if ui
-                .button(t(zh, "Close all", "全部关闭"))
-                .outline()
-                .small()
-                .disabled(app.client.connections.active_count() == 0)
-                .clicked()
-            {
-                app.client.close_all_connections();
-            }
+            close_all_button(app, ui, zh);
         });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            status_segmented(app, ui, zh);
+        });
+    } else {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.client.conn_search)
+                .placeholder(t(
+                    zh,
+                    "Filter host, rule, process or chain…",
+                    "搜索主机、规则、进程或链路…",
+                ))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            status_segmented(app, ui, zh);
+            close_all_button(app, ui, zh);
+        });
+    }
+    let status = app.client.conn_status;
 
     let mut sort: Option<Sort> = ui.local("conn-table-sort-v2", || Some(Sort::descending(5)));
     let active_col = sort.map_or(5, |s| s.column);
@@ -173,6 +156,8 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
 
     ui.row()
         .w_fill()
+        .gap(8)
+        .flex_wrap()
         .items_center()
         .justify_between()
         .children(|ui| {
@@ -214,41 +199,46 @@ fn detail_panel(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
     };
     divider(ui);
     ui.column().w_fill().gap(8).py(2).children(|ui| {
-        ui.row().w_fill().gap(8).items_center().children(|ui| {
-            let m = &row.record.metadata;
-            let host = if m.host.is_empty() {
-                m.destination_ip.to_string()
-            } else {
-                m.host.to_string()
-            };
-            ui.text(host).font_semibold().w_fill().truncate();
-            if row.active {
-                ui.badge(t(zh, "Active", "活动")).success();
-            } else {
-                ui.badge(t(zh, "Closed", "已关闭"));
-            }
-            if row.active
-                && ui
-                    .button(t(zh, "Close connection", "关闭此连接"))
-                    .icon(IconName::Close)
-                    .outline()
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                let m = &row.record.metadata;
+                let host = if m.host.is_empty() {
+                    m.destination_ip.to_string()
+                } else {
+                    m.host.to_string()
+                };
+                ui.text(host).font_semibold().w_fill().truncate();
+                if row.active {
+                    ui.badge(t(zh, "Active", "活动")).success();
+                } else {
+                    ui.badge(t(zh, "Closed", "已关闭"));
+                }
+                if row.active
+                    && ui
+                        .button(t(zh, "Close connection", "关闭此连接"))
+                        .icon(IconName::Close)
+                        .outline()
+                        .small()
+                        .clicked()
+                {
+                    app.client.close_connection(row.record.id.clone());
+                }
+                if ui
+                    .button("")
+                    .icon(IconName::ChevronDown)
+                    .icon_only()
                     .small()
+                    .ghost()
+                    .tooltip(t(zh, "Dismiss", "收起详情"))
                     .clicked()
-            {
-                app.client.close_connection(row.record.id.clone());
-            }
-            if ui
-                .button("")
-                .icon(IconName::ChevronDown)
-                .icon_only()
-                .small()
-                .ghost()
-                .tooltip(t(zh, "Dismiss", "收起详情"))
-                .clicked()
-            {
-                app.client.conn_selected = None;
-            }
-        });
+                {
+                    app.client.conn_selected = None;
+                }
+            });
 
         let m = &row.record.metadata;
         let chains = row.record.chains.join(" → ");
@@ -322,6 +312,43 @@ fn detail_panel(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
                 .text(format!("{} / {}", m.network, m.conn_type));
         });
     });
+}
+
+fn status_segmented(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let mut index = match app.client.conn_status {
+        ConnectionStatusFilter::Active => 0usize,
+        ConnectionStatusFilter::Closed => 1,
+        ConnectionStatusFilter::All => 2,
+    };
+    let before = index;
+    ui.segmented(&mut index)
+        .small()
+        .aria_label("Status")
+        .children(|g| {
+            g.item(0usize, t(zh, "Active", "活动"));
+            g.item(1usize, t(zh, "Closed", "已关闭"));
+            g.item(2usize, t(zh, "All", "全部"));
+        });
+    if index != before {
+        app.client.conn_status = match index {
+            0 => ConnectionStatusFilter::Active,
+            1 => ConnectionStatusFilter::Closed,
+            _ => ConnectionStatusFilter::All,
+        };
+        app.client.conn_selected = None;
+    }
+}
+
+fn close_all_button(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    if ui
+        .button(t(zh, "Close all", "全部关闭"))
+        .outline()
+        .small()
+        .disabled(app.client.connections.active_count() == 0)
+        .clicked()
+    {
+        app.client.close_all_connections();
+    }
 }
 
 fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<ConnectionRow>]) {

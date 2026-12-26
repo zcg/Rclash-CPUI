@@ -17,86 +17,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         return;
     }
 
-    // Fixed toolbar (never scrolls away)
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text_input(&mut app.client.proxies_search)
-            .placeholder(t(zh, "Filter nodes…", "搜索节点…"))
-            .icon(IconName::Search)
-            .clearable()
-            .w_fill();
-        let mut sort_index = match app.client.prefs.proxy_sort_mode {
-            ProxySortMode::Default => 0usize,
-            ProxySortMode::DelayAsc => 1,
-            ProxySortMode::NameAsc => 2,
-        };
-        let before_sort = sort_index;
-        ui.row().w(220).children(|ui| {
-            ui.segmented(&mut sort_index)
-                .small()
-                .w_fill()
-                .aria_label("Sort")
-                .children(|g| {
-                    g.item(0usize, t(zh, "Default", "默认"));
-                    g.item(1usize, t(zh, "Delay", "延迟"));
-                    g.item(2usize, t(zh, "Name", "名称"));
-                });
-        });
-        if sort_index != before_sort {
-            app.client.prefs.proxy_sort_mode = match sort_index {
-                1 => ProxySortMode::DelayAsc,
-                2 => ProxySortMode::NameAsc,
-                _ => ProxySortMode::Default,
-            };
-            app.client.save_prefs();
-        }
-
-        let before_hide = app.client.prefs.hide_unavailable_proxies;
-        ui.switch(
-            &mut app.client.prefs.hide_unavailable_proxies,
-            t(zh, "Available only", "仅可用"),
-        );
-        if app.client.prefs.hide_unavailable_proxies != before_hide {
-            app.client.save_prefs();
-        }
-
-        let mut view = match app.client.prefs.proxy_view_mode {
-            ProxyViewMode::Grid => 0usize,
-            ProxyViewMode::List => 1usize,
-        };
-        let vc = ui
-            .segmented(&mut view)
-            .small()
-            .aria_label("View")
-            .children(|g| {
-                g.item(0usize, "")
-                    .icon(IconName::Modules)
-                    .icon_only()
-                    .tooltip(t(zh, "Grid view", "网格视图"));
-                g.item(1usize, "")
-                    .icon(IconName::List)
-                    .icon_only()
-                    .tooltip(t(zh, "List view", "列表视图"));
-            });
-        if vc {
-            app.client.prefs.proxy_view_mode = if view == 1 {
-                ProxyViewMode::List
-            } else {
-                ProxyViewMode::Grid
-            };
-            app.client.save_prefs();
-        }
-        if ui
-            .button("")
-            .icon(IconName::Refresh)
-            .icon_only()
-            .outline()
-            .small()
-            .tooltip(t(zh, "Refresh", "刷新"))
-            .clicked()
-        {
-            app.client.refresh();
-        }
-    });
+    toolbar(app, ui, zh);
 
     if app.client.config.mode == RoutingMode::Global {
         render_all_nodes(app, ui, zh);
@@ -187,29 +108,34 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     };
 
     // Group summary bar
-    ui.row().w_fill().gap(10).items_center().children(|ui| {
-        ui.text(&group.name).font_semibold();
-        ui.text(format!("{} · {}", group.group_type, group.now))
-            .text_sm()
-            .muted()
-            .truncate();
-        ui.spacer();
-        ui.text(format!("{}", group.all.len()))
-            .text_sm()
-            .mono()
-            .muted();
-        let testing = app.client.testing_groups.contains(&group.name);
-        if ui
-            .button(t(zh, "Test group", "测速分组"))
-            .icon(IconName::Zap)
-            .outline()
-            .small()
-            .loading(testing)
-            .clicked()
-        {
-            app.client.test_group_delay(group.name.clone());
-        }
-    });
+    ui.row()
+        .w_fill()
+        .gap(10)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            ui.text(&group.name).font_semibold();
+            ui.text(format!("{} · {}", group.group_type, group.now))
+                .text_sm()
+                .muted()
+                .truncate();
+            ui.spacer();
+            ui.text(format!("{}", group.all.len()))
+                .text_sm()
+                .mono()
+                .muted();
+            let testing = app.client.testing_groups.contains(&group.name);
+            if ui
+                .button(t(zh, "Test group", "测速分组"))
+                .icon(IconName::Zap)
+                .outline()
+                .small()
+                .loading(testing)
+                .clicked()
+            {
+                app.client.test_group_delay(group.name.clone());
+            }
+        });
 
     // Node list virtualized so thousands of proxies cost only visible rows.
     let query = app.client.proxies_search.trim().to_lowercase();
@@ -423,6 +349,123 @@ struct NodeEntry {
     kind: String,
     alive: bool,
     delay: Option<u32>,
+}
+
+fn toolbar(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let narrow = ui.available_width() < 640.0;
+    if narrow {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.client.proxies_search)
+                .placeholder(t(zh, "Filter nodes…", "搜索节点…"))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            refresh_button(app, ui, zh);
+        });
+        ui.row().w_fill().children(|ui| {
+            sort_segmented(app, ui, zh, true);
+        });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            hide_switch(app, ui, zh);
+            ui.spacer();
+            view_segmented(app, ui, zh);
+        });
+    } else {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.client.proxies_search)
+                .placeholder(t(zh, "Filter nodes…", "搜索节点…"))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            sort_segmented(app, ui, zh, false);
+            hide_switch(app, ui, zh);
+            view_segmented(app, ui, zh);
+            refresh_button(app, ui, zh);
+        });
+    }
+}
+
+fn sort_segmented(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, fill: bool) {
+    let mut sort_index = match app.client.prefs.proxy_sort_mode {
+        ProxySortMode::Default => 0usize,
+        ProxySortMode::DelayAsc => 1,
+        ProxySortMode::NameAsc => 2,
+    };
+    let before_sort = sort_index;
+    let w = if fill { ui.available_width() } else { 220.0 };
+    ui.row().w(w).children(|ui| {
+        ui.segmented(&mut sort_index)
+            .small()
+            .w_fill()
+            .aria_label("Sort")
+            .children(|g| {
+                g.item(0usize, t(zh, "Default", "默认"));
+                g.item(1usize, t(zh, "Delay", "延迟"));
+                g.item(2usize, t(zh, "Name", "名称"));
+            });
+    });
+    if sort_index != before_sort {
+        app.client.prefs.proxy_sort_mode = match sort_index {
+            1 => ProxySortMode::DelayAsc,
+            2 => ProxySortMode::NameAsc,
+            _ => ProxySortMode::Default,
+        };
+        app.client.save_prefs();
+    }
+}
+
+fn hide_switch(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let before_hide = app.client.prefs.hide_unavailable_proxies;
+    ui.switch(
+        &mut app.client.prefs.hide_unavailable_proxies,
+        t(zh, "Available only", "仅可用"),
+    );
+    if app.client.prefs.hide_unavailable_proxies != before_hide {
+        app.client.save_prefs();
+    }
+}
+
+fn view_segmented(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let mut view = match app.client.prefs.proxy_view_mode {
+        ProxyViewMode::Grid => 0usize,
+        ProxyViewMode::List => 1usize,
+    };
+    let vc = ui
+        .segmented(&mut view)
+        .small()
+        .aria_label("View")
+        .children(|g| {
+            g.item(0usize, "")
+                .icon(IconName::Modules)
+                .icon_only()
+                .tooltip(t(zh, "Grid view", "网格视图"));
+            g.item(1usize, "")
+                .icon(IconName::List)
+                .icon_only()
+                .tooltip(t(zh, "List view", "列表视图"));
+        });
+    if vc {
+        app.client.prefs.proxy_view_mode = if view == 1 {
+            ProxyViewMode::List
+        } else {
+            ProxyViewMode::Grid
+        };
+        app.client.save_prefs();
+    }
+}
+
+fn refresh_button(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    if ui
+        .button("")
+        .icon(IconName::Refresh)
+        .icon_only()
+        .outline()
+        .small()
+        .tooltip(t(zh, "Refresh", "刷新"))
+        .clicked()
+    {
+        app.client.refresh();
+    }
 }
 
 fn empty_proxies(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
@@ -709,14 +752,77 @@ fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &
                 .mono()
                 .muted();
         });
-    let height = (providers.len() as f32 * 36.0).min(144.0);
+    let narrow = ui.available_width() < 640.0;
+    let row_h = if narrow { 56.0 } else { 36.0 };
+    let height = (providers.len() as f32 * row_h).min(if narrow { 168.0 } else { 144.0 });
     ui.list(providers.len())
-        .row_height(36)
+        .row_height(row_h)
         .h(height)
         .bordered()
         .rounded_md()
         .show(|ui, i| {
             let p = &providers[i];
+            if narrow {
+                ui.row()
+                    .w_fill()
+                    .h_fill()
+                    .px(10)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text(&p.name).font_medium().truncate();
+                            let mut bits: Vec<String> = vec![
+                                p.vehicle_type.clone(),
+                                format!("{} {}", p.proxy_count, t(zh, "nodes", "节点")),
+                            ];
+                            if let Some(info) = &p.subscription_info {
+                                let used = info.upload.saturating_add(info.download);
+                                if info.total > 0 {
+                                    bits.push(format!(
+                                        "{}/{}",
+                                        super::format_bytes(used),
+                                        super::format_bytes(info.total)
+                                    ));
+                                }
+                                if let Some(exp) = info.expire.filter(|&e| e > 0) {
+                                    bits.push(format!(
+                                        "{} {}",
+                                        t(zh, "expires", "到期"),
+                                        super::format_unix_date(exp)
+                                    ));
+                                }
+                            }
+                            ui.text(bits.join(" · ")).text_sm().muted().truncate();
+                        });
+                        if can_health {
+                            let pname = p.name.clone();
+                            if ui
+                                .button("")
+                                .icon(IconName::Zap)
+                                .icon_only()
+                                .small()
+                                .outline()
+                                .tooltip(t(zh, "Healthcheck", "健康检查"))
+                                .clicked()
+                            {
+                                app.client.healthcheck_provider(pname);
+                            }
+                        }
+                        if ui
+                            .button("")
+                            .icon(IconName::Refresh)
+                            .icon_only()
+                            .small()
+                            .outline()
+                            .tooltip(t(zh, "Refresh", "刷新"))
+                            .clicked()
+                        {
+                            app.client.refresh_proxy_provider(p.name.clone());
+                        }
+                    });
+                return;
+            }
             ui.row()
                 .w_fill()
                 .h_fill()

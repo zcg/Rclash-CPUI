@@ -1,6 +1,6 @@
 use super::{
-    block, divider, dot, format_bytes, format_rate, global_now, health_color, is_builtin_outbound,
-    status_label, t,
+    block, divider, dot, expiry_text, format_bytes, format_rate, global_now, health_color,
+    is_builtin_outbound, profile_userinfo, status_label, t, tone_color, traffic_text, unix_now,
 };
 use crate::app::RclashApp;
 use crate::client::{Health, ServiceProbeStatus};
@@ -192,6 +192,32 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 .text_sm()
                 .mono()
                 .muted();
+                if let Some(profile) = app.client.profile_index.profiles.iter().find(|p| {
+                    Some(p.id.as_str()) == app.client.profile_index.active_profile_id.as_deref()
+                }) {
+                    if let Some(info) = profile_userinfo(profile) {
+                        let now = unix_now();
+                        if let Some((txt, tone)) = expiry_text(info, now, zh) {
+                            ui.text("·").text_sm().muted();
+                            ui.text(format!("{} {txt}", t(zh, "Expires", "到期")))
+                                .text_sm()
+                                .mono()
+                                .text_color(if tone == 0 {
+                                    theme.muted_foreground
+                                } else {
+                                    tone_color(&theme, tone)
+                                });
+                        }
+                        if let Some((txt, _, tone)) = traffic_text(info, zh) {
+                            ui.text("·").text_sm().muted();
+                            ui.text(txt).text_sm().mono().text_color(if tone == 0 {
+                                theme.muted_foreground
+                            } else {
+                                tone_color(&theme, tone)
+                            });
+                        }
+                    }
+                }
                 ui.spacer();
                 if ui
                     .button(t(zh, "Refresh", "刷新"))
@@ -784,7 +810,8 @@ fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .text_sm()
                 .muted();
         }
-        for chunk in probes.chunks(2) {
+        let cols = if ui.available_width() < 420.0 { 1 } else { 2 };
+        for chunk in probes.chunks(cols) {
             ui.row().w_fill().gap(12).children(|ui| {
                 for probe in chunk {
                     let theme = ui.theme();
@@ -802,11 +829,13 @@ fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                     let (_, resp) = ui
                         .row()
                         .w_fill()
-                        .h(32)
-                        .px(6)
+                        .h(36)
+                        .px(10)
                         .gap(8)
                         .items_center()
                         .rounded(theme.radius)
+                        .bg(theme.surface)
+                        .border(1, theme.border)
                         .hover(move |s| s.bg(theme.muted))
                         .children_with_response(|ui| {
                             ui.text(probe.name).w_fill().text_sm().truncate();
@@ -820,8 +849,8 @@ fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                         app.client.probe_service_statuses(Some(id));
                     }
                 }
-                if chunk.len() == 1 {
-                    ui.container(Style::default().w_fill().h(32))
+                for _ in chunk.len()..cols {
+                    ui.container(Style::default().w_fill().h(36))
                         .children(|_| {});
                 }
             });

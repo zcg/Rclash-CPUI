@@ -1,8 +1,11 @@
-use super::{block, divider, t};
+use super::{
+    block, divider, expiry_text, profile_userinfo, t, tone_color, traffic_text, unix_now,
+    updated_text,
+};
 use crate::app::RclashApp;
 use crate::client::{Health, ProfilesTab};
 use cpui::{IconName, Sizing, Style, TableColumn, Ui};
-use rclash_core::models::{EndpointTransport, Profile, ProfileKind, SubscriptionUserinfo};
+use rclash_core::models::{EndpointTransport, Profile, ProfileKind};
 
 fn kind_label(profile: &Profile, zh: bool) -> &'static str {
     match &profile.kind {
@@ -16,90 +19,6 @@ fn endpoint_url(endpoint: &rclash_core::models::CoreEndpoint) -> String {
         EndpointTransport::Http { base_url, .. } => base_url.clone(),
         EndpointTransport::UnixSocket { path } => format!("unix://{}", path.display()),
         EndpointTransport::NamedPipe { path } => format!("pipe://{path}"),
-    }
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
-
-fn profile_userinfo(profile: &Profile) -> Option<&SubscriptionUserinfo> {
-    match &profile.kind {
-        ProfileKind::Subscription { userinfo, .. } => userinfo.as_ref(),
-        ProfileKind::Local { .. } => None,
-    }
-}
-
-/// `(text, tone)` where tone: 0 normal, 1 warning, 2 danger.
-fn expiry_text(info: &SubscriptionUserinfo, now: i64, zh: bool) -> Option<(String, u8)> {
-    let exp = info.expire.filter(|&e| e > 0)?;
-    let date = super::format_unix_date(exp);
-    if exp <= now {
-        return Some((format!("{} · {}", date, t(zh, "expired", "已过期")), 2));
-    }
-    let days = (exp - now) / 86_400;
-    let tone = if days <= 7 {
-        2
-    } else if days <= 30 {
-        1
-    } else {
-        0
-    };
-    let tail = if zh {
-        format!("剩 {days} 天")
-    } else {
-        format!("{days}d left")
-    };
-    Some((format!("{date} · {tail}"), tone))
-}
-
-/// `(text, used_ratio, tone)` where tone: 0 normal, 1 warning, 2 danger.
-fn traffic_text(info: &SubscriptionUserinfo, zh: bool) -> Option<(String, f32, u8)> {
-    if info.total == 0 {
-        return None;
-    }
-    let used = info.upload.saturating_add(info.download);
-    let remaining = info.total.saturating_sub(used);
-    let ratio = (used as f64 / info.total as f64).clamp(0.0, 1.0) as f32;
-    let tone = if ratio >= 0.9 {
-        2
-    } else if ratio >= 0.75 {
-        1
-    } else {
-        0
-    };
-    let text = if zh {
-        format!(
-            "剩 {} / {}",
-            super::format_bytes(remaining),
-            super::format_bytes(info.total)
-        )
-    } else {
-        format!(
-            "{} left / {}",
-            super::format_bytes(remaining),
-            super::format_bytes(info.total)
-        )
-    };
-    Some((text, ratio, tone))
-}
-
-fn updated_text(profile: &Profile) -> Option<String> {
-    let ts = profile.updated_at.as_deref()?.trim().parse::<i64>().ok()?;
-    if ts <= 0 {
-        return None;
-    }
-    Some(super::format_unix_date(ts))
-}
-
-fn tone_color(theme: &cpui::Theme, tone: u8) -> cpui::Color {
-    match tone {
-        2 => theme.danger,
-        1 => theme.warning,
-        _ => theme.muted_foreground,
     }
 }
 
@@ -410,7 +329,7 @@ fn add_profile_forms(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: boo
                     }
                 });
             });
-        ui.form().children(|ui| {
+        form_rows(ui, |ui| {
             ui.field(t(zh, "Name (optional)", "名称（可选）"))
                 .children(|ui| {
                     ui.text_input(&mut app.client.sub_name)
@@ -425,13 +344,13 @@ fn add_profile_forms(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: boo
         t(zh, "New local & import", "本地新建与导入"),
         "",
         |ui| {
-            ui.form().children(|ui| {
+            form_rows(ui, |ui| {
                 ui.field(t(zh, "Local profile name", "本地配置名称"))
                     .children(|ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text_input(&mut app.client.new_profile_name)
                                 .placeholder(t(zh, "Name", "名称"))
-                                .w(240);
+                                .w_fill();
                             if ui
                                 .button(t(zh, "Create local", "新建本地"))
                                 .outline()
@@ -477,6 +396,15 @@ fn add_profile_forms(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: boo
     );
 }
 
+/// Stacked fields on narrow layouts; aligned `ui.form()` on wide desktop windows.
+fn form_rows<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    if ui.available_width() < 540.0 || cfg!(any(target_os = "android", target_os = "ios")) {
+        ui.column().w_fill().gap(16).children(f)
+    } else {
+        ui.form().children(f)
+    }
+}
+
 fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
     let endpoints = app.client.prefs.endpoints.clone();
     let active_id = app.client.prefs.active_endpoint_id.clone();
@@ -488,48 +416,57 @@ fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             if endpoints.is_empty() {
                 ui.empty(t(zh, "No remote endpoints", "暂无远程端点"));
             }
-            for (i, endpoint) in endpoints.iter().enumerate() {
-                if i > 0 {
-                    divider(ui);
-                }
-                let active = active_id.as_deref() == Some(endpoint.id.as_str());
-                let connected = active && app.client.health == Health::Connected;
-                ui.row().w_fill().gap(12).items_center().children(|ui| {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.row().gap(8).items_center().children(|ui| {
-                            ui.text(&endpoint.name).font_medium();
-                            if connected {
-                                ui.badge(t(zh, "Connected", "已连接")).success();
+            let theme = ui.theme();
+            ui.column().w_fill().gap(8).children(|ui| {
+                for endpoint in endpoints.iter() {
+                    let active = active_id.as_deref() == Some(endpoint.id.as_str());
+                    let connected = active && app.client.health == Health::Connected;
+                    ui.row()
+                        .w_fill()
+                        .gap(12)
+                        .items_center()
+                        .px(12)
+                        .py(10)
+                        .rounded(theme.radius)
+                        .bg(theme.surface)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.row().gap(8).items_center().children(|ui| {
+                                    ui.text(&endpoint.name).font_medium();
+                                    if connected {
+                                        ui.badge(t(zh, "Connected", "已连接")).success();
+                                    }
+                                });
+                                ui.text(endpoint_url(endpoint))
+                                    .text_sm()
+                                    .mono()
+                                    .muted()
+                                    .truncate();
+                            });
+                            if !connected
+                                && ui
+                                    .button(t(zh, "Connect", "连接"))
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            {
+                                app.client.connect_endpoint(&endpoint.id);
+                            }
+                            if ui
+                                .button("")
+                                .icon(IconName::Trash)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip(t(zh, "Remove", "移除"))
+                                .clicked()
+                            {
+                                app.client.remove_endpoint(&endpoint.id);
                             }
                         });
-                        ui.text(endpoint_url(endpoint))
-                            .text_sm()
-                            .mono()
-                            .muted()
-                            .truncate();
-                    });
-                    if !connected
-                        && ui
-                            .button(t(zh, "Connect", "连接"))
-                            .outline()
-                            .small()
-                            .clicked()
-                    {
-                        app.client.connect_endpoint(&endpoint.id);
-                    }
-                    if ui
-                        .button("")
-                        .icon(IconName::Trash)
-                        .icon_only()
-                        .ghost()
-                        .small()
-                        .tooltip(t(zh, "Remove", "移除"))
-                        .clicked()
-                    {
-                        app.client.remove_endpoint(&endpoint.id);
-                    }
-                });
-            }
+                }
+            });
         },
     );
 
@@ -538,23 +475,23 @@ fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         t(zh, "Add remote endpoint", "添加远程端点"),
         "",
         |ui| {
-            ui.form().children(|ui| {
+            form_rows(ui, |ui| {
                 ui.field(t(zh, "Name", "名称")).children(|ui| {
                     ui.text_input(&mut app.client.endpoint_name)
                         .placeholder("Office / Home")
-                        .w(300);
+                        .w_fill();
                 });
                 ui.field("URL").required().children(|ui| {
                     ui.text_input(&mut app.client.endpoint_url)
                         .placeholder("http://127.0.0.1:9090")
-                        .w(300);
+                        .w_fill();
                 });
                 ui.field(t(zh, "Secret", "密钥")).children(|ui| {
                     ui.text_input(&mut app.client.endpoint_secret)
                         .placeholder(t(zh, "Optional", "可选"))
                         .password()
                         .revealable()
-                        .w(300);
+                        .w_fill();
                 });
             });
             ui.row().w_fill().justify_end().children(|ui| {

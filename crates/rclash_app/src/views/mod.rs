@@ -4,6 +4,7 @@
 use crate::app::RclashApp;
 use crate::client::Health;
 use cpui::{IconName, Style, Ui};
+use rclash_core::models::{Profile, ProfileKind, SubscriptionUserinfo};
 use rclash_core::navigation::NavPage;
 
 pub mod connections;
@@ -119,6 +120,90 @@ pub fn format_unix_date(ts: i64) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn profile_userinfo(profile: &Profile) -> Option<&SubscriptionUserinfo> {
+    match &profile.kind {
+        ProfileKind::Subscription { userinfo, .. } => userinfo.as_ref(),
+        ProfileKind::Local { .. } => None,
+    }
+}
+
+/// `(text, tone)` where tone: 0 normal, 1 warning, 2 danger.
+pub fn expiry_text(info: &SubscriptionUserinfo, now: i64, zh: bool) -> Option<(String, u8)> {
+    let exp = info.expire.filter(|&e| e > 0)?;
+    let date = format_unix_date(exp);
+    if exp <= now {
+        return Some((format!("{} · {}", date, t(zh, "expired", "已过期")), 2));
+    }
+    let days = (exp - now) / 86_400;
+    let tone = if days <= 7 {
+        2
+    } else if days <= 30 {
+        1
+    } else {
+        0
+    };
+    let tail = if zh {
+        format!("剩 {days} 天")
+    } else {
+        format!("{days}d left")
+    };
+    Some((format!("{date} · {tail}"), tone))
+}
+
+/// `(text, used_ratio, tone)` where tone: 0 normal, 1 warning, 2 danger.
+pub fn traffic_text(info: &SubscriptionUserinfo, zh: bool) -> Option<(String, f32, u8)> {
+    if info.total == 0 {
+        return None;
+    }
+    let used = info.upload.saturating_add(info.download);
+    let remaining = info.total.saturating_sub(used);
+    let ratio = (used as f64 / info.total as f64).clamp(0.0, 1.0) as f32;
+    let tone = if ratio >= 0.9 {
+        2
+    } else if ratio >= 0.75 {
+        1
+    } else {
+        0
+    };
+    let text = if zh {
+        format!(
+            "剩 {} / {}",
+            format_bytes(remaining),
+            format_bytes(info.total)
+        )
+    } else {
+        format!(
+            "{} left / {}",
+            format_bytes(remaining),
+            format_bytes(info.total)
+        )
+    };
+    Some((text, ratio, tone))
+}
+
+pub fn updated_text(profile: &Profile) -> Option<String> {
+    let ts = profile.updated_at.as_deref()?.trim().parse::<i64>().ok()?;
+    if ts <= 0 {
+        return None;
+    }
+    Some(format_unix_date(ts))
+}
+
+pub fn tone_color(theme: &cpui::Theme, tone: u8) -> cpui::Color {
+    match tone {
+        2 => theme.danger,
+        1 => theme.warning,
+        _ => theme.muted_foreground,
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -496,17 +581,17 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     theme.muted_foreground
                 };
                 let ((), resp) = ui
-                    .row()
+                    .column()
                     .w_fill()
                     .py(6)
-                    .gap(4)
+                    .gap(2)
                     .items_center()
                     .justify_center()
                     .rounded(theme.radius)
                     .bg(bg)
                     .hover(move |s| s.bg(hover))
                     .children_with_response(|ui| {
-                        ui.icon(nav_icon(nav)).size(17).text_color(fg);
+                        ui.icon(nav_icon(nav)).size(18).text_color(fg);
                         ui.text(nav_label(nav, zh)).text_sm().text_color(fg);
                     });
                 if resp.clicked() {
@@ -527,17 +612,17 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
             };
             let hover = theme.muted;
             let ((), resp) = ui
-                .row()
+                .column()
                 .w_fill()
                 .py(6)
-                .gap(4)
+                .gap(2)
                 .items_center()
                 .justify_center()
                 .rounded(theme.radius)
                 .bg(bg)
                 .hover(move |s| s.bg(hover))
                 .children_with_response(|ui| {
-                    ui.icon(IconName::Menu).size(17).text_color(fg);
+                    ui.icon(IconName::Menu).size(18).text_color(fg);
                     ui.text(t(zh, "More", "更多")).text_sm().text_color(fg);
                 });
             if resp.clicked() {

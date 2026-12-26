@@ -460,17 +460,36 @@ fn capabilities_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .text_sm()
         .mono()
         .muted();
-        ui.description_list().children(|list| {
-            for (name, on) in rows {
-                list.item(name).children(|ui| {
-                    if on {
-                        ui.badge(t(zh, "Enabled", "已启用")).success();
-                    } else {
-                        ui.badge(t(zh, "Unsupported", "当前内核不支持"));
-                    }
-                });
-            }
-        });
+        let cols = if ui.available_width() < 480.0 { 1 } else { 2 };
+        let theme = ui.theme();
+        for chunk in rows.chunks(cols) {
+            ui.row().w_fill().gap(8).children(|ui| {
+                for (name, on) in chunk {
+                    ui.row()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(8)
+                        .items_center()
+                        .justify_between()
+                        .rounded(theme.radius)
+                        .bg(theme.surface)
+                        .border(1, theme.border)
+                        .children(|ui| {
+                            ui.text(*name).text_sm().truncate();
+                            if *on {
+                                ui.badge(t(zh, "On", "已启用")).success();
+                            } else {
+                                ui.badge(t(zh, "Off", "不支持"));
+                            }
+                        });
+                }
+                for _ in chunk.len()..cols {
+                    ui.container(cpui::Style::default().w_fill().h(32))
+                        .children(|_| {});
+                }
+            });
+        }
         ui.text(t(
             zh,
             "Capabilities are enabled from the detected engine and disabled automatically when the core rejects an API; unsupported actions are hidden instead of erroring.",
@@ -554,38 +573,43 @@ fn geodb_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
     block(ui, t(zh, "TUN Service", "TUN 系统服务"), "", |ui| {
-        ui.row().w_fill().gap(12).items_center().children(|ui| {
-            ui.text(t(zh, "Service status", "服务状态"))
-                .text_sm()
-                .muted();
-            let success = ui.theme().success;
-            if app.client.service_running {
-                ui.text(t(zh, "Installed", "已安装"))
+        ui.row()
+            .w_fill()
+            .gap(12)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                ui.text(t(zh, "Service status", "服务状态"))
                     .text_sm()
-                    .text_color(success);
-            } else {
-                ui.text(t(zh, "Not installed", "未安装")).text_sm().muted();
-            }
-            ui.spacer();
-            if ui
-                .button(t(zh, "Install", "安装"))
-                .outline()
-                .small()
-                .loading(app.client.service_busy)
-                .clicked()
-            {
-                app.client.install_service();
-            }
-            if ui
-                .button(t(zh, "Uninstall", "卸载"))
-                .outline()
-                .small()
-                .disabled(!app.client.service_running || app.client.service_busy)
-                .clicked()
-            {
-                app.client.uninstall_service();
-            }
-        });
+                    .muted();
+                let success = ui.theme().success;
+                if app.client.service_running {
+                    ui.text(t(zh, "Installed", "已安装"))
+                        .text_sm()
+                        .text_color(success);
+                } else {
+                    ui.text(t(zh, "Not installed", "未安装")).text_sm().muted();
+                }
+                ui.spacer();
+                if ui
+                    .button(t(zh, "Install", "安装"))
+                    .outline()
+                    .small()
+                    .loading(app.client.service_busy)
+                    .clicked()
+                {
+                    app.client.install_service();
+                }
+                if ui
+                    .button(t(zh, "Uninstall", "卸载"))
+                    .outline()
+                    .small()
+                    .disabled(!app.client.service_running || app.client.service_busy)
+                    .clicked()
+                {
+                    app.client.uninstall_service();
+                }
+            });
     });
 }
 
@@ -719,13 +743,14 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         ));
     }
 
+    let sel_w = ui.available_width().min(360.0);
     ui.row()
         .w_fill()
         .gap(10)
         .flex_wrap()
         .items_center()
         .children(|ui| {
-            ui.row().w(360).children(|ui| {
+            ui.row().w(sel_w).children(|ui| {
                 ui.select(&mut selected, &opts).w_fill().changed();
             });
         });

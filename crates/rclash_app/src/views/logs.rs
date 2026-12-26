@@ -3,6 +3,99 @@ use crate::app::RclashApp;
 use cpui::{IconName, Ui};
 use rclash_core::models::LogLevel;
 
+fn toolbar(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let narrow = ui.available_width() < 640.0;
+    if narrow {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.client.logs_search)
+                .placeholder(t(zh, "Search log messages…", "搜索日志内容…"))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            pause_button(app, ui, zh);
+            clear_button(app, ui, zh);
+        });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text(t(zh, "Output:", "输出级别:")).text_sm().muted();
+            level_select(app, ui, zh, true);
+        });
+    } else {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text_input(&mut app.client.logs_search)
+                .placeholder(t(zh, "Search log messages…", "搜索日志内容…"))
+                .icon(IconName::Search)
+                .clearable()
+                .w_fill();
+            ui.text(t(zh, "Output:", "输出级别:")).text_sm().muted();
+            level_select(app, ui, zh, false);
+            pause_button(app, ui, zh);
+            clear_button(app, ui, zh);
+        });
+    }
+}
+
+fn level_select(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, fill: bool) {
+    let options = [
+        (LogLevel::Silent, t(zh, "Silent (off)", "Silent（静默）")),
+        (LogLevel::Error, "Error"),
+        (LogLevel::Warning, "Warning"),
+        (LogLevel::Info, "Info"),
+        (LogLevel::Debug, "Debug"),
+    ];
+    let mut level = app.client.prefs.managed_log_level;
+    let w = if fill { ui.available_width() } else { 165.0 };
+    if ui
+        .select(&mut level, &options)
+        .w(w)
+        .small()
+        .aria_label("Core log level (synced with Settings)")
+        .tooltip(t(
+            zh,
+            "Controls core log output; synced with Settings",
+            "直接控制内核日志输出级别，与设置页双向同步",
+        ))
+        .changed()
+    {
+        app.client.set_core_log_level(level);
+    }
+}
+
+fn pause_button(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    if app.client.logs_paused {
+        if ui
+            .button(t(zh, "Resume", "继续"))
+            .icon(IconName::Play)
+            .primary()
+            .small()
+            .clicked()
+        {
+            app.client.set_log_paused(false);
+        }
+    } else if ui
+        .button(t(zh, "Pause", "暂停"))
+        .icon(IconName::Pause)
+        .outline()
+        .small()
+        .clicked()
+    {
+        app.client.set_log_paused(true);
+    }
+}
+
+fn clear_button(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    if ui
+        .button("")
+        .icon(IconName::Eraser)
+        .icon_only()
+        .small()
+        .outline()
+        .tooltip(t(zh, "Clear logs", "清空日志"))
+        .clicked()
+    {
+        app.client.logs.clear();
+    }
+}
+
 fn level_label(level: LogLevel) -> &'static str {
     match level {
         LogLevel::Silent => "silent",
@@ -25,66 +118,7 @@ fn level_rank(level: LogLevel) -> u8 {
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text_input(&mut app.client.logs_search)
-            .placeholder(t(zh, "Search log messages…", "搜索日志内容…"))
-            .icon(IconName::Search)
-            .clearable()
-            .w_fill();
-        let options = [
-            (LogLevel::Silent, t(zh, "Silent (off)", "Silent（静默）")),
-            (LogLevel::Error, "Error"),
-            (LogLevel::Warning, "Warning"),
-            (LogLevel::Info, "Info"),
-            (LogLevel::Debug, "Debug"),
-        ];
-        ui.text(t(zh, "Output:", "输出级别:")).text_sm().muted();
-        let mut level = app.client.prefs.managed_log_level;
-        if ui
-            .select(&mut level, &options)
-            .w(165)
-            .small()
-            .aria_label("Core log level (synced with Settings)")
-            .tooltip(t(
-                zh,
-                "Controls core log output; synced with Settings",
-                "直接控制内核日志输出级别，与设置页双向同步",
-            ))
-            .changed()
-        {
-            app.client.set_core_log_level(level);
-        }
-        if app.client.logs_paused {
-            if ui
-                .button(t(zh, "Resume", "继续"))
-                .icon(IconName::Play)
-                .primary()
-                .small()
-                .clicked()
-            {
-                app.client.set_log_paused(false);
-            }
-        } else if ui
-            .button(t(zh, "Pause", "暂停"))
-            .icon(IconName::Pause)
-            .outline()
-            .small()
-            .clicked()
-        {
-            app.client.set_log_paused(true);
-        }
-        if ui
-            .button("")
-            .icon(IconName::Eraser)
-            .icon_only()
-            .small()
-            .outline()
-            .tooltip(t(zh, "Clear logs", "清空日志"))
-            .clicked()
-        {
-            app.client.logs.clear();
-        }
-    });
+    toolbar(app, ui, zh);
 
     let min = level_rank(app.client.prefs.managed_log_level);
     let query = app.client.logs_search.trim().to_lowercase();
