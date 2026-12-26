@@ -3,7 +3,7 @@ use crate::app::RclashApp;
 use crate::theme::delay_color;
 use cpui::{IconName, Style, Ui};
 use rclash_core::config::{ProxySortMode, ProxyViewMode};
-use rclash_core::models::{ProxyGroup, ProxyProvider};
+use rclash_core::models::{ProxyGroup, ProxyProvider, RoutingMode};
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
@@ -101,15 +101,20 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         .filter(|g| !g.hidden)
         .cloned()
         .collect();
-    if groups.is_empty() {
+    let all_nodes_count = all_proxy_nodes(app).len();
+    if groups.is_empty() && all_nodes_count == 0 {
         ui.empty(t(zh, "No proxy groups", "暂无代理分组"));
         return;
     }
-    if !groups
-        .iter()
-        .any(|g| Some(&g.name) == app.client.proxies_group.as_ref())
+    if app.client.proxies_group.as_deref() != Some(ALL_NODES_TAB)
+        && !groups
+            .iter()
+            .any(|g| Some(&g.name) == app.client.proxies_group.as_ref())
     {
-        app.client.proxies_group = groups.first().map(|g| g.name.clone());
+        app.client.proxies_group = groups
+            .first()
+            .map(|g| g.name.clone())
+            .or_else(|| Some(ALL_NODES_TAB.to_owned()));
     }
 
     // Group selector strip (hairline-bordered chips in a horizontal scroll strip)
@@ -117,6 +122,46 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let chip_theme = ui.theme();
     ui.scroll().flex_row().w_fill().children(|ui| {
         ui.row().gap(6).py(2).children(|ui| {
+            {
+                let selected = current == ALL_NODES_TAB;
+                let bg = if selected {
+                    chip_theme.accent.alpha(0.15)
+                } else {
+                    chip_theme.surface
+                };
+                let fg = if selected {
+                    chip_theme.accent
+                } else {
+                    chip_theme.foreground
+                };
+                let border = if selected {
+                    chip_theme.accent.alpha(0.45)
+                } else {
+                    chip_theme.border
+                };
+                let hover = if selected {
+                    chip_theme.accent.alpha(0.2)
+                } else {
+                    chip_theme.muted
+                };
+                let label = format!("{} · {}", t(zh, "All nodes", "全部节点"), all_nodes_count);
+                let ((), resp) = ui
+                    .row()
+                    .h(28)
+                    .px(10)
+                    .items_center()
+                    .gap(6)
+                    .rounded(chip_theme.radius)
+                    .bg(bg)
+                    .border(1, border)
+                    .hover(move |s| s.bg(hover))
+                    .children_with_response(|ui| {
+                        ui.text(label).text_sm().font_medium().text_color(fg);
+                    });
+                if resp.clicked() {
+                    app.client.proxies_group = Some(ALL_NODES_TAB.to_owned());
+                }
+            }
             for group in &groups {
                 let selected = group.name == current;
                 let bg = if selected {
@@ -163,6 +208,15 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
             }
         });
     });
+
+    if app.client.proxies_group.as_deref() == Some(ALL_NODES_TAB) {
+        render_all_nodes(app, ui, zh);
+        let providers = real_providers(app);
+        if !providers.is_empty() {
+            provider_section(app, ui, zh, &providers);
+        }
+        return;
+    }
 
     let Some(group) = groups
         .iter()
@@ -247,15 +301,165 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
     // Concord/Mihomo always returns a synthetic `default` provider that bundles inline
     // nodes plus every strategy group; it is not a subscription and cannot be refreshed, so
     // only real proxy-providers (HTTP/File subscriptions) are worth showing here.
-    let providers: Vec<ProxyProvider> = app
-        .client
+    let providers = real_providers(app);
+    if !providers.is_empty() {
+        provider_section(app, ui, zh, &providers);
+    }
+}
+
+const ALL_NODES_TAB: &str = "__all_nodes__";
+
+fn is_builtin_outbound(name: &str) -> bool {
+    matches!(
+        name,
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+    )
+}
+
+/// Real proxy-providers from the profile; the synthetic `default` entry that Concord/Mihomo
+/// bundles (inline nodes plus every strategy group) is not a subscription and is skipped.
+fn real_providers(app: &RclashApp) -> Vec<ProxyProvider> {
+    app.client
         .proxy_providers
         .iter()
         .filter(|p| p.name != "default")
         .cloned()
+        .collect()
+}
+
+/// Deduplicated leaf proxy nodes from the live snapshot (inline + provider nodes), excluding
+/// strategy groups and built-in outbounds. Names are map keys, so duplicates collapse.
+fn all_proxy_nodes(app: &RclashApp) -> Vec<NodeEntry> {
+    let group_names: Vec<&str> = app
+        .client
+        .proxies
+        .groups
+        .iter()
+        .map(|g| g.name.as_str())
         .collect();
-    if !providers.is_empty() {
-        provider_section(app, ui, zh, &providers);
+    let mut entries: Vec<NodeEntry> = app
+        .client
+        .proxies
+        .nodes
+        .values()
+        .filter(|n| !is_builtin_outbound(&n.name) && !group_names.contains(&n.name.as_str()))
+        .map(|n| NodeEntry {
+            name: n.name.clone(),
+            kind: n.node_type.clone(),
+            alive: n.alive,
+            delay: app
+                .client
+                .delays
+                .get(&n.name)
+                .copied()
+                .flatten()
+                .or(n.delay),
+        })
+        .collect();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
+}
+
+fn global_now(app: &RclashApp) -> String {
+    app.client
+        .proxies
+        .groups
+        .iter()
+        .find(|g| g.name == "GLOBAL")
+        .map(|g| g.now.clone())
+        .unwrap_or_default()
+}
+
+fn global_pick_notice(app: &RclashApp, zh: bool, node: &str) -> String {
+    if app.client.config.mode == RoutingMode::Global {
+        format!("{}: {}", t(zh, "Global node", "全局节点"), node)
+    } else {
+        format!(
+            "{}: {} · {}",
+            t(zh, "Global node", "全局节点"),
+            node,
+            t(
+                zh,
+                "switch to Global mode to take effect",
+                "切换到「全局」模式后生效"
+            )
+        )
+    }
+}
+
+fn render_all_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let now = global_now(app);
+    let query = app.client.proxies_search.trim().to_lowercase();
+    let mut nodes: Vec<NodeEntry> = all_proxy_nodes(app)
+        .into_iter()
+        .filter(|n| query.is_empty() || n.name.to_lowercase().contains(&query))
+        .filter(|n| !app.client.prefs.hide_unavailable_proxies || n.name == now || n.alive)
+        .collect();
+    match app.client.prefs.proxy_sort_mode {
+        ProxySortMode::DelayAsc => nodes.sort_by_key(|n| n.delay.unwrap_or(u32::MAX)),
+        ProxySortMode::NameAsc => nodes.sort_by(|a, b| a.name.cmp(&b.name)),
+        ProxySortMode::Default => {}
+    }
+
+    let is_global = app.client.config.mode == RoutingMode::Global;
+    ui.row()
+        .w_fill()
+        .gap(10)
+        .items_center()
+        .flex_wrap()
+        .children(|ui| {
+            ui.text(format!(
+                "{} {}",
+                nodes.len(),
+                t(zh, "deduplicated nodes", "个去重节点")
+            ))
+            .text_sm()
+            .mono()
+            .muted();
+            ui.text(format!(
+                "{}: {}",
+                t(zh, "Global node", "全局节点"),
+                if now.is_empty() { "—" } else { now.as_str() }
+            ))
+            .text_sm()
+            .mono()
+            .muted();
+            ui.spacer();
+            if is_global {
+                ui.badge(t(zh, "Global mode", "全局模式")).success();
+            } else if ui
+                .button(t(zh, "Switch to Global mode", "切换到全局模式"))
+                .outline()
+                .small()
+                .clicked()
+            {
+                app.client.set_routing_mode(RoutingMode::Global);
+            }
+        });
+    ui.text(t(zh,
+        "Picking a node here sets GLOBAL: in Global mode traffic skips every strategy group and uses it directly; in Rule mode the groups above still decide.",
+        "在这里点选节点即设置 GLOBAL：全局模式下流量会跳过上方所有策略组直接使用它；规则模式下仍由各策略组决定线路。"))
+        .text_sm().muted();
+
+    if nodes.is_empty() {
+        ui.column().w_fill().fill().center().children(|ui| {
+            ui.empty(t(zh, "No matching nodes", "没有匹配的节点"));
+        });
+        return;
+    }
+    let synthetic = ProxyGroup {
+        name: "GLOBAL".to_owned(),
+        group_type: "Selector".to_owned(),
+        now,
+        all: nodes.iter().map(|n| n.name.clone()).collect(),
+        hidden: false,
+        icon: String::new(),
+        delay: None,
+    };
+    if matches!(app.client.prefs.proxy_view_mode, ProxyViewMode::List) {
+        render_list_mode(app, ui, zh, &synthetic, &nodes, true);
+    } else {
+        render_grid_mode(app, ui, zh, &synthetic, &nodes);
     }
 }
 
@@ -381,6 +585,9 @@ fn render_grid_mode(
                         if resp.clicked() {
                             app.client
                                 .select_proxy(group_name.clone(), node.name.clone());
+                            if group_name == "GLOBAL" {
+                                app.client.notice = Some(global_pick_notice(app, zh, &node.name));
+                            }
                         }
                         let testing = app.client.testing_nodes.contains(&node.name);
                         if ui
@@ -502,6 +709,9 @@ fn render_list_mode(
                     if resp.clicked() {
                         app.client
                             .select_proxy(group_name.clone(), node.name.clone());
+                        if group_name == "GLOBAL" {
+                            app.client.notice = Some(global_pick_notice(app, zh, &node.name));
+                        }
                     }
                     let testing = app.client.testing_nodes.contains(&node.name);
                     if ui
