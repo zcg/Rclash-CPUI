@@ -33,8 +33,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 jni = "0.21"
 libc = "0.2"
 serde_yaml_ng.workspace = true
-concord-android = { git = "https://github.com/concord-net/concord", rev = "0b9ec3d6200428f03647bda4de7a534878021aa7" }
-concord-ffi = { git = "https://github.com/concord-net/concord", rev = "0b9ec3d6200428f03647bda4de7a534878021aa7" }
+concord-android = { git = "https://github.com/concord-net/concord", rev = "fcd534e14290150415c52bff02509ad330499105" }
+concord-ffi = { git = "https://github.com/concord-net/concord", rev = "fcd534e14290150415c52bff02509ad330499105" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62.2", features = [
