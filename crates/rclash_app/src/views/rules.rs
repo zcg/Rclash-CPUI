@@ -173,7 +173,11 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                                 rule.proxy,
                                 pct_of(h),
                                 h,
-                                if disabled { " · 已禁用" } else { "" }
+                                if disabled {
+                                    t(zh, " · disabled", " · 已禁用")
+                                } else {
+                                    ""
+                                }
                             ))
                             .text_sm()
                             .muted()
@@ -237,15 +241,24 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             let h = hits[ri];
             let disabled = rule.extra.as_ref().is_some_and(|e| e.disabled);
             row.cell(|ui| {
-                let accent = ui.theme().accent;
-                ui.text(&rule.rule_type).text_sm().mono().text_color(accent);
+                let theme = ui.theme();
+                let color = if disabled {
+                    theme.muted_foreground
+                } else {
+                    theme.accent
+                };
+                ui.text(&rule.rule_type).text_sm().mono().text_color(color);
             });
             if disabled {
                 row.text(&rule.payload).muted().mono().truncate();
             } else {
                 row.text(&rule.payload).mono().truncate();
             }
-            row.text(&rule.proxy).font_medium();
+            if disabled {
+                row.text(&rule.proxy).font_medium().muted();
+            } else {
+                row.text(&rule.proxy).font_medium();
+            }
             row.text(format!("{:.1}% ({})", pct_of(h), h))
                 .mono()
                 .text_sm();

@@ -113,7 +113,16 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 };
                 let proc_name = m.process.to_string();
                 row.tooltip(host.clone());
-                row.text(host);
+                if r.record.failure.is_some() {
+                    row.cell(|ui| {
+                        ui.row().gap(6).items_center().children(|ui| {
+                            ui.badge(t(zh, "Failed", "失败")).danger();
+                            ui.text(host).truncate();
+                        });
+                    });
+                } else {
+                    row.text(host);
+                }
                 row.text(if proc_name.is_empty() {
                     "—".into()
                 } else {
@@ -391,7 +400,12 @@ fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conne
                         .hover(move |s| s.bg(hover))
                         .children_with_response(|ui| {
                             ui.column().w_fill().gap(2).children(|ui| {
-                                ui.text(host).text_sm().truncate().font_medium();
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    if row.record.failure.is_some() {
+                                        ui.badge(t(zh, "Failed", "失败")).danger();
+                                    }
+                                    ui.text(host).text_sm().truncate().font_medium();
+                                });
                                 let sub = if proc_name.is_empty() {
                                     format!(
                                         "↓{}/s ↑{}/s",

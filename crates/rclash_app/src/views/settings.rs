@@ -770,9 +770,33 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         let found = candidates.iter().find(|c| c.name == cur_setting);
         match found {
             None => selected_warning = Some(t(zh, "The locked interface is currently not present on this system. Outbound proxy traffic may fail.", "你锁定的网卡当前不在系统中（可能已断开）。代理流量可能无法正常发出。").into()),
-            Some(c) if !c.is_up => selected_warning = Some(format!("{cur_setting} 当前处于未连接状态，代理可能无法通过它访问互联网。")),
+            Some(c) if !c.is_up => {
+                selected_warning = Some(format!(
+                    "{cur_setting} {}",
+                    t(
+                        zh,
+                        "is offline; proxy traffic may not reach the internet through it.",
+                        "当前处于未连接状态，代理可能无法通过它访问互联网。"
+                    )
+                ))
+            }
             Some(c) if rclash_backend::is_virtual_interface_candidate(c) => {
-                selected_warning = Some(format!("你手动指定的是虚拟网卡（{cur_setting}）。多数虚拟交换机没有独立公网出口，绑定它很可能导致代理完全断网。"));
+                selected_warning = Some(format!(
+                    "{} {}",
+                    t(
+                        zh,
+                        "You manually selected a virtual interface:",
+                        "你手动指定的是虚拟网卡："
+                    ),
+                    format!(
+                        "{cur_setting}. {}",
+                        t(
+                            zh,
+                            "Most virtual switches have no independent internet egress; binding it will likely cut off all proxy traffic.",
+                            "多数虚拟交换机没有独立公网出口，绑定它很可能导致代理完全断网。"
+                        )
+                    )
+                ));
             }
             Some(_) => {}
         }
