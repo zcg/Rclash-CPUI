@@ -313,6 +313,15 @@ pub(crate) async fn get_response(
     user_agent: &str,
     proxy_addr: Option<&str>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, CoreError> {
+    get_response_with_timeout(url, user_agent, proxy_addr, STALL_TIMEOUT).await
+}
+
+pub(crate) async fn get_response_with_timeout(
+    url: &str,
+    user_agent: &str,
+    proxy_addr: Option<&str>,
+    header_timeout: Duration,
+) -> Result<hyper::Response<hyper::body::Incoming>, CoreError> {
     let parsed = parse_url(url)?;
     let proxy = proxy_addr.map(proxy_host_port).filter(|p| !p.is_empty());
     let response = async {
@@ -346,17 +355,18 @@ pub(crate) async fn get_response(
             .await
             .map_err(|e| failure("HTTP headers", &e))
     };
-    timeout(STALL_TIMEOUT, response)
+    timeout(header_timeout, response)
         .await
         .map_err(|_| CoreError::InterruptedDownload("HTTP request timed out".into()))?
 }
 
-async fn send_once(
+async fn send_once_with_timeout(
     url: &str,
     user_agent: &str,
     proxy_addr: Option<&str>,
+    header_timeout: Duration,
 ) -> Result<(StatusCode, BTreeMap<String, String>, Vec<u8>), CoreError> {
-    let resp = get_response(url, user_agent, proxy_addr).await?;
+    let resp = get_response_with_timeout(url, user_agent, proxy_addr, header_timeout).await?;
     let status = resp.status();
     let mut headers = BTreeMap::new();
     for (k, v) in resp.headers() {
@@ -386,10 +396,12 @@ async fn fetch_following_redirects(
     user_agent: &str,
     proxy_addr: Option<&str>,
     route: FetchRoute,
+    header_timeout: Duration,
 ) -> Result<HttpFetchResponse, CoreError> {
     let mut current = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
-        let (status, headers, body) = send_once(&current, user_agent, proxy_addr).await?;
+        let (status, headers, body) =
+            send_once_with_timeout(&current, user_agent, proxy_addr, header_timeout).await?;
         if matches!(
             status,
             StatusCode::MOVED_PERMANENTLY
@@ -456,7 +468,15 @@ pub async fn fetch_url(
             (FetchRoute::ViaProxy, _) => break,
         };
         loop {
-            let attempt = fetch_following_redirects(url, ua, address, route);
+            // Shorter header timeout on Direct first hop so AutoFallback switches quickly instead of stalling 30s.
+            let header_to = if proxy_mode == SubscriptionProxyMode::AutoFallback
+                && route == FetchRoute::Direct
+            {
+                Duration::from_secs(12)
+            } else {
+                STALL_TIMEOUT
+            };
+            let attempt = fetch_following_redirects(url, ua, address, route, header_to);
             let Ok(result) = tokio::time::timeout_at(deadline, attempt).await else {
                 failures.push(format!("{route:?}: download deadline exceeded"));
                 break 'routes;

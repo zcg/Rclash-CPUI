@@ -628,6 +628,23 @@ impl Client {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            // Strip inherited external HTTP_PROXY env vars so internal HTTP/TLS helpers never
+            // accidentally route control/API/subscription traffic through a stale third-party proxy.
+            if std::env::var_os("RCLASH_ALLOW_ENV_PROXY").is_none() {
+                for key in [
+                    "HTTP_PROXY",
+                    "HTTPS_PROXY",
+                    "ALL_PROXY",
+                    "http_proxy",
+                    "https_proxy",
+                    "all_proxy",
+                ] {
+                    // SAFETY: startup runs on main thread before client async tasks spawn.
+                    unsafe {
+                        std::env::remove_var(key);
+                    }
+                }
+            }
             // Restore OS proxy from a previous crash before re-enabling managed mode.
             let recovery = rclash_backend::CrashSafeSystemProxy::new(
                 self.paths.clone(),

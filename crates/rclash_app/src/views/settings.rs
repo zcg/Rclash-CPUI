@@ -243,6 +243,7 @@ fn runtime(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                         app.client.save_prefs();
                     }
                 });
+            ui.text(t(zh, "Engine, channel, custom path, port and proxy bypass changes take effect after restarting the core.", "修改内核引擎、更新通道、自定义路径或端口后，需重启内核生效。")).text_sm().muted();
             if is_desktop() {
                 ui.field(t(zh, "Core engine", "内核引擎")).children(|ui| {
                     let opts: Vec<(CoreEngine, &str)> = CoreEngine::ALL
