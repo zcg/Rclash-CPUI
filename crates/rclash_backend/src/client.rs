@@ -212,13 +212,28 @@ impl MihomoClient {
         let path = format!("/dns/query?name={enc}&type={qt}");
         let bytes = self.transport.request(Method::GET, &path, None).await?;
         #[derive(serde::Deserialize)]
-        struct DnsQueryResponse {
+        struct DnsRecordWire {
             #[serde(default)]
-            answers: Vec<rclash_core::models::DnsRecord>,
+            data: String,
+            #[serde(rename = "TTL", alias = "ttl", default)]
+            ttl: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct DnsQueryResponse {
+            #[serde(rename = "Answer", alias = "answers", default)]
+            answers: Vec<DnsRecordWire>,
         }
         let parsed: DnsQueryResponse =
             serde_json::from_slice(&bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
-        Ok(parsed.answers)
+        Ok(parsed
+            .answers
+            .into_iter()
+            .map(|w| rclash_core::models::DnsRecord {
+                data: w.data,
+                ttl: w.ttl,
+                ..Default::default()
+            })
+            .collect())
     }
 
     pub async fn healthcheck_provider(&self, name: &str) -> Result<(), CoreError> {

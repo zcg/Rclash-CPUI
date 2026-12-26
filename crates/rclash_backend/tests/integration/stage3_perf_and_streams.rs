@@ -78,6 +78,8 @@ fn connections_tracker_1000_connections_sort_filter_and_closed_transition() {
 fn rules_100k_filter_completes_quickly() {
     let rules: Vec<RuleEntry> = (0..100_000)
         .map(|i| RuleEntry {
+            index: None,
+            extra: None,
             rule_type: if i % 3 == 0 {
                 "DOMAIN-SUFFIX".into()
             } else {

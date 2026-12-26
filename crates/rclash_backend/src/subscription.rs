@@ -308,14 +308,6 @@ fn parse_doh_json(body: &[u8]) -> Option<Vec<std::net::IpAddr>> {
 }
 
 /// Sends a GET and returns once the response headers arrive, or fails after `STALL_TIMEOUT`.
-pub(crate) async fn get_response(
-    url: &str,
-    user_agent: &str,
-    proxy_addr: Option<&str>,
-) -> Result<hyper::Response<hyper::body::Incoming>, CoreError> {
-    get_response_with_timeout(url, user_agent, proxy_addr, STALL_TIMEOUT).await
-}
-
 pub(crate) async fn get_response_with_timeout(
     url: &str,
     user_agent: &str,
