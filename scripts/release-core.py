@@ -198,11 +198,7 @@ def download_official_prebuilt() -> bool:
                 shutil.copyfile(lic_src, PREBUILT_DIR / "Concord-LICENSE")
             if notice_src:
                 shutil.copyfile(notice_src, PREBUILT_DIR / "Concord-THIRD_PARTY_NOTICES.md")
-            # Also copy optional tsnet shared library alongside binary if present
-            for extra in ("concord_tsnet.dll", "libconcord_tsnet.so", "libconcord_tsnet.dylib"):
-                es = next(xdir.rglob(extra), None)
-                if es:
-                    shutil.copy2(es, PREBUILT_DIR / extra)
+            # Skip optional tsnet shared library to keep package lean.
         return prebuilt_ready()
     except Exception as exc:
         print(f"Prebuilt download unavailable ({exc}); falling back to local build.", file=sys.stderr)
@@ -237,10 +233,9 @@ def stage_from_prebuilt(dest: Path) -> None:
         dest,
         [(PREBUILT_DIR / f"Concord-{name}", dest.parent / f"Concord-{name}") for name in LICENSE_FILES],
     )
-    for extra in ("concord_tsnet.dll", "libconcord_tsnet.so", "libconcord_tsnet.dylib"):
-        src = PREBUILT_DIR / extra
-        if src.is_file():
-            shutil.copy2(src, dest / extra)
+    # concord_tsnet.dll is optional (lazy-loaded only for Tailscale outbounds, which this UI
+    # does not configure). Skip copying it to keep the Windows package lean; verified Concord
+    # 0.1.1 runs normally without it.
 
 
 def stage(dest: Path, rebuild: bool = False) -> None:
