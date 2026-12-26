@@ -213,7 +213,6 @@ fn detail_panel(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
     let Some(row) = found else {
         return;
     };
-    let theme = ui.theme();
     divider(ui);
     ui.column().w_fill().gap(8).py(2).children(|ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -304,10 +303,25 @@ fn detail_panel(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conn
                     format_bytes(row.record.download),
                     format_bytes(row.record.upload)
                 ));
+            if row.record.failure.is_some() || row.record.timing.is_some() {
+                if let Some(fail) = &row.record.failure {
+                    let msg = format!("{}", fail);
+                    list.item(t(zh, "Failure", "失败原因")).children(|ui| {
+                        let danger = ui.theme().danger;
+                        ui.text(msg).text_sm().mono().text_color(danger);
+                    });
+                }
+                if let Some(tm) = &row.record.timing {
+                    let stages = timing_summary(tm);
+                    if !stages.is_empty() {
+                        list.item(t(zh, "Timing (ms)", "连接各阶段耗时 (ms)"))
+                            .text(stages);
+                    }
+                }
+            }
             list.item(t(zh, "Network / Type", "网络 / 类型"))
                 .text(format!("{} / {}", m.network, m.conn_type));
         });
-        let _ = theme;
     });
 }
 
@@ -386,4 +400,18 @@ fn narrow_list(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, rows: &[Arc<Conne
                     }
                 });
         });
+}
+
+fn timing_summary(tm: &rclash_core::models::ConnectionTiming) -> String {
+    let mut parts = Vec::new();
+    if let (Some(a), Some(b)) = (tm.dns_start, tm.dns_end) {
+        parts.push(format!("DNS {}ms", (b - a).max(0) / 1000));
+    }
+    if let (Some(s), Some(c)) = (tm.dial_start, tm.connected) {
+        parts.push(format!("TCP {}ms", (c - s).max(0) / 1000));
+    }
+    if let (Some(d), Some(tls)) = (tm.dial_start, tm.tls) {
+        parts.push(format!("TLS {}ms", (tls - d).max(0) / 1000));
+    }
+    parts.join(" · ")
 }
