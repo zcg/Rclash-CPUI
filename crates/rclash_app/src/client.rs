@@ -187,6 +187,12 @@ pub enum Event {
     WatchdogTick {
         generation: u64,
     },
+    CapabilityResult {
+        cap: String,
+        unsupported: bool,
+        message: Option<String>,
+        error: Option<String>,
+    },
     InterfaceApplied {
         ok: bool,
         message: String,
@@ -1296,6 +1302,29 @@ impl Client {
                 Event::WatchdogTick { generation } => {
                     self.handle_watchdog_tick(generation);
                 }
+                Event::CapabilityResult {
+                    cap,
+                    unsupported,
+                    message,
+                    error,
+                } => {
+                    if unsupported {
+                        match cap.as_str() {
+                            "rules" => self.capabilities.can_disable_rules = false,
+                            "cache" => self.capabilities.can_flush_caches = false,
+                            "dns" => self.capabilities.can_query_dns = false,
+                            "health" => self.capabilities.can_healthcheck_providers = false,
+                            _ => {}
+                        }
+                    }
+                    if let Some(msg) = message {
+                        self.notice = Some(msg);
+                        self.last_error = None;
+                    }
+                    if let Some(err) = error {
+                        self.notice = Some(err);
+                    }
+                }
                 Event::InterfaceApplied { ok, message } => {
                     self.interface_busy = false;
                     if ok {
@@ -1602,6 +1631,46 @@ impl Client {
         });
     }
 
+    fn run_cap_action<F>(&self, cap_kind: &'static str, fut: F)
+    where
+        F: std::future::Future<Output = Result<Option<String>, rclash_core::CoreError>>
+            + Send
+            + 'static,
+    {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let (message, error, unsupported) = match fut.await {
+                Ok(m) => (m, None, false),
+                Err(err) => {
+                    let txt = err.to_string();
+                    let unsup = matches!(err, rclash_core::CoreError::Unsupported(_))
+                        || txt.contains("404")
+                        || txt.contains("501");
+                    (
+                        None,
+                        Some(if unsup {
+                            "当前内核不支持该功能（已自动禁用此按钮）".to_string()
+                        } else {
+                            txt
+                        }),
+                        unsup,
+                    )
+                }
+            };
+            emit(
+                &tx,
+                &waker,
+                Event::CapabilityResult {
+                    cap: cap_kind.to_owned(),
+                    unsupported,
+                    message,
+                    error,
+                },
+            );
+        });
+    }
+
     pub fn select_proxy(&mut self, group: String, node: String) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -1754,6 +1823,75 @@ impl Client {
         self.run_action(false, async move {
             backend.close_connection(id).await?;
             Ok(None)
+        });
+    }
+
+    pub fn set_rule_disabled(&mut self, index: usize, disabled: bool) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_cap_action("rules", async move {
+            backend.set_rule_disabled(index, disabled).await?;
+            Ok(Some(if disabled {
+                "规则已临时禁用（重启或重载配置后恢复）".into()
+            } else {
+                "规则已重新启用".into()
+            }))
+        });
+    }
+
+    pub fn flush_dns_cache(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_cap_action("cache", async move {
+            backend.flush_dns_cache().await?;
+            Ok(Some("DNS 缓存已清空".into()))
+        });
+    }
+
+    pub fn flush_fake_ip_cache(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_cap_action("cache", async move {
+            backend.flush_fake_ip_cache().await?;
+            Ok(Some("fake-ip 缓存已清空".into()))
+        });
+    }
+
+    pub fn query_dns(&mut self, name: &str, qtype: &str) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let qname = name.trim().to_owned();
+        if qname.is_empty() {
+            return;
+        }
+        let qt = qtype.trim().to_owned();
+        self.run_cap_action("dns", async move {
+            let records = backend.query_dns(&qname, &qt).await?;
+            if records.is_empty() {
+                Ok(Some(format!("DNS {} → 未返回记录", qname)))
+            } else {
+                let list = records
+                    .iter()
+                    .take(6)
+                    .map(|r| format!("{} (TTL {}s)", r.data, r.ttl))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Ok(Some(format!("DNS {} → {}", qname, list)))
+            }
+        });
+    }
+
+    pub fn healthcheck_provider(&mut self, name: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.run_cap_action("health", async move {
+            backend.healthcheck_provider(name).await?;
+            Ok(Some("提供者健康检查已触发".into()))
         });
     }
 

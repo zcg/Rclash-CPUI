@@ -34,6 +34,8 @@ fn make_connections(count: usize) -> ConnectionSnapshot {
             rule: "DOMAIN-SUFFIX".into(),
             rule_payload: "example.com".into(),
             rule_index: None,
+                failure: None,
+                timing: None,
         })
         .collect();
     ConnectionSnapshot {

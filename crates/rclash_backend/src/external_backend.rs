@@ -155,6 +155,39 @@ macro_rules! forward_core_backend {
                     self.client.subscribe_connections()
                 }
 
+                fn set_rule_disabled(
+                    &self,
+                    index: usize,
+                    disabled: bool,
+                ) -> BoxFuture<'_, Result<(), CoreError>> {
+                    Box::pin(async move { self.client.set_rule_disabled(index, disabled).await })
+                }
+
+                fn flush_dns_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+                    Box::pin(async move { self.client.flush_dns_cache().await })
+                }
+
+                fn flush_fake_ip_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+                    Box::pin(async move { self.client.flush_fake_ip_cache().await })
+                }
+
+                fn query_dns(
+                    &self,
+                    name: &str,
+                    qtype: &str,
+                ) -> BoxFuture<'_, Result<Vec<rclash_core::models::DnsRecord>, CoreError>> {
+                    let n = name.to_owned();
+                    let q = qtype.to_owned();
+                    Box::pin(async move { self.client.query_dns(&n, &q).await })
+                }
+
+                fn healthcheck_provider(
+                    &self,
+                    name: String,
+                ) -> BoxFuture<'_, Result<(), CoreError>> {
+                    Box::pin(async move { self.client.healthcheck_provider(&name).await })
+                }
+
                 fn subscribe_logs(
                     &self,
                     level: LogLevel,

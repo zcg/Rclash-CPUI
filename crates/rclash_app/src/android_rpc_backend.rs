@@ -610,6 +610,8 @@ fn parse_conn_record(v: &Value) -> ConnectionRecord {
         rule: (v.get("rule").and_then(|x| x.as_str()).unwrap_or("")).into(),
         rule_payload: (v.get("rulePayload").and_then(|x| x.as_str()).unwrap_or("")).into(),
         rule_index: None,
+                failure: None,
+                timing: None,
     }
 }
 
@@ -1302,6 +1304,8 @@ impl CoreBackend for AndroidRpcBackend {
                     payload: (r.get("payload").and_then(|x| x.as_str()).unwrap_or("")).into(),
                     proxy: (r.get("target").and_then(|x| x.as_str()).unwrap_or("")).into(),
                     size: None,
+                    index: None,
+                    extra: None,
                 })
                 .collect())
         })

@@ -168,6 +168,68 @@ impl MihomoClient {
             .collect())
     }
 
+    pub async fn set_rule_disabled(&self, index: usize, disabled: bool) -> Result<(), CoreError> {
+        let body = serde_json::to_vec(&serde_json::json!({ index.to_string(): disabled }))
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        self.transport
+            .request(Method::PATCH, "/rules/disable", Some(body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn flush_dns_cache(&self) -> Result<(), CoreError> {
+        self.transport
+            .request(Method::POST, "/cache/dns/flush", Some(Vec::new()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn flush_fake_ip_cache(&self) -> Result<(), CoreError> {
+        self.transport
+            .request(Method::POST, "/cache/fakeip/flush", Some(Vec::new()))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn query_dns(
+        &self,
+        name: &str,
+        qtype: &str,
+    ) -> Result<Vec<rclash_core::models::DnsRecord>, CoreError> {
+        let mut enc = String::new();
+        for b in name.as_bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_') {
+                enc.push(*b as char);
+            } else {
+                enc.push_str(&format!("%{:02X}", b));
+            }
+        }
+        let qt = if qtype.trim().is_empty() {
+            "A"
+        } else {
+            qtype.trim()
+        };
+        let path = format!("/dns/query?name={enc}&type={qt}");
+        let bytes = self.transport.request(Method::GET, &path, None).await?;
+        #[derive(serde::Deserialize)]
+        struct DnsQueryResponse {
+            #[serde(default)]
+            answers: Vec<rclash_core::models::DnsRecord>,
+        }
+        let parsed: DnsQueryResponse =
+            serde_json::from_slice(&bytes).map_err(|e| CoreError::Serialization(e.to_string()))?;
+        Ok(parsed.answers)
+    }
+
+    pub async fn healthcheck_provider(&self, name: &str) -> Result<(), CoreError> {
+        let path = format!(
+            "/providers/proxies/{}/healthcheck",
+            encode_path_segment(name)
+        );
+        self.transport.request(Method::GET, &path, None).await?;
+        Ok(())
+    }
+
     pub async fn refresh_proxy_provider(&self, name: &str) -> Result<(), CoreError> {
         let path = format!("/providers/proxies/{}", encode_path_segment(name));
         self.transport.request(Method::PUT, &path, None).await?;

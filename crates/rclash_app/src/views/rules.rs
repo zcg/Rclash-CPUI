@@ -1,4 +1,4 @@
-use super::t;
+use super::{block, t};
 use crate::app::RclashApp;
 use cpui::{Align, IconName, Sort, SortDirection as UiSortDir, TableColumn, Ui};
 use std::sync::Arc;
@@ -37,7 +37,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         "rules-hits-cache",
         || Arc::new((0u64, 0usize, Vec::new())),
         |c| {
-            if now_ms.saturating_sub(c.0) > 500 || c.2.len() != total_rules {
+            if now_ms.saturating_sub(c.0) > 1000 || c.2.len() != total_rules {
                 *c = Arc::new(compute_hits(app, total_rules, now_ms));
             }
             Arc::clone(c)
@@ -54,10 +54,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     };
 
     let query = app.client.rules_search.trim().to_lowercase();
-    // Sort mode: 0 = config order, 1 = hits desc, 2 = hits asc, 3 = type asc, 4 = payload asc.
     let mut sort_mode: i32 = ui.local("rules-sort-mode", || 0);
-    let mut sort_changed = false;
-
     let mut indices: Vec<usize> = app
         .client
         .rules
@@ -85,7 +82,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 t(zh, "Showing", "显示"),
                 indices.len(),
                 total_rules,
-                t(zh, "Tracked connections", "统计连接数"),
+                t(zh, "Total hits", "总命中"),
                 attributed
             ))
             .text_sm()
@@ -93,7 +90,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .muted();
             ui.row().gap(8).items_center().flex_wrap().children(|ui| {
                 let label = match sort_mode {
-                    1 => t(zh, "Hits ↓ (click for ↑)", "命中率 ↓（点此切为升序）"),
+                    1 => t(zh, "Hits ↓ (click for ↑)", "命中率 ↓（点此升序）"),
                     2 => t(zh, "Hits ↑ (click to reset)", "命中率 ↑（点此恢复原顺序）"),
                     _ => t(zh, "Sort by hit rate", "按命中率排序"),
                 };
@@ -109,7 +106,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         2 => 0,
                         _ => 1,
                     };
-                    sort_changed = true;
+                    ui.local_mut("rules-sort-mode", || 0, |v| *v = sort_mode);
                 }
                 if sort_mode != 0
                     && ui
@@ -118,77 +115,102 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         .small()
                         .clicked()
                 {
-                    sort_mode = 0;
-                    sort_changed = true;
+                    ui.local_mut("rules-sort-mode", || 0, |v| *v = 0);
                 }
             });
         });
-    if sort_changed {
-        ui.local_mut("rules-sort-mode", || 0, |v| *v = sort_mode);
-        apply_sort(&mut indices, sort_mode, app, hits);
-    }
+
+    network_tools(app, ui, zh);
 
     if !app.client.rule_providers.is_empty() {
         providers_accordion(app, ui, zh);
     }
 
-    if narrow || ui.available_width() < 600.0 {
-        let rules = &app.client.rules;
+    let can_toggle = app.client.capabilities.can_disable_rules;
+    let narrow = narrow || ui.available_width() < 640.0;
+    if narrow {
+        let rules: Vec<_> = app.client.rules.iter().cloned().collect();
         ui.list(indices.len())
-            .row_height(48)
+            .row_height(52)
             .h_fill()
             .bordered()
             .rounded_md()
             .scrollbar_gutter()
-            .show(|ui, i| {
+            .show(move |ui, i| {
                 let ri = indices[i];
                 let rule = &rules[ri];
                 let h = hits[ri];
-                ui.column()
+                let disabled = rule.extra.as_ref().is_some_and(|e| e.disabled);
+                let target = rule.index.unwrap_or(ri);
+                ui.row()
                     .w_fill()
                     .h_fill()
                     .px(10)
-                    .justify_center()
-                    .gap(3)
+                    .gap(8)
+                    .items_center()
                     .children(|ui| {
-                        ui.text(if rule.payload.is_empty() {
-                            "—"
-                        } else {
-                            rule.payload.as_str()
-                        })
-                        .text_sm()
-                        .mono()
-                        .font_medium()
-                        .w_fill()
-                        .truncate();
-                        ui.text(format!(
-                            "{}  →  {}   ·   {:.1}% ({})",
-                            rule.rule_type,
-                            rule.proxy,
-                            pct_of(h),
-                            h
-                        ))
-                        .text_sm()
-                        .muted()
-                        .truncate();
+                        ui.column().w_fill().justify_center().gap(3).children(|ui| {
+                            let label = if rule.payload.is_empty() {
+                                "—"
+                            } else {
+                                rule.payload.as_str()
+                            };
+                            ui.text(label)
+                                .text_sm()
+                                .mono()
+                                .font_medium()
+                                .w_fill()
+                                .truncate();
+                            ui.text(format!(
+                                "{} → {} · {:.1}% ({}){}",
+                                rule.rule_type,
+                                rule.proxy,
+                                pct_of(h),
+                                h,
+                                if disabled { " · 已禁用" } else { "" }
+                            ))
+                            .text_sm()
+                            .muted()
+                            .truncate();
+                        });
+                        if can_toggle
+                            && ui
+                                .button(if disabled {
+                                    t(zh, "Enable", "启用")
+                                } else {
+                                    t(zh, "Disable", "禁用")
+                                })
+                                .ghost()
+                                .small()
+                                .clicked()
+                        {
+                            app.client.set_rule_disabled(target, !disabled);
+                        }
                     });
             });
         return;
     }
 
-    let columns = [
-        TableColumn::new(t(zh, "Type", "类型")).sortable().w(136),
+    let mut columns = vec![
+        TableColumn::new(t(zh, "Type", "类型")).sortable().w(124),
         TableColumn::new(t(zh, "Payload", "匹配内容"))
             .sortable()
             .w_fill(),
         TableColumn::new(t(zh, "Target", "目标策略"))
             .align(Align::End)
-            .w(170),
+            .w(150),
         TableColumn::new(t(zh, "Hits", "命中率"))
             .sortable()
             .align(Align::End)
-            .w(148),
+            .w(136),
     ];
+    if can_toggle {
+        columns.push(
+            TableColumn::new(t(zh, "Action", "操作"))
+                .align(Align::End)
+                .w(86),
+        );
+    }
     let mut sort: Option<Sort> = match sort_mode {
         1 => Some(Sort::descending(3)),
         2 => Some(Sort::ascending(3)),
@@ -196,39 +218,117 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         4 => Some(Sort::ascending(1)),
         _ => None,
     };
-    let rules = &app.client.rules;
+    let rules: Vec<_> = app.client.rules.iter().cloned().collect();
     let res = ui
         .table(&columns, indices.len())
-        .row_height(28)
+        .row_height(30)
         .h_fill()
         .scrollbar_gutter()
         .sort(&mut sort)
-        .show(|row, i| {
+        .show(move |row, i| {
             let ri = indices[i];
             let rule = &rules[ri];
             let h = hits[ri];
+            let disabled = rule.extra.as_ref().is_some_and(|e| e.disabled);
             row.cell(|ui| {
                 let accent = ui.theme().accent;
                 ui.text(&rule.rule_type).text_sm().mono().text_color(accent);
             });
-            row.text(&rule.payload).mono().truncate();
+            if disabled {
+                row.text(&rule.payload).muted().mono().truncate();
+            } else {
+                row.text(&rule.payload).mono().truncate();
+            }
             row.text(&rule.proxy).font_medium();
             row.text(format!("{:.1}% ({})", pct_of(h), h))
                 .mono()
                 .text_sm();
+            if can_toggle {
+                let target = rule.index.unwrap_or(ri);
+                row.cell(|ui| {
+                    if ui
+                        .button(if disabled {
+                            t(zh, "Enable", "启用")
+                        } else {
+                            t(zh, "Disable", "禁用")
+                        })
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        app.client.set_rule_disabled(target, !disabled);
+                    }
+                });
+            }
         });
     if res.sort_changed() {
-        let new_mode = match sort {
+        let m = match sort {
             Some(s) if s.column == 3 && matches!(s.direction, UiSortDir::Descending) => 1,
             Some(s) if s.column == 3 => 2,
             Some(s) if s.column == 0 && matches!(s.direction, UiSortDir::Ascending) => 3,
-            Some(s) if s.column == 0 => 5, // type desc -> keep simple config order
             Some(s) if s.column == 1 => 4,
             _ => 0,
         };
-        let new_mode = if new_mode == 5 { 0 } else { new_mode };
-        ui.local_mut("rules-sort-mode", || 0, |v| *v = new_mode);
+        ui.local_mut("rules-sort-mode", || 0, |v| *v = m);
     }
+}
+
+fn network_tools(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let can_cache = app.client.capabilities.can_flush_caches;
+    let can_dns_q = app.client.capabilities.can_query_dns;
+    if !can_cache && !can_dns_q {
+        return;
+    }
+
+    block(ui, t(zh, "Network diagnostics", "网络诊断"), "", |ui| {
+        ui.row()
+            .w_fill()
+            .gap(8)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                if can_cache {
+                    if ui
+                        .button(t(zh, "Flush DNS cache", "清空 DNS 缓存"))
+                        .outline()
+                        .small()
+                        .icon(IconName::Refresh)
+                        .clicked()
+                    {
+                        app.client.flush_dns_cache();
+                    }
+                    if ui
+                        .button(t(zh, "Flush fake-ip", "清空 fake-ip 缓存"))
+                        .outline()
+                        .small()
+                        .icon(IconName::Eraser)
+                        .clicked()
+                    {
+                        app.client.flush_fake_ip_cache();
+                    }
+                }
+                if can_dns_q {
+                    ui.row().w(280).children(|ui| {
+                        let mut domain: String = ui.local("rules-dns-q", String::new);
+                        ui.text_input(&mut domain)
+                            .placeholder(t(zh, "Domain e.g. google.com", "输入域名如 google.com"))
+                            .small()
+                            .w_fill()
+                            .changed();
+                        ui.local_mut("rules-dns-q", String::new, |v| *v = domain.clone());
+                        if ui
+                            .button(t(zh, "Query", "查询"))
+                            .primary()
+                            .small()
+                            .disabled(domain.trim().is_empty())
+                            .clicked()
+                        {
+                            app.client.query_dns(&domain, "A");
+                        }
+                    });
+                }
+            });
+    });
 }
 
 fn apply_sort(indices: &mut Vec<usize>, mode: i32, app: &RclashApp, hits: &[usize]) {
@@ -252,6 +352,24 @@ fn apply_sort(indices: &mut Vec<usize>, mode: i32, app: &RclashApp, hits: &[usiz
 }
 
 fn compute_hits(app: &RclashApp, total_rules: usize, now_ms: u64) -> (u64, usize, Vec<usize>) {
+    let has_kernel_hits = app
+        .client
+        .rules
+        .iter()
+        .any(|r| r.extra.as_ref().and_then(|e| e.hit_count).is_some());
+    if has_kernel_hits {
+        let mut hits = vec![0usize; total_rules];
+        let mut sum = 0usize;
+        for (i, r) in app.client.rules.iter().enumerate().take(total_rules) {
+            if let Some(cnt) = r.extra.as_ref().and_then(|e| e.hit_count) {
+                let c = cnt.min(usize::MAX as u64) as usize;
+                hits[i] = c;
+                sum = sum.saturating_add(c);
+            }
+        }
+        return (now_ms, sum, hits);
+    }
+
     let mut hits = vec![0usize; total_rules];
     let all_conns = app
         .client
@@ -291,6 +409,7 @@ fn providers_accordion(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         t(zh, "Rule providers", "规则提供者"),
         providers.len()
     );
+    let can_health = app.client.capabilities.can_healthcheck_providers;
     ui.accordion().children(|a| {
         a.item(title).children(|ui| {
             ui.column().w_fill().gap(4).children(|ui| {
@@ -314,6 +433,7 @@ fn providers_accordion(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                             {
                                 app.client.refresh_rule_provider(p.name.clone());
                             }
+                            let _ = can_health;
                         });
                 }
             });

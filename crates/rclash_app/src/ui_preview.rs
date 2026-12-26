@@ -202,6 +202,16 @@ impl PreviewBackend {
                 rule: (*rule).into(),
                 rule_payload: (*host).into(),
                 rule_index: Some(i as u32),
+                failure: None,
+                timing: Some(rclash_core::models::ConnectionTiming {
+                    accepted: Some(1_760_000_000_000),
+                    dns_start: Some(200),
+                    dns_end: Some(14_000),
+                    routed: Some(15_000),
+                    dial_start: Some(16_000),
+                    connected: Some(142_000),
+                    tls: Some(168_000),
+                }),
             });
         }
         Self {
@@ -281,6 +291,11 @@ impl CoreBackend for PreviewBackend {
             can_control_sysproxy: true,
             can_control_tun: true,
             allow_runtime_config_patch: true,
+            can_disable_rules: true,
+            can_flush_caches: true,
+            can_query_dns: true,
+            can_inspect_connections: true,
+            can_healthcheck_providers: true,
         }
     }
 
@@ -431,6 +446,12 @@ impl CoreBackend for PreviewBackend {
                     payload: p.into(),
                     proxy: target.into(),
                     size: None,
+                    index: Some(0),
+                    extra: Some(rclash_core::models::RuleExtra {
+                        disabled: false,
+                        hit_count: Some(42),
+                        miss_count: Some(1),
+                    }),
                 })
                 .collect())
         })

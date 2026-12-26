@@ -657,6 +657,46 @@ pub struct ConnectionRecord {
     pub rule_payload: SmolStr,
     #[serde(default, alias = "ruleIndex")]
     pub rule_index: Option<u32>,
+    #[serde(default)]
+    pub failure: Option<ConnectionFailure>,
+    #[serde(default)]
+    pub timing: Option<ConnectionTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionFailure {
+    pub kind: Option<String>,
+    pub message: Option<String>,
+}
+
+impl std::fmt::Display for ConnectionFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.kind, &self.message) {
+            (Some(k), Some(m)) if !m.is_empty() => write!(f, "{k}: {m}"),
+            (Some(k), _) => write!(f, "{k}"),
+            (_, Some(m)) => write!(f, "{m}"),
+            _ => write!(f, "dial failed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionTiming {
+    pub accepted: Option<i64>,
+    #[serde(rename = "dnsStart", alias = "dns_start")]
+    pub dns_start: Option<i64>,
+    #[serde(rename = "dnsEnd", alias = "dns_end")]
+    pub dns_end: Option<i64>,
+    #[serde(rename = "routed")]
+    pub routed: Option<i64>,
+    #[serde(rename = "dialStart", alias = "dial_start")]
+    pub dial_start: Option<i64>,
+    #[serde(rename = "connected")]
+    pub connected: Option<i64>,
+    #[serde(rename = "tls")]
+    pub tls: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -790,6 +830,20 @@ pub struct RuleEntry {
     pub payload: SmolStr,
     pub proxy: SmolStr,
     pub size: Option<i64>,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub extra: Option<RuleExtra>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleExtra {
+    pub disabled: bool,
+    #[serde(rename = "hitCount")]
+    pub hit_count: Option<u64>,
+    #[serde(rename = "missCount")]
+    pub miss_count: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1105,4 +1159,13 @@ mod tests {
         );
         assert_eq!(snapshot.resolve_node_delay("GroupA"), None);
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsRecord {
+    pub name: String,
+    pub rtype: u16,
+    pub ttl: u32,
+    pub data: String,
 }

@@ -55,6 +55,59 @@ pub trait CoreBackend: Send + Sync {
     fn subscribe_proxy_updates(&self) -> BoxStream<'static, ()> {
         Box::pin(futures::stream::pending())
     }
+
+    /// Enable/disable a rule by index (Concord & Mihomo). Default: unsupported.
+    fn set_rule_disabled(
+        &self,
+        _index: usize,
+        _disabled: bool,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "rule disable not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Flush DNS cache. Default: unsupported.
+    fn flush_dns_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "DNS cache flush not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Flush fake-IP cache. Default: unsupported.
+    fn flush_fake_ip_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "fake-ip cache flush not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Run a DNS query through the core's resolver (Concord). Default: unsupported.
+    fn query_dns(
+        &self,
+        _name: &str,
+        _qtype: &str,
+    ) -> BoxFuture<'_, Result<Vec<crate::models::DnsRecord>, CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "DNS query diagnostics not supported by this backend".into(),
+            ))
+        })
+    }
+
+    /// Trigger provider health check (Concord & Mihomo). Default: unsupported.
+    fn healthcheck_provider(&self, _name: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "provider health check not supported by this backend".into(),
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
