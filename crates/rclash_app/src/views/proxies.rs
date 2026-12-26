@@ -518,6 +518,7 @@ fn delay_text(delay: Option<u32>) -> String {
 }
 
 fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &[ProxyProvider]) {
+    let can_health = app.client.capabilities.can_healthcheck_providers;
     let border = ui.theme().border;
     ui.container(Style::default().w_fill().h(1).bg(border))
         .children(|_| {});
@@ -564,6 +565,18 @@ fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &
                         .muted();
                     }
                     ui.spacer();
+                    if can_health {
+                        let pname = p.name.clone();
+                        if ui
+                            .button(t(zh, "Healthcheck", "健康检查"))
+                            .small()
+                            .outline()
+                            .icon(IconName::Zap)
+                            .clicked()
+                        {
+                            app.client.healthcheck_provider(pname);
+                        }
+                    }
                     if ui
                         .button(t(zh, "Refresh", "刷新"))
                         .icon(IconName::Refresh)
