@@ -53,7 +53,31 @@ impl BackendCapabilities {
         }
     }
 
-    /// Applies the engine-specific feature matrix for a known engine kind.
+    /// Detects the real core implementation from `/version` output (with optional engine hint).
+    /// Concord reports e.g. "0.1.0" with CORE_NAME; clients often return "Concord ..." or "Mihomo" / "mihomo" / "Clash.Meta".
+    pub fn detect_engine_kind(engine_hint: &str, version_str: &str) -> &'static str {
+        let v = version_str.to_ascii_lowercase();
+        if v.contains("concord") {
+            return "concord";
+        }
+        if v.contains("mihomo") || v.contains("clash.meta") || v.contains("metacubex") {
+            return "mihomo";
+        }
+        if v.contains("meow") {
+            return "meow";
+        }
+        if v.contains("clash.rs") || v.contains("clash-rs") || v.contains("clashrs") {
+            return "clash-rs";
+        }
+        match engine_hint.trim().to_ascii_lowercase().as_str() {
+            "concord" => "concord",
+            "mihomo" | "clash" => "mihomo",
+            "meow" | "meow-rs" => "meow",
+            "clashrs" | "clash_rs" | "clash.rs" => "clash-rs",
+            _ => "unknown",
+        }
+    }
+
     pub fn apply_engine_features(&mut self, engine: &str) {
         let e = engine.trim().to_ascii_lowercase();
         match e.as_str() {
@@ -88,6 +112,31 @@ mod tests {
     use super::*;
     use crate::models::{EndpointTransport, TlsMode};
     use std::path::PathBuf;
+
+    #[test]
+    fn engine_feature_matrix_matches_multikernel_differences() {
+        let mut c = BackendCapabilities::default();
+        c.apply_engine_features("concord");
+        assert!(c.can_query_dns && c.can_inspect_connections && c.can_disable_rules);
+
+        let mut m = BackendCapabilities::default();
+        m.apply_engine_features("mihomo");
+        assert!(!m.can_query_dns && !m.can_inspect_connections);
+        assert!(m.can_disable_rules && m.can_flush_caches && m.can_healthcheck_providers);
+
+        let mut meow = BackendCapabilities::default();
+        meow.apply_engine_features("meow");
+        assert!(!meow.can_disable_rules && !meow.can_flush_caches);
+
+        assert_eq!(
+            BackendCapabilities::detect_engine_kind("mihomo", "Concord 0.1.0"),
+            "concord"
+        );
+        assert_eq!(
+            BackendCapabilities::detect_engine_kind("concord", "Mihomo v1.19"),
+            "mihomo"
+        );
+    }
 
     #[test]
     fn capabilities_three_modes() {

@@ -934,13 +934,20 @@ impl Client {
         // Apply engine-specific feature matrix: Concord unlocks its full API set, Mihomo
         // unlocks cache flush & rule disable, meow/clash-rs keep minimal compatible features.
         // Remote/external endpoints only unlock features that don't assume local privileges.
-        let is_external = !caps.is_managed;
-        if !is_external {
-            let engine = self.prefs.core_engine.display_name();
-            caps.apply_engine_features(engine);
-        } else if let Some(v) = &self.version {
-            caps.apply_engine_features(&v.version);
-        }
+        // Engine hint for managed local cores comes from prefs, but real /version string
+        // (arriving in snapshot) overrides it via apply_detected_engine_features.
+        let hint = if caps.is_managed {
+            self.prefs.core_engine.display_name()
+        } else {
+            ""
+        };
+        let vstr = self
+            .version
+            .as_ref()
+            .map(|v| v.version.as_str())
+            .unwrap_or("");
+        let kind = rclash_core::capabilities::BackendCapabilities::detect_engine_kind(hint, vstr);
+        caps.apply_engine_features(kind);
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
@@ -1619,6 +1626,16 @@ impl Client {
 
     fn apply_snapshot(&mut self, data: SnapshotData) {
         if let Some(version) = data.version {
+            let hint = if self.prefs.managed_mode_enabled {
+                self.prefs.core_engine.display_name()
+            } else {
+                ""
+            };
+            let kind = rclash_core::capabilities::BackendCapabilities::detect_engine_kind(
+                hint,
+                &version.version,
+            );
+            self.capabilities.apply_engine_features(kind);
             self.version = Some(version);
         }
         if let Some(config) = data.config {
