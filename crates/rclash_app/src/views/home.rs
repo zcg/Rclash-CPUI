@@ -609,19 +609,11 @@ fn quick_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .muted();
             return;
         }
-        let avail = ui.available_width();
-        let columns = (((avail + 12.0) / 215.0).floor() as usize).clamp(1, 4);
-        for chunk in names.chunks(columns) {
-            ui.row().w_fill().gap(10).children(|ui| {
-                for name in chunk {
-                    home_node_cell(app, ui, &group, name, zh);
-                }
-                for _ in chunk.len()..columns {
-                    ui.container(Style::default().w_fill().h(40))
-                        .children(|_| {});
-                }
-            });
-        }
+        ui.grid(215).gap(10).children(|ui| {
+            for name in &names {
+                home_node_cell(app, ui, &group, name, zh);
+            }
+        });
     });
 }
 
@@ -759,19 +751,11 @@ fn quick_global_nodes(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         icon: String::new(),
         delay: None,
     };
-    let avail = ui.available_width();
-    let columns = (((avail + 12.0) / 215.0).floor() as usize).clamp(1, 4);
-    for chunk in names.chunks(columns) {
-        ui.row().w_fill().gap(10).children(|ui| {
-            for name in chunk {
-                home_node_cell(app, ui, &synthetic, name, zh);
-            }
-            for _ in chunk.len()..columns {
-                ui.container(Style::default().w_fill().h(40))
-                    .children(|_| {});
-            }
-        });
-    }
+    ui.grid(215).gap(10).children(|ui| {
+        for name in &names {
+            home_node_cell(app, ui, &synthetic, name, zh);
+        }
+    });
 }
 
 fn delay_label(delay: Option<u32>) -> String {
@@ -810,51 +794,44 @@ fn service_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 .text_sm()
                 .muted();
         }
-        let cols = if ui.available_width() < 420.0 { 1 } else { 2 };
-        for chunk in probes.chunks(cols) {
-            ui.row().w_fill().gap(12).children(|ui| {
-                for probe in chunk {
-                    let theme = ui.theme();
-                    let (text, color) = match probe.status {
-                        ServiceProbeStatus::Idle => ("—".to_owned(), theme.muted_foreground),
-                        ServiceProbeStatus::Probing => ("…".to_owned(), theme.muted_foreground),
-                        ServiceProbeStatus::Ok(ms) => {
-                            (format!("{ms} ms"), delay_color(&theme, Some(ms)))
-                        }
-                        ServiceProbeStatus::Failed => {
-                            (t(zh, "Failed", "失败").to_owned(), theme.danger)
-                        }
-                    };
-                    let id = probe.id;
-                    let (_, resp) = ui
-                        .row()
-                        .w_fill()
-                        .h(36)
-                        .px(10)
-                        .gap(8)
-                        .items_center()
-                        .rounded(theme.radius)
-                        .bg(theme.surface)
-                        .border(1, theme.border)
-                        .hover(move |s| s.bg(theme.muted))
-                        .children_with_response(|ui| {
-                            ui.text(probe.name).w_fill().text_sm().truncate();
-                            ui.text(text)
-                                .text_sm()
-                                .mono()
-                                .tabular_nums(true)
-                                .text_color(color);
-                        });
-                    if resp.clicked() {
-                        app.client.probe_service_statuses(Some(id));
+        ui.grid(200).gap(12).children(|ui| {
+            for probe in &probes {
+                let theme = ui.theme();
+                let (text, color) = match probe.status {
+                    ServiceProbeStatus::Idle => ("—".to_owned(), theme.muted_foreground),
+                    ServiceProbeStatus::Probing => ("…".to_owned(), theme.muted_foreground),
+                    ServiceProbeStatus::Ok(ms) => {
+                        (format!("{ms} ms"), delay_color(&theme, Some(ms)))
                     }
+                    ServiceProbeStatus::Failed => {
+                        (t(zh, "Failed", "失败").to_owned(), theme.danger)
+                    }
+                };
+                let id = probe.id;
+                let (_, resp) = ui
+                    .row()
+                    .w_fill()
+                    .h(36)
+                    .px(10)
+                    .gap(8)
+                    .items_center()
+                    .rounded(theme.radius)
+                    .bg(theme.surface)
+                    .border(1, theme.border)
+                    .hover(move |s| s.bg(theme.muted))
+                    .children_with_response(|ui| {
+                        ui.text(probe.name).w_fill().text_sm().truncate();
+                        ui.text(text)
+                            .text_sm()
+                            .mono()
+                            .tabular_nums(true)
+                            .text_color(color);
+                    });
+                if resp.clicked() {
+                    app.client.probe_service_statuses(Some(id));
                 }
-                for _ in chunk.len()..cols {
-                    ui.container(Style::default().w_fill().h(36))
-                        .children(|_| {});
-                }
-            });
-        }
+            }
+        });
     });
 }
 

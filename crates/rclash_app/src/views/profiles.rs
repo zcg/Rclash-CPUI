@@ -417,7 +417,7 @@ fn endpoints_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 ui.empty(t(zh, "No remote endpoints", "暂无远程端点"));
             }
             let theme = ui.theme();
-            ui.column().w_fill().gap(8).children(|ui| {
+            ui.grid(320).gap(8).children(|ui| {
                 for endpoint in endpoints.iter() {
                     let active = active_id.as_deref() == Some(endpoint.id.as_str());
                     let connected = active && app.client.health == Health::Connected;
@@ -527,37 +527,42 @@ fn editor_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         return;
     }
     let theme = ui.theme();
-    ui.row().w_fill().gap(8).items_center().children(|ui| {
-        ui.text(&app.client.editor_name)
-            .font_semibold()
-            .w_fill()
-            .truncate();
-        if app.client.editor_dirty {
-            ui.badge(t(zh, "Unsaved", "未保存")).warning();
-        }
-        if ui
-            .button(t(zh, "Save", "保存"))
-            .icon(IconName::Save)
-            .primary()
-            .small()
-            .clicked()
-        {
-            app.client.save_editor();
-        }
-        if ui
-            .button(t(zh, "Validate", "校验预览"))
-            .icon(IconName::Check)
-            .outline()
-            .small()
-            .clicked()
-        {
-            app.client.run_preview();
-        }
-        if ui.button(t(zh, "Close", "关闭")).ghost().small().clicked() {
-            app.client.editor_profile_id = None;
-            app.client.profiles_tab = ProfilesTab::Managed;
-        }
-    });
+    ui.row()
+        .w_fill()
+        .gap(8)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            ui.text(&app.client.editor_name)
+                .font_semibold()
+                .w_fill()
+                .truncate();
+            if app.client.editor_dirty {
+                ui.badge(t(zh, "Unsaved", "未保存")).warning();
+            }
+            if ui
+                .button(t(zh, "Save", "保存"))
+                .icon(IconName::Save)
+                .primary()
+                .small()
+                .clicked()
+            {
+                app.client.save_editor();
+            }
+            if ui
+                .button(t(zh, "Validate", "校验预览"))
+                .icon(IconName::Check)
+                .outline()
+                .small()
+                .clicked()
+            {
+                app.client.run_preview();
+            }
+            if ui.button(t(zh, "Close", "关闭")).ghost().small().clicked() {
+                app.client.editor_profile_id = None;
+                app.client.profiles_tab = ProfilesTab::Managed;
+            }
+        });
     if ui
         .textarea(&mut app.client.editor_content)
         .mono()

@@ -460,36 +460,29 @@ fn capabilities_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .text_sm()
         .mono()
         .muted();
-        let cols = if ui.available_width() < 480.0 { 1 } else { 2 };
         let theme = ui.theme();
-        for chunk in rows.chunks(cols) {
-            ui.row().w_fill().gap(8).children(|ui| {
-                for (name, on) in chunk {
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(8)
-                        .gap(8)
-                        .items_center()
-                        .justify_between()
-                        .rounded(theme.radius)
-                        .bg(theme.surface)
-                        .border(1, theme.border)
-                        .children(|ui| {
-                            ui.text(*name).text_sm().truncate();
-                            if *on {
-                                ui.badge(t(zh, "On", "已启用")).success();
-                            } else {
-                                ui.badge(t(zh, "Off", "不支持"));
-                            }
-                        });
-                }
-                for _ in chunk.len()..cols {
-                    ui.container(cpui::Style::default().w_fill().h(32))
-                        .children(|_| {});
-                }
-            });
-        }
+        ui.grid(280).gap(8).children(|ui| {
+            for (name, on) in rows {
+                ui.row()
+                    .w_fill()
+                    .px(10)
+                    .py(8)
+                    .gap(8)
+                    .items_center()
+                    .justify_between()
+                    .rounded(theme.radius)
+                    .bg(theme.surface)
+                    .border(1, theme.border)
+                    .children(|ui| {
+                        ui.text(name).text_sm().truncate();
+                        if on {
+                            ui.badge(t(zh, "On", "已启用")).success();
+                        } else {
+                            ui.badge(t(zh, "Off", "不支持"));
+                        }
+                    });
+            }
+        });
         ui.text(t(
             zh,
             "Capabilities are enabled from the detected engine and disabled automatically when the core rejects an API; unsupported actions are hidden instead of erroring.",
