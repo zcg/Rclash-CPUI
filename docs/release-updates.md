@@ -215,3 +215,27 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 ### 安装提示
 - Windows：先退出正在运行的 Rclash-CPUI（托盘 → 退出）再运行 setup.exe 覆盖安装。
 - Android：versionCode 6，可直接覆盖安装 arm64-v8a APK。
+
+## Rclash-CPUI v0.2.8-beta.9（Android 修复版：VPN 启动、配置校验与 RPC 能力）
+
+仅发布在个人 fork (`zcg/Rclash-CPUI`)。本版修复 beta.8 在 Android 上暴露的启动失败与校验报错，并补齐 Android 端的内核能力与若干解析缺陷。
+
+### 关键修复
+- **Android VPN 启动失败（`config.apply: missing field 'source'`）**：Concord 0.1.1 将 `config.apply` 参数改为 `{ source: ApplySource }`，不再接受 0.1.0 的 `profile` + `overlay`。Android 宿主改为把合并后的配置（mixed-port / log-level / 去掉 tun 段）写入 `profile.yaml`，以 `source.whole` 整份应用。已用官方 Concord 0.1.1 + 你的真实订阅配置在本地实测：配置正常加载、混合端口监听、代理转发成功（HTTP 204）。
+- **Android 编辑器「校验预览」报错**：不再返回 "Pipeline preview requires the desktop script runner and kernel validators."。改为调用内嵌 Concord 的 `config.validate` + `profile.inspect`，校验编辑器当前内容（未保存也可校验），通过时显示代理节点 / 策略组 / 规则数量，失败时列出具体错误。
+
+### Android 内核能力与解析修复
+- **新实现的能力（经 FFI JSON-RPC）**：清空 DNS 缓存（`dns.clearCache`）、清空 fake-ip 缓存（`dns.flushFakeIp`）、DNS 查询诊断（`dns.query`）、代理提供者健康检查（`provider.healthCheck`）。
+- **规则禁用开关在 Android 隐藏**：内嵌 FFI 协议没有规则禁用方法（仅 HTTP 控制器有），不再显示点了必失败的按钮；同时修复规则页 — Concord RPC 的规则字段名是 `kind` 而不是 `type`，之前规则类型全为空、命中率统计失效，现已恢复并带上规则序号。
+- **连接诊断**：Android 端连接记录现在解析 `ruleIndex`、`failure`（失败原因）与 `timing`（DNS/TCP/TLS 阶段耗时），详情面板与桌面一致。
+- **提供者更新时间**：Android 端 `updatedAt`（Unix 毫秒）按日期格式化显示。
+- **设置页内核识别**：Android 端「内核能力」区块正确显示 Concord 与各项能力开关状态。
+
+### Android 交互修复
+- 在 Android 上切换当前配置或保存编辑器后，若 VPN 已连接会自动重启 VPN 应用新配置（与桌面端重启内核一致）。
+- VPN 启动失败或被拒绝权限时：清除残留的「正在请求系统 VPN 权限并启动本地内核…」提示条，状态回到未连接，不再卡在「启动中」；JNI/编码等早期失败也会正确复位状态。
+- 修正 Android 英文界面下少量硬编码中文提示；概览页顶部不再为移动端渲染空的桌面开关行。
+
+### 安装提示
+- Windows：先退出正在运行的 Rclash-CPUI（托盘 → 退出）再运行 setup.exe 覆盖安装。
+- Android：versionCode 7，可直接覆盖安装 arm64-v8a APK。
