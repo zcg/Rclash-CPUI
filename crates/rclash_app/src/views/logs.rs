@@ -86,7 +86,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         }
     });
 
-    let min = level_rank(app.client.logs_level);
+    let min = level_rank(app.client.prefs.managed_log_level);
     let query = app.client.logs_search.trim().to_lowercase();
     let indices: Vec<usize> = app
         .client

@@ -147,3 +147,30 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 
 ### 说明
 - Windows 安装器 `setup.exe` 安装前请先从托盘正常退出旧客户端；Android 包 `versionCode=4` 可直接覆盖更新。
+
+
+## Rclash-CPUI v0.2.8-beta.7（Concord 0.1.1+3 升级 + 内核能力开放 + 编译缓存根治）
+
+仅发布在个人 fork (`zcg/Rclash-CPUI`)。
+
+### 核心升级：Concord 0.1.0 → 官方最新 v0.1.1+3
+- **Windows 桌面**：直接打包 Concord 官方预编译 `concord.exe`（v0.1.1+3，经官方 `SHA256SUMS` 校验），打包脚本已改为直接从 GitHub Release 下载预编译内核，**不再在本地重编 Concord**，打包速度从几十分钟缩到几分钟；附带 `concord_tsnet.dll` 支持模块。
+- **Android 移动端**：内嵌 `concord-android` / `concord-ffi` 源码 rev 升级到官方 `v0.1.1+3`（`fcd534e1`），并将 `vendor/concord` 补丁源码完整同步对齐官方 0.1.1+3。
+
+### 多内核能力矩阵与运行时自适应
+- `BackendCapabilities` 新增细粒度能力位（规则禁用、DNS/fake-ip 缓存清理、DNS 查询诊断、连接诊断、提供者健康检查），根据**实际 `/version` 返回值**识别 Concord / Mihomo / meow / clash-rs 点亮对应能力。
+- 运行时若内核返回 404 / 501 / Unsupported，客户端**自动熔断关闭对应按钮**（例如 Mihomo 嵌入式模式禁用规则 PATCH 接口时会自动隐藏开关），绝不报错弹窗。
+
+### 新增内核能力（在支持的内核上自动点亮）
+- **规则页**：
+  - 优先使用内核原生 `extra.hitCount` 统计真实命中率（比仅用当前连接推算更准确），保留旧内核回退方案；
+  - 新增「启用 / 禁用」单条规则开关（Concord & Mihomo 支持，禁用状态实时显示，重载配置自动恢复）；
+  - 新增「网络诊断」区：清空 DNS 缓存、清空 fake-ip 缓存（Concord & Mihomo），输入域名一键 DNS 查询诊断（Concord 专属，已适配官方 DoH `Answer`/`TTL` 格式）。
+- **连接页详情**：展示内核上报的拨号失败原因（`failure`）与连接各阶段耗时（DNS / TCP / TLS 毫秒数，`timing`），仅在有数据时展示。
+- **代理页**：代理提供者列表新增「健康检查」按钮（Concord & Mihomo 支持）。
+
+### 机制级 bug 修复与缓存收敛
+- **日志生命周期独立化**：日志 WebSocket 流从其他遥测流（流量/内存/连接）中独立出来，选中 `Silent` 或「暂停」时**立即物理断开日志订阅连接**（Concord 无订阅流时自动关闭 LogGate，彻底停止日志生成），不再连带重启其他流。
+- **网络环境隔离**：启动时清理进程残留的 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` 环境变量（可用 `RCLASH_ALLOW_ENV_PROXY=1` 豁免），非提权内核子进程同样剥离继承的外部代理环境变量；订阅 `AutoFallback` 直连首跳头超时从 30s 缩短至 12s 快速回退。
+- **反复全量编译根治**：发现并关闭全局 Cargo 配置 `[unstable] gc = true` 导致自动垃圾回收删除构建指纹（`.fingerprint`）的问题，在项目 `.cargo/config.toml` 中固定 `gc = false`，实测连续编译缓存命中（秒级增量）。
+- **设置页**：补充引擎/端口等改动「需重启内核生效」提示。

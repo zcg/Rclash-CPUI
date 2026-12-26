@@ -1,4 +1,4 @@
-use super::{block, t};
+use super::t;
 use crate::app::RclashApp;
 use cpui::{Align, IconName, Sort, SortDirection as UiSortDir, TableColumn, Ui};
 use std::sync::Arc;
@@ -68,7 +68,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         })
         .map(|(i, _)| i)
         .collect();
-    apply_sort(&mut indices, sort_mode, app, hits);
 
     ui.row()
         .w_fill()
@@ -106,7 +105,6 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         2 => 0,
                         _ => 1,
                     };
-                    ui.local_mut("rules-sort-mode", || 0, |v| *v = sort_mode);
                 }
                 if sort_mode != 0
                     && ui
@@ -115,10 +113,15 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         .small()
                         .clicked()
                 {
-                    ui.local_mut("rules-sort-mode", || 0, |v| *v = 0);
+                    sort_mode = 0;
                 }
             });
         });
+
+    if sort_mode != ui.local("rules-sort-mode", || 0) {
+        ui.local_mut("rules-sort-mode", || 0, |v| *v = sort_mode);
+        apply_sort(&mut indices, sort_mode, app, hits);
+    }
 
     network_tools(app, ui, zh);
 
@@ -280,55 +283,57 @@ fn network_tools(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         return;
     }
 
-    block(ui, t(zh, "Network diagnostics", "网络诊断"), "", |ui| {
-        ui.row()
-            .w_fill()
-            .gap(8)
-            .flex_wrap()
-            .items_center()
-            .children(|ui| {
-                if can_cache {
+    ui.row()
+        .w_fill()
+        .gap(8)
+        .flex_wrap()
+        .items_center()
+        .children(|ui| {
+            if can_cache {
+                if ui
+                    .button(t(zh, "Flush DNS", "清 DNS 缓存"))
+                    .outline()
+                    .small()
+                    .icon(IconName::Refresh)
+                    .clicked()
+                {
+                    app.client.flush_dns_cache();
+                }
+                if ui
+                    .button(t(zh, "Flush fake-ip", "清 fake-ip"))
+                    .outline()
+                    .small()
+                    .icon(IconName::Eraser)
+                    .clicked()
+                {
+                    app.client.flush_fake_ip_cache();
+                }
+            }
+            if can_dns_q {
+                let mut domain: String = ui.local("rules-dns-q", String::new);
+                let mut changed = false;
+                ui.row().w(240).children(|ui| {
+                    changed = ui
+                        .text_input(&mut domain)
+                        .placeholder(t(zh, "Domain…", "域名…"))
+                        .small()
+                        .w_fill()
+                        .changed();
                     if ui
-                        .button(t(zh, "Flush DNS cache", "清空 DNS 缓存"))
+                        .button(t(zh, "Query", "DNS查询"))
                         .outline()
                         .small()
-                        .icon(IconName::Refresh)
+                        .disabled(domain.trim().is_empty())
                         .clicked()
                     {
-                        app.client.flush_dns_cache();
+                        app.client.query_dns(&domain, "A");
                     }
-                    if ui
-                        .button(t(zh, "Flush fake-ip", "清空 fake-ip 缓存"))
-                        .outline()
-                        .small()
-                        .icon(IconName::Eraser)
-                        .clicked()
-                    {
-                        app.client.flush_fake_ip_cache();
-                    }
+                });
+                if changed {
+                    ui.local_mut("rules-dns-q", String::new, |v| *v = domain.clone());
                 }
-                if can_dns_q {
-                    ui.row().w(280).children(|ui| {
-                        let mut domain: String = ui.local("rules-dns-q", String::new);
-                        ui.text_input(&mut domain)
-                            .placeholder(t(zh, "Domain e.g. google.com", "输入域名如 google.com"))
-                            .small()
-                            .w_fill()
-                            .changed();
-                        ui.local_mut("rules-dns-q", String::new, |v| *v = domain.clone());
-                        if ui
-                            .button(t(zh, "Query", "查询"))
-                            .primary()
-                            .small()
-                            .disabled(domain.trim().is_empty())
-                            .clicked()
-                        {
-                            app.client.query_dns(&domain, "A");
-                        }
-                    });
-                }
-            });
-    });
+            }
+        });
 }
 
 fn apply_sort(indices: &mut Vec<usize>, mode: i32, app: &RclashApp, hits: &[usize]) {
