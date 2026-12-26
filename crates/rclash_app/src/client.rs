@@ -390,6 +390,8 @@ pub struct Client {
     pub total_down: u64,
     pub lightweight: bool,
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
+    log_task: Option<tokio::task::JoinHandle<()>>,
+    log_control_tx: Option<tokio::sync::watch::Sender<Option<LogLevel>>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     exit_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -537,6 +539,8 @@ impl Client {
             total_down: 0,
             lightweight: false,
             telemetry_task: None,
+            log_task: None,
+            log_control_tx: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             exit_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1093,29 +1097,31 @@ impl Client {
         if let Some(task) = self.watchdog_task.take() {
             task.abort();
         }
+        self.log_control_tx = None;
+        if let Some(task) = self.log_task.take() {
+            task.abort();
+        }
     }
 
     fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
         self.stop_telemetry();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        let initial_log_level = self.prefs.managed_log_level;
+        let tel_backend = backend.clone();
         self.telemetry_task = Some(self.runtime_handle.spawn(async move {
+            let backend = tel_backend;
             let mut traffic = backend.subscribe_traffic().fuse();
             let mut memory = backend.subscribe_memory().fuse();
             let mut connections = backend.subscribe_connections().fuse();
-            let mut logs = backend.subscribe_logs(initial_log_level).fuse();
             let mut proxy_updates = backend.subscribe_proxy_updates().fuse();
-            let (mut to, mut mo, mut co, mut lo, mut po) = (true, true, true, true, true);
+            let (mut to, mut mo, mut co, mut po) = (true, true, true, true);
             loop {
-                if !to && !mo && !co && !lo && !po {
+                if !to && !mo && !co && !po {
                     break;
                 }
                 tokio::select! {
                     item = proxy_updates.next(), if po => match item {
                         Some(()) => {
-                            // Fetch on a separate task so a slow RPC cannot stall the other
-                            // telemetry streams (which would let their unbounded queues grow).
                             let backend = backend.clone();
                             let tx = tx.clone();
                             let waker = waker.clone();
@@ -1142,11 +1148,57 @@ impl Client {
                         Some(Err(_)) => {}
                         None => co = false,
                     },
-                    item = logs.next(), if lo => match item {
-                        Some(Ok(entry)) => emit(&tx, &waker, Event::Log { generation, entry }),
-                        Some(Err(_)) => {}
-                        None => lo = false,
-                    },
+                }
+            }
+        }));
+        self.spawn_log_stream(generation, backend);
+    }
+
+    /// Owns the log WebSocket lifecycle independently from traffic/memory/connection streams.
+    /// When paused or Silent (`level = None`), the stream is dropped immediately so Concord's
+    /// LogGate closes the streaming gate and the core stops producing logs for UI streaming.
+    fn spawn_log_stream(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
+        if let Some(t) = self.log_task.take() {
+            t.abort();
+        }
+        let initial = if self.logs_paused || self.prefs.managed_log_level == LogLevel::Silent {
+            None
+        } else {
+            Some(self.prefs.managed_log_level)
+        };
+        let (control_tx, mut control_rx) = tokio::sync::watch::channel(initial);
+        self.log_control_tx = Some(control_tx);
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.log_task = Some(self.runtime_handle.spawn(async move {
+            let mut current_stream = match *control_rx.borrow() {
+                Some(lvl) => Some(backend.subscribe_logs(lvl).fuse()),
+                None => None,
+            };
+            loop {
+                if current_stream.is_none() {
+                    if control_rx.changed().await.is_err() {
+                        break;
+                    }
+                    let next = *control_rx.borrow();
+                    current_stream = next.map(|lvl| backend.subscribe_logs(lvl).fuse());
+                    continue;
+                }
+                tokio::select! {
+                    changed = control_rx.changed() => {
+                        if changed.is_err() { break; }
+                        let next = *control_rx.borrow();
+                        current_stream = next.map(|lvl| backend.subscribe_logs(lvl).fuse());
+                    }
+                    item = current_stream.as_mut().unwrap().next(), if current_stream.is_some() => {
+                        match item {
+                            Some(Ok(entry)) => emit(&tx, &waker, Event::Log { generation, entry }),
+                            _ => {
+                                // Stream ended; drop socket and wait for explicit control change.
+                                current_stream = None;
+                            }
+                        }
+                    }
                 }
             }
         }));
@@ -1753,6 +1805,14 @@ impl Client {
         if let Some(backend) = &self.backend {
             backend.set_log_stream_paused(paused);
         }
+        if let Some(tx) = &self.log_control_tx {
+            let next = if paused || self.prefs.managed_log_level == LogLevel::Silent {
+                None
+            } else {
+                Some(self.prefs.managed_log_level)
+            };
+            let _ = tx.send(next);
+        }
     }
 
     pub fn set_core_log_level(&mut self, level: LogLevel) {
@@ -1766,14 +1826,13 @@ impl Client {
         if let Some(backend) = &self.backend {
             backend.set_log_stream_paused(level == LogLevel::Silent || self.logs_paused);
         }
-        // Re-subscribe telemetry so /logs?level=... matches the new level (Concord opens a
-        // per-subscription log gate, so an old Info stream would otherwise keep delivering logs).
-        if self.health == Health::Connected {
-            let generation = self.generation;
-            if let Some(b) = self.backend.clone() {
-                self.spawn_telemetry(generation, b);
-                self.spawn_watchdog(generation);
-            }
+        if let Some(tx) = &self.log_control_tx {
+            let next = if self.logs_paused || level == LogLevel::Silent {
+                None
+            } else {
+                Some(level)
+            };
+            let _ = tx.send(next);
         }
         let Some(backend) = self.backend.clone() else {
             return;
