@@ -541,9 +541,13 @@ impl<'snapshot> ProxyResolver<'snapshot> {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct SubscriptionUserinfo {
+    #[serde(alias = "Upload")]
     pub upload: u64,
+    #[serde(alias = "Download")]
     pub download: u64,
+    #[serde(alias = "Total")]
     pub total: u64,
+    #[serde(alias = "Expire")]
     pub expire: Option<i64>,
 }
 

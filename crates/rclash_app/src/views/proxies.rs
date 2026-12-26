@@ -244,8 +244,18 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         render_grid_mode(app, ui, zh, &group, &nodes);
     }
 
-    if !app.client.proxy_providers.is_empty() {
-        provider_section(app, ui, zh, &app.client.proxy_providers.clone());
+    // Concord/Mihomo always returns a synthetic `default` provider that bundles inline
+    // nodes plus every strategy group; it is not a subscription and cannot be refreshed, so
+    // only real proxy-providers (HTTP/File subscriptions) are worth showing here.
+    let providers: Vec<ProxyProvider> = app
+        .client
+        .proxy_providers
+        .iter()
+        .filter(|p| p.name != "default")
+        .cloned()
+        .collect();
+    if !providers.is_empty() {
+        provider_section(app, ui, zh, &providers);
     }
 }
 
@@ -534,9 +544,10 @@ fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &
                 .mono()
                 .muted();
         });
+    let height = (providers.len() as f32 * 36.0).min(144.0);
     ui.list(providers.len())
         .row_height(36)
-        .h(180)
+        .h(height)
         .bordered()
         .rounded_md()
         .show(|ui, i| {
@@ -548,21 +559,41 @@ fn provider_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, providers: &
                 .gap(10)
                 .items_center()
                 .children(|ui| {
-                    ui.text(&p.name).font_medium().w(180).truncate();
+                    ui.text(&p.name).font_medium().w(150).truncate();
                     ui.text(&p.vehicle_type).text_sm().mono().muted();
                     ui.text(format!("{} {}", p.proxy_count, t(zh, "nodes", "节点")))
                         .text_sm()
                         .muted();
                     if let Some(info) = &p.subscription_info {
                         let used = info.upload.saturating_add(info.download);
-                        ui.text(format!(
-                            "{}/{}",
-                            super::format_bytes(used),
-                            super::format_bytes(info.total)
-                        ))
-                        .text_sm()
-                        .mono()
-                        .muted();
+                        if info.total > 0 {
+                            ui.text(format!(
+                                "{}/{}",
+                                super::format_bytes(used),
+                                super::format_bytes(info.total)
+                            ))
+                            .text_sm()
+                            .mono()
+                            .muted();
+                        }
+                        if let Some(exp) = info.expire.filter(|&e| e > 0) {
+                            ui.text(format!(
+                                "{} {}",
+                                t(zh, "expires", "到期"),
+                                super::format_unix_date(exp)
+                            ))
+                            .text_sm()
+                            .muted();
+                        }
+                    }
+                    if let Some(updated) = p
+                        .updated_at
+                        .as_deref()
+                        .filter(|s| s.len() >= 10 && s.starts_with("20"))
+                    {
+                        ui.text(format!("{} {}", t(zh, "updated", "更新"), &updated[..10]))
+                            .text_sm()
+                            .muted();
                     }
                     ui.spacer();
                     if can_health {
