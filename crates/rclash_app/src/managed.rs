@@ -358,7 +358,28 @@ pub struct SnapshotData {
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub use desktop::{prepare_outcome, preview, runtime_injection, start, stop};
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(target_os = "android")]
+pub async fn preview(
+    paths: &AppPaths,
+    _index: &ProfileIndex,
+    profile: &Profile,
+    _prefs: &Preferences,
+) -> rclash_backend::PipelineOutcome {
+    let store = rclash_backend::ProfileStore::new(paths.clone());
+    match store.read_profile_yaml(profile) {
+        Ok(yaml) => crate::android_vpn::preview_yaml(&yaml),
+        Err(err) => rclash_backend::PipelineOutcome {
+            success: false,
+            rolled_back_to_last_good: false,
+            error: Some(err.to_string()),
+            console_logs: Vec::new(),
+            base_yaml: String::new(),
+            runtime_yaml: None,
+        },
+    }
+}
+
+#[cfg(target_os = "ios")]
 pub async fn preview(
     _paths: &AppPaths,
     _index: &ProfileIndex,

@@ -14,10 +14,10 @@ use futures::stream::BoxStream;
 use rclash_core::capabilities::BackendCapabilities;
 use rclash_core::error::CoreError;
 use rclash_core::models::{
-    ConnectionMetadata, ConnectionRecord, ConnectionSnapshot, CoreConfig, CoreConfigPatch,
-    CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot, ProxyGroup,
-    ProxyNode, ProxyProvider, RoutingMode, RuleEntry, RuleProvider, SubscriptionUserinfo,
-    TrafficSample,
+    ConnectionFailure, ConnectionMetadata, ConnectionRecord, ConnectionSnapshot, ConnectionTiming,
+    CoreConfig, CoreConfigPatch, CoreEndpoint, CoreVersion, DnsRecord, LogEntry, LogLevel,
+    MemorySample, ProxiesSnapshot, ProxyGroup, ProxyNode, ProxyProvider, RoutingMode, RuleEntry,
+    RuleProvider, SubscriptionUserinfo, TrafficSample,
 };
 use rclash_core::traits::CoreBackend;
 use serde_json::{json, Value};
@@ -609,9 +609,33 @@ fn parse_conn_record(v: &Value) -> ConnectionRecord {
         chains,
         rule: (v.get("rule").and_then(|x| x.as_str()).unwrap_or("")).into(),
         rule_payload: (v.get("rulePayload").and_then(|x| x.as_str()).unwrap_or("")).into(),
-        rule_index: None,
-                failure: None,
-                timing: None,
+        rule_index: v
+            .get("ruleIndex")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32),
+        failure: v.get("failure").and_then(|f| {
+            if f.is_null() {
+                return None;
+            }
+            Some(ConnectionFailure {
+                kind: f.get("kind").and_then(|x| x.as_str()).map(str::to_owned),
+                message: f.get("message").and_then(|x| x.as_str()).map(str::to_owned),
+            })
+        }),
+        timing: v.get("timing").and_then(|t| {
+            if t.is_null() {
+                return None;
+            }
+            Some(ConnectionTiming {
+                accepted: t.get("accepted").and_then(|x| x.as_i64()),
+                dns_start: t.get("dnsStart").and_then(|x| x.as_i64()),
+                dns_end: t.get("dnsEnd").and_then(|x| x.as_i64()),
+                routed: t.get("routed").and_then(|x| x.as_i64()),
+                dial_start: t.get("dialStart").and_then(|x| x.as_i64()),
+                connected: t.get("connected").and_then(|x| x.as_i64()),
+                tls: t.get("tls").and_then(|x| x.as_i64()),
+            })
+        }),
     }
 }
 
@@ -698,7 +722,7 @@ fn parse_proxy_providers(v: &Value) -> Vec<ProxyProvider> {
                     updated_at: p
                         .get("updatedAt")
                         .and_then(|x| x.as_i64())
-                        .map(|t| t.to_string()),
+                        .map(|ms| crate::views::format_unix_date(ms / 1000)),
                     proxy_count: p.get("count").and_then(|x| x.as_u64()).unwrap_or(0) as usize,
                     subscription_info: p.get("subscriptionInfo").and_then(|s| {
                         if s.is_null() {
@@ -742,7 +766,7 @@ fn parse_rule_providers(v: &Value) -> Vec<RuleProvider> {
                     updated_at: p
                         .get("updatedAt")
                         .and_then(|x| x.as_i64())
-                        .map(|t| t.to_string()),
+                        .map(|ms| crate::views::format_unix_date(ms / 1000)),
                     rule_count: p.get("count").and_then(|x| x.as_u64()).unwrap_or(0),
                 })
                 .collect()
@@ -1103,6 +1127,9 @@ impl CoreBackend for AndroidRpcBackend {
         c.is_managed = false;
         c.can_control_sysproxy = false;
         c.can_control_tun = true;
+        // The embedded FFI exposes Concord's DNS and provider methods; rule disable has no RPC.
+        c.apply_engine_features("concord");
+        c.can_disable_rules = false;
         c
     }
 
@@ -1299,15 +1326,86 @@ impl CoreBackend for AndroidRpcBackend {
                 .unwrap_or_default();
             Ok(arr
                 .iter()
-                .map(|r| RuleEntry {
-                    rule_type: (r.get("type").and_then(|x| x.as_str()).unwrap_or("")).into(),
+                .enumerate()
+                .map(|(i, r)| RuleEntry {
+                    // Concord's RPC names the rule kind `kind`; the Clash HTTP API calls it `type`.
+                    rule_type: r
+                        .get("kind")
+                        .or_else(|| r.get("type"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .into(),
                     payload: (r.get("payload").and_then(|x| x.as_str()).unwrap_or("")).into(),
                     proxy: (r.get("target").and_then(|x| x.as_str()).unwrap_or("")).into(),
                     size: None,
-                    index: None,
+                    index: Some(i),
                     extra: None,
                 })
                 .collect())
+        })
+    }
+
+    fn flush_dns_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc.call("dns.clearCache", json!({})).await?;
+            Ok(())
+        })
+    }
+
+    fn flush_fake_ip_cache(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc.call("dns.flushFakeIp", json!({})).await?;
+            Ok(())
+        })
+    }
+
+    fn query_dns(
+        &self,
+        name: &str,
+        qtype: &str,
+    ) -> BoxFuture<'_, Result<Vec<DnsRecord>, CoreError>> {
+        let name = name.to_owned();
+        let qtype = if qtype.trim().is_empty() {
+            "A".to_owned()
+        } else {
+            qtype.trim().to_owned()
+        };
+        Box::pin(async move {
+            let v = self
+                .rpc
+                .call("dns.query", json!({"name": name, "qtype": qtype}))
+                .await?;
+            let answers = v
+                .get("answers")
+                .and_then(|a| a.as_array())
+                .cloned()
+                .unwrap_or_default();
+            Ok(answers
+                .iter()
+                .map(|a| DnsRecord {
+                    name: a
+                        .get("name")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    rtype: a.get("rtype").and_then(|x| x.as_u64()).unwrap_or(1) as u16,
+                    ttl: a.get("ttl").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                    data: a
+                        .get("data")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                })
+                .collect())
+        })
+    }
+
+    fn healthcheck_provider(&self, name: String) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call("provider.healthCheck", json!({"name": name}))
+                .await?;
+            Ok(())
         })
     }
 

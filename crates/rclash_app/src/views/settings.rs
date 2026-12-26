@@ -385,7 +385,7 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
 fn capabilities_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
     use rclash_core::capabilities::BackendCapabilities;
     let caps = app.client.capabilities;
-    let hint = if caps.is_managed {
+    let hint = if caps.is_managed || cfg!(target_os = "android") {
         app.client.prefs.core_engine.display_name()
     } else {
         ""

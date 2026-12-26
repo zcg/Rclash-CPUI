@@ -143,14 +143,14 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                             app.client.set_routing_mode(current);
                         }
 
-                        ui.row()
-                            .w_fill()
-                            .justify_end()
-                            .gap(20)
-                            .flex_wrap()
-                            .items_center()
-                            .children(|ui| {
-                                if is_desktop() {
+                        if is_desktop() {
+                            ui.row()
+                                .w_fill()
+                                .justify_end()
+                                .gap(20)
+                                .flex_wrap()
+                                .items_center()
+                                .children(|ui| {
                                     let can_sys = app.client.capabilities.can_control_sysproxy
                                         && app.client.backend.is_some();
                                     let mut sys = app.client.prefs.sysproxy_enabled;
@@ -171,8 +171,8 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                                             app.client.toggle_tun();
                                         }
                                     }
-                                }
-                            });
+                                });
+                        }
                     });
             });
 

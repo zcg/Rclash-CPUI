@@ -95,14 +95,16 @@ impl BackendCapabilities {
                 self.can_inspect_connections = false;
                 self.can_healthcheck_providers = true;
             }
-            // clash-rs / meow / unknown external endpoints: conservative minimal set.
-            _ => {
+            "clash-rs" | "clashrs" | "clash.rs" | "meow" | "meow-rs" => {
                 self.can_disable_rules = false;
                 self.can_flush_caches = false;
                 self.can_query_dns = false;
                 self.can_inspect_connections = false;
                 self.can_healthcheck_providers = false;
             }
+            // Unknown engine: keep what the backend reported (an embedded host may have
+            // filled the matrix already; a bare /version name changes nothing).
+            _ => {}
         }
     }
 }
@@ -127,6 +129,10 @@ mod tests {
         let mut meow = BackendCapabilities::default();
         meow.apply_engine_features("meow");
         assert!(!meow.can_disable_rules && !meow.can_flush_caches);
+
+        // An unknown engine leaves the backend-reported matrix untouched.
+        c.apply_engine_features("unknown");
+        assert!(c.can_query_dns && c.can_inspect_connections && c.can_disable_rules);
 
         assert_eq!(
             BackendCapabilities::detect_engine_kind("mihomo", "Concord 0.1.0"),

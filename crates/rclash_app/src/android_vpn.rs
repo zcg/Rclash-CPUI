@@ -419,10 +419,47 @@ struct BridgeCtx {
 }
 static APP_EVENTS: Mutex<Option<BridgeCtx>> = Mutex::new(None);
 
-pub fn set_bridge(tx: Sender<Event>, waker: Arc<Mutex<Option<Waker>>>, _app_data: PathBuf) {
+pub fn set_bridge(tx: Sender<Event>, waker: Arc<Mutex<Option<Waker>>>, app_data: PathBuf) {
+    let _ = ANDROID_DATA_DIR.set(app_data);
     if let Ok(mut slot) = APP_EVENTS.lock() {
         *slot = Some(BridgeCtx { tx, waker });
     }
+}
+
+/// App internal data directory passed by `android_main`, for paths the UI needs before the
+/// VPN host hands over its own (e.g. the embedded engine's home for profile validation).
+static ANDROID_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+/// Home directory the VPN host gave Concord in `native_start_tunnel`; it wins over
+/// `data_dir/concord` so every caller uses the exact path `core.init` saw.
+static CONCORD_HOME: OnceLock<PathBuf> = OnceLock::new();
+
+fn core_home() -> PathBuf {
+    if let Some(home) = CONCORD_HOME.get() {
+        return home.clone();
+    }
+    ANDROID_DATA_DIR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("rclash-cpui"))
+        .join("concord")
+}
+
+/// `core.init` runs once per process: Concord keeps the home from that call.
+fn init_core_session(session: &mut Session, home: &std::path::Path) -> Result<(), String> {
+    let slot = CORE_INITIALIZED.get_or_init(|| Mutex::new(false));
+    let mut inited = slot.lock().map_err(|_| "init lock poisoned".to_owned())?;
+    if !*inited {
+        let sdk_int = std::env::var("RCLASH_CPUI_SDK_INT")
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(34);
+        session.call(
+            "core.init",
+            json!({"home": home.to_string_lossy(), "sdkInt": sdk_int}),
+        )?;
+        *inited = true;
+    }
+    Ok(())
 }
 
 fn with_app_events(f: impl FnOnce(&BridgeCtx)) {
@@ -447,13 +484,18 @@ fn report_error(text: impl Into<String>) {
     });
 }
 
+fn report_vpn_start_error(text: impl Into<String>) {
+    with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
+    report_error(text);
+}
+
 pub fn request_vpn_start(yaml: String, mtu: u32, log_level: &str) {
     let Ok(b) = bridge() else {
-        report_error("JNI bridge not initialized");
+        report_vpn_start_error("JNI bridge not initialized");
         return;
     };
     let Ok(mut env) = b.vm.attach_current_thread() else {
-        report_error("Failed to attach JNI thread");
+        report_vpn_start_error("Failed to attach JNI thread");
         return;
     };
     let activity_obj = b
@@ -466,15 +508,15 @@ pub fn request_vpn_start(yaml: String, mtu: u32, log_level: &str) {
         })
         .and_then(|opt| opt);
     let Some(act_obj) = activity_obj else {
-        report_error("界面未在前台，请先打开 Rclash-CPUI 再启动 VPN");
+        report_vpn_start_error("界面未在前台，请先打开 Rclash-CPUI 再启动 VPN");
         return;
     };
     let Ok(jyaml) = env.new_string(&yaml) else {
-        report_error("Failed to encode profile YAML");
+        report_vpn_start_error("Failed to encode profile YAML");
         return;
     };
     let Ok(jlevel) = env.new_string(log_level) else {
-        report_error("Failed to encode log level");
+        report_vpn_start_error("Failed to encode log level");
         return;
     };
     if let Err(e) = env.call_method(
@@ -488,7 +530,7 @@ pub fn request_vpn_start(yaml: String, mtu: u32, log_level: &str) {
         ],
     ) {
         let _ = env.exception_clear();
-        report_error(format!("Cannot start VPN: {e}"));
+        report_vpn_start_error(format!("Cannot start VPN: {e}"));
     }
 }
 
@@ -553,44 +595,30 @@ fn run_core_and_tun(
 ) -> Result<(), String> {
     ensure_core()?;
     let profile_path = home.join("profile.yaml");
-    std::fs::write(&profile_path, yaml.as_bytes()).map_err(|e| e.to_string())?;
     let mixed_port = mixed_port();
-    let init_slot = CORE_INITIALIZED.get_or_init(|| Mutex::new(false));
+    // Concord 0.1.1's `config.apply` takes `{source: ApplySource}` and no longer merges a
+    // `profile` with an `overlay`. `ApplySource::Whole` applies one complete profile file
+    // from the home directory, so the host overrides (mixed port, log level, no tun block —
+    // the Android VpnService owns the TUN device) are merged into the document written to
+    // `profile.yaml` before applying it.
+    let mut doc: Value =
+        serde_yaml_ng::from_str(yaml).map_err(|e| format!("invalid profile YAML: {e}"))?;
+    let Some(map) = doc.as_object_mut() else {
+        return Err("profile YAML must be a mapping".into());
+    };
+    map.insert("mixed-port".into(), json!(mixed_port));
+    map.insert("log-level".into(), json!(log_level));
+    map.remove("tun");
+    let merged =
+        serde_yaml_ng::to_string(&doc).map_err(|e| format!("cannot encode profile YAML: {e}"))?;
+    std::fs::write(&profile_path, merged.as_bytes()).map_err(|e| e.to_string())?;
     {
-        let mut inited = init_slot.lock().map_err(|_| "init lock poisoned")?;
         let mut session = Session::open()?;
-        if !*inited {
-            let sdk_int = std::env::var("RCLASH_CPUI_SDK_INT")
-                .ok()
-                .and_then(|v| v.parse::<i32>().ok())
-                .unwrap_or(34);
-            session.call(
-                "core.init",
-                json!({"home": home.to_string_lossy(), "sdkInt": sdk_int}),
-            )?;
-            *inited = true;
-        }
-        // Concord's `config.apply` merges `profile + overlay` via `ProfileSource::Merged`,
-        // which only retains `proxies`/`proxy-groups`/`sub-rules` from the profile and
-        // `rules` from the overlay; every other key must be passed in the overlay.
-        // Parse the user profile with serde_yaml_ng and hand the whole document as the
-        // overlay so `proxy-providers`, `rule-providers`, `dns`, `hosts`, etc. survive.
-        let mut overlay: serde_json::Value =
-            serde_yaml_ng::from_str(yaml).map_err(|e| format!("invalid profile YAML: {e}"))?;
-        if !overlay.is_object() {
-            return Err("profile YAML must be a mapping".into());
-        }
-        if let Some(map) = overlay.as_object_mut() {
-            map.insert("mixed-port".into(), json!(mixed_port));
-            map.insert("log-level".into(), json!(log_level));
-            map.remove("tun");
-        }
+        init_core_session(&mut session, home)?;
         session.call(
             "config.apply",
             json!({
-                "profile": {"path": profile_path.to_string_lossy()},
-                "overlay": overlay,
-                "host": {},
+                "source": {"whole": {"path": profile_path.to_string_lossy()}},
             }),
         )?;
     }
@@ -614,6 +642,81 @@ fn run_core_and_tun(
     Ok(())
 }
 
+/// Validates a profile's YAML with the embedded Concord engine (`config.validate` +
+/// `profile.inspect`) so the editor's Validate button works on Android too.
+pub fn preview_yaml(yaml: &str) -> rclash_backend::PipelineOutcome {
+    let mut outcome = rclash_backend::PipelineOutcome {
+        success: false,
+        rolled_back_to_last_good: false,
+        error: None,
+        console_logs: Vec::new(),
+        base_yaml: yaml.to_owned(),
+        runtime_yaml: None,
+    };
+    let home = core_home();
+    if let Err(e) = std::fs::create_dir_all(&home) {
+        outcome.error = Some(format!("cannot create core home: {e}"));
+        return outcome;
+    }
+    prepare_geo_home(&home);
+    let preview_path = home.join("preview.yaml");
+    if let Err(e) = std::fs::write(&preview_path, yaml.as_bytes()) {
+        outcome.error = Some(format!("cannot write preview file: {e}"));
+        return outcome;
+    }
+    let run = (|| -> Result<Vec<String>, String> {
+        ensure_core()?;
+        let mut session = Session::open()?;
+        init_core_session(&mut session, &home)?;
+        let path_str = preview_path.to_string_lossy().to_string();
+        let res = session.call("config.validate", json!({"profile": {"path": path_str}}))?;
+        let issues: Vec<String> = res
+            .get("issues")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|i| {
+                        i.get("message")
+                            .and_then(|m| m.as_str())
+                            .unwrap_or("invalid profile")
+                            .to_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !issues.is_empty() {
+            return Err(issues.join(
+                "
+",
+            ));
+        }
+        let mut logs = Vec::new();
+        if let Ok(insp) = session.call("profile.inspect", json!({"profile": {"path": path_str}})) {
+            let proxies = insp.get("proxies").and_then(|v| v.as_u64()).unwrap_or(0);
+            let groups = insp
+                .get("proxyGroups")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let rules = insp.get("rules").and_then(|v| v.as_u64()).unwrap_or(0);
+            logs.push(format!(
+                "proxies: {proxies} · proxy groups: {groups} · rules: {rules}"
+            ));
+        }
+        Ok(logs)
+    })();
+    let _ = std::fs::remove_file(&preview_path);
+    match run {
+        Ok(logs) => {
+            outcome.success = true;
+            outcome.console_logs = logs;
+        }
+        Err(msg) => {
+            outcome.error = Some(msg);
+        }
+    }
+    outcome
+}
+
 unsafe extern "system" fn native_start_tunnel(
     mut env: JNIEnv,
     _cls: JClass,
@@ -629,6 +732,9 @@ unsafe extern "system" fn native_start_tunnel(
         .get_string(&log_level)
         .map(|s| s.into())
         .unwrap_or_else(|_| "info".into());
+    if !home_str.is_empty() {
+        let _ = CONCORD_HOME.set(PathBuf::from(&home_str));
+    }
     std::thread::spawn(move || {
         launch_core_and_tun(fd, &yaml_str, mtu as u32, &home_str, &log_level_str)
     });

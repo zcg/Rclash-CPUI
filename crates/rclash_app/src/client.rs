@@ -93,6 +93,18 @@ impl ServiceProbeEntry {
 pub const TRAFFIC_HISTORY: usize = 90;
 pub const MAX_LOGS: usize = 2000;
 
+/// Applies the engine feature matrix reported by `/version` (or the engine hint).
+fn apply_engine_features_for_host(caps: &mut BackendCapabilities, kind: &str) {
+    caps.apply_engine_features(kind);
+    // The Android host talks to the embedded engine over the FFI protocol, which has no
+    // rule-disable method (only Concord's HTTP controller route exposes it); keep the rule
+    // toggle hidden there instead of failing when it is clicked.
+    #[cfg(target_os = "android")]
+    {
+        caps.can_disable_rules = false;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Disconnected,
@@ -168,6 +180,9 @@ pub enum Event {
     },
     #[cfg(target_os = "android")]
     AndroidCoreStopped,
+    /// Emitted after the VPN service fully stopped so the new active profile can be applied.
+    #[cfg(target_os = "android")]
+    AndroidRestartRequested,
     #[cfg(target_os = "android")]
     UiBackgrounded,
     #[cfg(target_os = "android")]
@@ -380,6 +395,9 @@ pub struct Client {
     pub exit_ip_failed: bool,
     pub service_probes: Vec<ServiceProbeEntry>,
     pub sysproxy_busy: bool,
+    /// True while a profile switch / save restarts the Android VPN with the new profile.
+    #[cfg(target_os = "android")]
+    android_restart_pending: bool,
     pub interface_busy: bool,
     pub link_warning: Option<String>,
     pub tun_busy: bool,
@@ -529,6 +547,8 @@ impl Client {
             exit_ip_failed: false,
             service_probes: ServiceProbeEntry::defaults(),
             sysproxy_busy: false,
+            #[cfg(target_os = "android")]
+            android_restart_pending: false,
             interface_busy: false,
             link_warning: None,
             tun_busy: false,
@@ -833,22 +853,38 @@ impl Client {
         if self.health == Health::ManagedStarting {
             return;
         }
+        let zh = matches!(
+            self.prefs.effective_locale(),
+            rclash_core::config::SupportedLocale::ZhCn
+        );
         let Some(profile) = self.profile_index.active_profile_or_first().cloned() else {
-            self.last_error = Some("请先添加订阅或本地配置，再启动本地 VPN。".into());
+            self.last_error = Some(if zh {
+                "请先添加订阅或本地配置，再启动本地 VPN。".into()
+            } else {
+                "Add a subscription or local profile before starting the VPN.".into()
+            });
             return;
         };
         let store = ProfileStore::new(self.paths.clone());
         let yaml = match store.read_profile_yaml(&profile) {
             Ok(yaml) => yaml,
             Err(err) => {
-                self.last_error = Some(format!("读取配置失败: {err}"));
+                self.last_error = Some(if zh {
+                    format!("读取配置失败: {err}")
+                } else {
+                    format!("Failed to read profile: {err}")
+                });
                 return;
             }
         };
         self.health = Health::ManagedStarting;
         self.health_error = None;
         self.last_error = None;
-        self.notice = Some("正在请求系统 VPN 权限并启动本地内核...".into());
+        self.notice = Some(if zh {
+            "正在请求系统 VPN 权限并启动本地内核...".into()
+        } else {
+            "Requesting VPN permission and starting the local core…".into()
+        });
         let log_level = match self.prefs.managed_log_level {
             LogLevel::Debug => "debug",
             LogLevel::Info => "info",
@@ -964,7 +1000,7 @@ impl Client {
             .map(|v| v.version.as_str())
             .unwrap_or("");
         let kind = rclash_core::capabilities::BackendCapabilities::detect_engine_kind(hint, vstr);
-        caps.apply_engine_features(kind);
+        apply_engine_features_for_host(&mut caps, kind);
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
@@ -1310,6 +1346,21 @@ impl Client {
                     self.prefs.managed_mode_enabled = false;
                     self.prefs.tun_enabled = false;
                     self.save_prefs();
+                    if self.android_restart_pending {
+                        self.android_restart_pending = false;
+                        // Give the VpnService a moment to release the old descriptor before the
+                        // new profile asks it to establish one again.
+                        let tx = self.tx.clone();
+                        let waker = self.waker.clone();
+                        self.runtime_handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            emit(&tx, &waker, Event::AndroidRestartRequested);
+                        });
+                    }
+                }
+                #[cfg(target_os = "android")]
+                Event::AndroidRestartRequested => {
+                    self.start_managed();
                 }
                 Event::ExitIp { result } => {
                     self.exit_ip_loading = false;
@@ -1509,6 +1560,11 @@ impl Client {
                     }
                     if let Some(err) = error {
                         self.last_error = Some(err);
+                        self.notice = None;
+                        #[cfg(target_os = "android")]
+                        if self.health == Health::ManagedStarting {
+                            self.health = Health::Disconnected;
+                        }
                     }
                     if refresh && !self.lightweight {
                         self.refresh();
@@ -1655,7 +1711,7 @@ impl Client {
                 hint,
                 &version.version,
             );
-            self.capabilities.apply_engine_features(kind);
+            apply_engine_features_for_host(&mut self.capabilities, kind);
             self.version = Some(version);
         }
         if let Some(config) = data.config {
@@ -2044,6 +2100,11 @@ impl Client {
         if self.managed.is_some() || (self.prefs.managed_mode_enabled && self.backend.is_some()) {
             self.start_managed();
         }
+        #[cfg(target_os = "android")]
+        if self.health == Health::Connected {
+            self.android_restart_pending = true;
+            self.stop_managed();
+        }
     }
 
     pub fn delete_profile(&mut self, id: &str) {
@@ -2211,6 +2272,11 @@ impl Client {
                 if self.managed.is_some() {
                     self.start_managed();
                 }
+                #[cfg(target_os = "android")]
+                if self.health == Health::Connected {
+                    self.android_restart_pending = true;
+                    self.stop_managed();
+                }
             }
             Err(err) => self.last_error = Some(err.to_string()),
         }
@@ -2239,7 +2305,21 @@ impl Client {
         let prefs = self.prefs.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        // On Android the embedded engine validates the YAML directly; when the editor holds
+        // this profile validate the text on screen (saved or not), matching what the user sees.
+        #[cfg(target_os = "android")]
+        let editor_text = if self.editor_profile_id.as_deref() == Some(id.as_str()) {
+            Some(self.editor_content.clone())
+        } else {
+            None
+        };
         self.runtime_handle.spawn(async move {
+            #[cfg(target_os = "android")]
+            let result = match editor_text {
+                Some(text) => crate::android_vpn::preview_yaml(&text),
+                None => managed::preview(&paths, &index, &profile, &prefs).await,
+            };
+            #[cfg(not(target_os = "android"))]
             let result = managed::preview(&paths, &index, &profile, &prefs).await;
             emit(&tx, &waker, Event::Preview { result });
         });
