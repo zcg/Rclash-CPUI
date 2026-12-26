@@ -9,6 +9,13 @@ pub struct BackendCapabilities {
     pub can_control_sysproxy: bool,
     pub can_control_tun: bool,
     pub allow_runtime_config_patch: bool,
+    /// Extended kernel capabilities (Concord / Mihomo compatible APIs).
+    /// Disabled per-kernel when unsupported; Client also disables them on runtime Unsupported.
+    pub can_disable_rules: bool,
+    pub can_flush_caches: bool,
+    pub can_query_dns: bool,
+    pub can_inspect_connections: bool,
+    pub can_healthcheck_providers: bool,
 }
 
 impl BackendCapabilities {
@@ -22,6 +29,11 @@ impl BackendCapabilities {
             allow_runtime_config_patch: endpoint
                 .allow_runtime_config_patch
                 .unwrap_or(!endpoint.is_verge_managed),
+            can_disable_rules: false,
+            can_flush_caches: false,
+            can_query_dns: false,
+            can_inspect_connections: false,
+            can_healthcheck_providers: false,
         }
     }
 
@@ -33,6 +45,40 @@ impl BackendCapabilities {
             can_control_sysproxy: true,
             can_control_tun: true,
             allow_runtime_config_patch: true,
+            can_disable_rules: false,
+            can_flush_caches: false,
+            can_query_dns: false,
+            can_inspect_connections: false,
+            can_healthcheck_providers: false,
+        }
+    }
+
+    /// Applies the engine-specific feature matrix for a known engine kind.
+    pub fn apply_engine_features(&mut self, engine: &str) {
+        let e = engine.trim().to_ascii_lowercase();
+        match e.as_str() {
+            "concord" => {
+                self.can_disable_rules = true;
+                self.can_flush_caches = true;
+                self.can_query_dns = true;
+                self.can_inspect_connections = true;
+                self.can_healthcheck_providers = true;
+            }
+            "mihomo" | "clash" => {
+                self.can_disable_rules = true;
+                self.can_flush_caches = true;
+                self.can_query_dns = false;
+                self.can_inspect_connections = false;
+                self.can_healthcheck_providers = true;
+            }
+            // clash-rs / meow / unknown external endpoints: conservative minimal set.
+            _ => {
+                self.can_disable_rules = false;
+                self.can_flush_caches = false;
+                self.can_query_dns = false;
+                self.can_inspect_connections = false;
+                self.can_healthcheck_providers = false;
+            }
         }
     }
 }

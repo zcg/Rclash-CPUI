@@ -920,7 +920,18 @@ impl Client {
         if generation != self.generation {
             return;
         }
-        self.capabilities = backend.capabilities();
+        let mut caps = backend.capabilities();
+        // Apply engine-specific feature matrix: Concord unlocks its full API set, Mihomo
+        // unlocks cache flush & rule disable, meow/clash-rs keep minimal compatible features.
+        // Remote/external endpoints only unlock features that don't assume local privileges.
+        let is_external = !caps.is_managed;
+        if !is_external {
+            let engine = self.prefs.core_engine.display_name();
+            caps.apply_engine_features(engine);
+        } else if let Some(v) = &self.version {
+            caps.apply_engine_features(&v.version);
+        }
+        self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
         self.health_error = None;
