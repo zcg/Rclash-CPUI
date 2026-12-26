@@ -1399,6 +1399,9 @@ impl Client {
                     }
                     if let Some(err) = error {
                         self.notice = Some(err);
+                    } else if matches!(cap.as_str(), "rules" | "health") {
+                        // Rule disable state and provider healthcheck results come from a snapshot.
+                        self.refresh();
                     }
                 }
                 Event::InterfaceApplied { ok, message } => {

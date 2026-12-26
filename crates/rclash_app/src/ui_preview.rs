@@ -285,7 +285,7 @@ impl PreviewBackend {
 impl CoreBackend for PreviewBackend {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {
-            is_managed: false,
+            is_managed: true,
             is_remote: false,
             can_manage_profiles: true,
             can_control_sysproxy: true,

@@ -68,6 +68,9 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         })
         .map(|(i, _)| i)
         .collect();
+    // Always sort the collected indices for the current frame's sort_mode; otherwise after
+    // the click frame the freshly collected indices would fall back to config order.
+    apply_sort(&mut indices, sort_mode, app, hits);
 
     ui.row()
         .w_fill()
