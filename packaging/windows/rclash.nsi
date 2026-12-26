@@ -63,6 +63,7 @@ Section "Uninstall"
   Delete "$INSTDIR\rclash_script_runner.exe"
   Delete "$INSTDIR\rclash_service.exe"
   Delete "$INSTDIR\sidecar\concord.exe"
+  Delete "$INSTDIR\sidecar\concord_tsnet.dll"
   IfErrors 0 +3
     MessageBox MB_OK|MB_ICONSTOP "Close Rclash-CPUI from the system tray and retry uninstalling."
     Abort

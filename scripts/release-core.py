@@ -12,6 +12,11 @@ import tempfile
 import time
 import urllib.request
 
+# Official Concord prebuilt release. Desktop packages download this directly from GitHub
+# instead of compiling Concord locally (Concord's official builds already include its vendor patches).
+PREBUILT_TAG = "v0.1.1+3"
+PREBUILT_ASSET_SUFFIX = "0.1.1.3"
+PREBUILT_REV = "fcd534e14290150415c52bff02509ad330499105"
 REV = "0b9ec3d6200428f03647bda4de7a534878021aa7"
 SHA256 = "09951474e403302178395fd6cafa2e6c24c1f02f91f4025c2f5495aff3fe7466"
 CA_DIGEST = "a41b5d356aea97a529fe27e0f7316d2f9d946d75927476cf9cf1b90637d00505"
@@ -24,14 +29,25 @@ LICENSE_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
 
 def _download_bytes(url: str) -> bytes:
     if shutil.which("curl"):
-        return subprocess.check_output(["curl", "-fsSL", "--retry", "3", url])
+        cmd = ["curl", "--http1.1", "--ssl-no-revoke", "-fsSL", "--max-time", "120", "--retry", "3"]
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or "http://127.0.0.1:7890"
+        # Use proxy when reachable, else direct.
+        try:
+            import socket
+            s = socket.create_connection(("127.0.0.1", 7890), timeout=1)
+            s.close()
+            cmd += ["-x", proxy]
+        except OSError:
+            pass
+        return subprocess.check_output(cmd + [url])
     with urllib.request.urlopen(url, timeout=60) as resp:
         return resp.read()
 
 
 def _download_file(url: str, dest: Path) -> None:
     if shutil.which("curl"):
-        subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", str(dest), url], check=True)
+        data = _download_bytes(url)
+        dest.write_bytes(data)
         return
     dest.write_bytes(_download_bytes(url))
 
@@ -125,6 +141,73 @@ def prepare() -> None:
         ca.write_bytes(pem)
 
 
+PREBUILT_DIR = ROOT / ".cache" / "concord-prebuilt" / PREBUILT_TAG
+
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+def download_official_prebuilt() -> bool:
+    """Downloads Concord's official prebuilt archive and verifies against official SHA256SUMS."""
+    arch_map = {
+        "x86_64": ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"),
+        "amd64": ("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"),
+        "arm64": ("aarch64-pc-windows-msvc", "aarch64-unknown-linux-gnu"),
+        "aarch64": ("aarch64-pc-windows-msvc", "aarch64-unknown-linux-gnu"),
+    }
+    machine = os.uname().machine.lower() if hasattr(os, "uname") else __import__("platform").machine().lower()
+    pair = arch_map.get(machine, arch_map["x86_64"])
+    target_triple = pair[0] if os.name == "nt" else (pair[1] if not sys.platform.startswith("darwin") else ("x86_64-apple-darwin" if machine in ("x86_64", "amd64") else "aarch64-apple-darwin"))
+    base = f"concord-v{PREBUILT_ASSET_SUFFIX}-{target_triple}"
+    is_zip = target_triple.endswith("windows-msvc") or target_triple.endswith("darwin")
+    ext = "zip" if is_zip else "tar.gz"
+    asset = f"{base}.{ext}"
+    url_base = f"https://github.com/concord-net/concord/releases/download/{PREBUILT_TAG}"
+    try:
+        sums_text = _download_bytes(f"{url_base}/SHA256SUMS").decode("utf-8")
+        expected = None
+        for line in sums_text.splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1] == asset:
+                expected = parts[0].lower()
+                break
+        if not expected:
+            return False
+        archive_bytes = _download_bytes(f"{url_base}/{asset}")
+        if _sha256_hex(archive_bytes) != expected:
+            print("Official Concord prebuilt SHA256 mismatch", file=sys.stderr)
+            return False
+        PREBUILT_DIR.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=PREBUILT_DIR.parent) as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / asset).write_bytes(archive_bytes)
+            if is_zip:
+                import zipfile
+                with zipfile.ZipFile(tmp_path / asset) as zf:
+                    zf.extractall(tmp_path / "x")
+            else:
+                with tarfile.open(tmp_path / asset, "r:gz") as tf:
+                    tf.extractall(tmp_path / "x", filter="data")
+            xdir = tmp_path / "x"
+            exe_src = next(xdir.rglob(EXE), None)
+            lic_src = next(xdir.rglob("LICENSE"), None)
+            notice_src = next(xdir.rglob("THIRD_PARTY_NOTICES.md"), None)
+            if not exe_src:
+                return False
+            shutil.copy2(exe_src, PREBUILT_DIR / EXE)
+            if lic_src:
+                shutil.copyfile(lic_src, PREBUILT_DIR / "Concord-LICENSE")
+            if notice_src:
+                shutil.copyfile(notice_src, PREBUILT_DIR / "Concord-THIRD_PARTY_NOTICES.md")
+            # Also copy optional tsnet shared library alongside binary if present
+            for extra in ("concord_tsnet.dll", "libconcord_tsnet.so", "libconcord_tsnet.dylib"):
+                es = next(xdir.rglob(extra), None)
+                if es:
+                    shutil.copy2(es, PREBUILT_DIR / extra)
+        return prebuilt_ready()
+    except Exception as exc:
+        print(f"Prebuilt download unavailable ({exc}); falling back to local build.", file=sys.stderr)
+        return False
+
 def prebuilt_ready() -> bool:
     return (
         (PREBUILT_DIR / EXE).is_file()
@@ -154,6 +237,10 @@ def stage_from_prebuilt(dest: Path) -> None:
         dest,
         [(PREBUILT_DIR / f"Concord-{name}", dest.parent / f"Concord-{name}") for name in LICENSE_FILES],
     )
+    for extra in ("concord_tsnet.dll", "libconcord_tsnet.so", "libconcord_tsnet.dylib"):
+        src = PREBUILT_DIR / extra
+        if src.is_file():
+            shutil.copy2(src, dest / extra)
 
 
 def stage(dest: Path, rebuild: bool = False) -> None:
@@ -178,6 +265,8 @@ def stage(dest: Path, rebuild: bool = False) -> None:
             _stage_files(bin_path, dest, lic_pairs)
             return
 
+        if not prebuilt_ready():
+            download_official_prebuilt()
         if prebuilt_ready():
             stage_from_prebuilt(dest)
             return
