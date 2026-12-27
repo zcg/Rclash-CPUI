@@ -299,7 +299,8 @@ mod windows_scm {
         }
 
         set_status(status_handle, SERVICE_START_PENDING, 0, 0, 3000);
-        let exit_code = match tokio::runtime::Builder::new_current_thread()
+        let exit_code = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
         {

@@ -193,6 +193,7 @@ pub enum Event {
     },
     TailscaleFallbackTick,
     TailscaleStatusFetchQuiet,
+    TailscaleFetchFinished,
     Prefs(Box<Preferences>),
     #[cfg(target_os = "android")]
     AndroidCoreReady {
@@ -1477,10 +1478,16 @@ impl Client {
                     }
                 }
                 Event::TailscaleStatus(st) => {
+                    if st.state == "running" || st.login_url.is_some() {
+                        self.tailscale_busy = false;
+                    }
                     self.tailscale_status = Some(st);
                 }
                 Event::TailscaleFallbackTick => {
                     self.refresh_tailscale_fallback_from_logs();
+                }
+                Event::TailscaleFetchFinished => {
+                    self.tailscale_busy = false;
                 }
                 Event::TailscaleStatusFetchQuiet => {
                     self.refresh_tailscale_fallback_from_logs();
@@ -2383,6 +2390,17 @@ impl Client {
         }));
     }
 
+    fn has_concord_ipc_backend(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            return self.backend.is_some();
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.managed.as_ref().is_some_and(|m| m.concord_ipc_client().is_some())
+        }
+    }
+
     pub fn apply_tailscale(&mut self, next: rclash_core::config::TailscalePreferences) {
         if let Err(msg) = next.validate() {
             self.last_error = Some(msg);
@@ -2404,7 +2422,7 @@ impl Client {
             });
         }
         let Some(backend) = self.backend.clone() else {
-            self.notice = Some("Tailscale 设置已保存，启动代理内核后生效".into());
+            self.notice = Some("Tailscale 设置已保存。请先启动代理内核，再点「获取登录链接」开始登录。".into());
             return;
         };
         self.tailscale_busy = true;
@@ -2438,9 +2456,11 @@ impl Client {
                             message: msg,
                         },
                     );
-                    for _ in 0..15 {
-                        tokio::time::sleep(Duration::from_millis(2000)).await;
-                        emit(&tx, &waker, Event::TailscaleStatusFetchQuiet);
+                    if next.enable {
+                        for _ in 0..8 {
+                            tokio::time::sleep(Duration::from_millis(2000)).await;
+                            emit(&tx, &waker, Event::TailscaleStatusFetchQuiet);
+                        }
                     }
                 }
                 Err(e) => emit(
@@ -2548,42 +2568,78 @@ impl Client {
         }
     }
 
+    /// 请求登录链接：若当前内核支持 IPC（无 TUN 的托管内核或已升级 TUN 服务）则直接调用 `mesh.login`
+    /// 热获取链接；若为 HTTP 旧通道，则通过完整重启托管内核（把 Tailscale 配置注入首次启动配置）来拉起 tsnet 并产出登录链接。
     pub fn tailscale_login(&mut self) {
-        if !self.prefs.tailscale.enable {
-            self.set_tailscale_enabled(true);
-            return;
-        }
-        let Some(backend) = self.backend.clone() else {
-            self.notice = Some("请先启动代理内核".into());
-            return;
-        };
         self.last_error = None;
+        let mut next = self.prefs.tailscale.clone();
+        next.enable = true;
+        self.prefs.tailscale = next.clone();
+        self.save_prefs();
         self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
-            state: "needsLogin".into(),
+            state: "starting".into(),
             login_state: "fetching".into(),
             ..Default::default()
         });
-        self.notice = Some("正在向控制服务器请求新的登录链接…".into());
-        let prefs_ts = self.prefs.tailscale.clone();
+        self.notice = Some("正在请求登录链接…".into());
+
+        let has_ipc = self.has_concord_ipc_backend();
+        #[cfg(target_os = "android")]
+        let has_ipc = true;
+
+        if has_ipc {
+            let Some(backend) = self.backend.clone() else {
+                self.start_managed();
+                return;
+            };
+            self.tailscale_busy = true;
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            self.runtime_handle.spawn(async move {
+                // Apply latest settings first so control-url/hostname/auth-key are current.
+                let _ = backend.tailscale_apply_prefs(next).await;
+                let _ = backend.tailscale_login().await;
+                for _ in 0..25 {
+                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                    match backend.tailscale_status().await {
+                        Ok(st) => {
+                            let done = st.state == "running" || st.login_url.is_some() || st.login_state == "failed";
+                            emit(&tx, &waker, Event::TailscaleStatus(st));
+                            if done {
+                                emit(&tx, &waker, Event::TailscaleFetchFinished);
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            emit(&tx, &waker, Event::TailscaleFallbackTick);
+                            emit(&tx, &waker, Event::TailscaleFetchFinished);
+                            break;
+                        }
+                    }
+                }
+            });
+            return;
+        }
+
+        // HTTP-only channel (e.g. service running `concord run` or core not started yet):
+        // perform a clean start via start_managed() so Concord starts tsnet fresh with mesh.tailscale
+        // and emits the login URL; our log listener captures it automatically.
+        if self.health == Health::ManagedStarting || self.health == Health::ManagedStopping {
+            self.health = Health::Disconnected;
+            self.stop_telemetry();
+            self.backend = None;
+        }
+        self.notice = Some("正在重启内核以启动 Tailscale 模块并获取登录链接（仅重启这一次）…".into());
+        self.start_managed();
+        self.tailscale_task.take().map(|t| t.abort());
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            if backend.tailscale_login().await.is_err() {
-                let _ = backend.tailscale_apply_prefs(prefs_ts).await;
-            }
-            for _ in 0..20 {
+        self.tailscale_task = Some(self.runtime_handle.spawn(async move {
+            for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                if let Ok(st) = backend.tailscale_status().await {
-                    let done = st.state == "running";
-                    emit(&tx, &waker, Event::TailscaleStatus(st));
-                    if done {
-                        break;
-                    }
-                } else {
-                    emit(&tx, &waker, Event::TailscaleFallbackTick);
-                }
+                emit(&tx, &waker, Event::TailscaleFallbackTick);
             }
-        });
+        }));
     }
 
     pub fn tailscale_logout(&mut self) {

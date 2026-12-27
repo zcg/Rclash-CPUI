@@ -907,9 +907,22 @@ impl ServiceDaemon {
                     }
                 }
                 res = server.connect() => {
-                    res?;
+                    // Critical resilience: NEVER let a single client disconnect or transient pipe
+                    // error terminate the service's pipe server. Recreate the listening instance and keep serving.
                     let mut connected = server;
-                    server = create_pipe_instance(pipe_name, false, sd.0)?;
+                    loop {
+                        match create_pipe_instance(pipe_name, false, sd.0) {
+                            Ok(srv) => { server = srv; break; }
+                            Err(e) => {
+                                eprintln!("[rclash_service] create_pipe_instance failed: {e}");
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                        }
+                    }
+                    if let Err(ce) = res {
+                        eprintln!("[rclash_service] pipe connect() error (client disconnected early): {ce}");
+                        continue;
+                    }
                     let daemon = self.clone();
                     match extract_windows_pipe_peer_identity_by_pid(&connected) {
                         Ok(peer) => {

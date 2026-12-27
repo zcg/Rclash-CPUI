@@ -131,7 +131,10 @@ mod desktop {
                 };
             }
         };
-        let injection = runtime_injection(prefs, &endpoint);
+        let mut injection = runtime_injection(prefs, &endpoint);
+        if !effective_tun {
+            injection.tun_enable = Some(false);
+        }
         let binary = resolve_core_binary_for_engine(
             paths,
             prefs.core_engine,
@@ -161,14 +164,28 @@ mod desktop {
             ))
         })?;
         let endpoint = managed_controller_endpoint(paths, prefs.core_engine)?;
+        let mut effective_tun = prefs.tun_enabled;
         let use_elevated = if prefs.tun_enabled {
             let status = DualTrackTunManager::default()
                 .detect_available_track()
                 .await;
-            if !status.supports_engine(prefs.core_engine) {
-                return Err(CoreError::Privilege(status.guidance));
+            if !status.service_reachable {
+                if prefs.tailscale.enable && prefs.core_engine == CoreEngine::Concord {
+                    // TUN service pipe unreachable: fall back to non-TUN managed core so Tailscale
+                    // mesh (which works via proxy/rules regardless of TUN) can still start and log in.
+                    effective_tun = false;
+                } else {
+                    return Err(CoreError::Privilege(status.guidance));
+                }
             }
-            true
+            if !effective_tun {
+                false
+            } else {
+                if !status.supports_engine(prefs.core_engine) {
+                    return Err(CoreError::Privilege(status.guidance));
+                }
+                true
+            }
         } else {
             false
         };
