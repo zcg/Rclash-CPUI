@@ -305,6 +305,8 @@ pub struct Preferences {
     /// Explicit outbound network interface name. `None` or empty means Auto (best physical adapter).
     #[serde(default)]
     pub outbound_interface: Option<String>,
+    #[serde(default)]
+    pub tailscale: TailscalePreferences,
 }
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -354,6 +356,7 @@ impl Default for Preferences {
             subscription_user_agent: "clash.meta/Rclash".to_string(),
             subscription_proxy_mode: SubscriptionProxyMode::AutoFallback,
             outbound_interface: None,
+            tailscale: TailscalePreferences::default(),
         }
     }
 }
@@ -657,6 +660,34 @@ fn secure_temp_file(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tailscale_preferences_default_off_and_validation() {
+        let d = TailscalePreferences::default();
+        assert!(!d.enable);
+        assert!(d.validate().is_ok());
+
+        let mut p = d.clone();
+        p.enable = true;
+        p.dialer_proxy = "TAILSCALE".into();
+        assert!(p.validate().is_err());
+
+        p.dialer_proxy = "DIRECT".into();
+        p.control_url = "not-a-url".into();
+        assert!(p.validate().is_err());
+
+        p.control_url = "https://hs.example.com".into();
+        assert!(p.validate().is_ok());
+
+        p.inbound_tcp = vec![1];
+        assert!(p.validate().is_err());
+        p.inbound_tcp = vec![22, 8080];
+        assert!(p.validate().is_ok());
+
+        let toml = toml::to_string(&p).unwrap();
+        let back: TailscalePreferences = toml::from_str(&toml).unwrap();
+        assert_eq!(p, back);
+    }
+
     use super::*;
     use crate::models::{EndpointTransport, Profile, ProfileKind, TlsMode};
 
@@ -829,4 +860,102 @@ active_profile_id = "p1"
         assert_eq!(profiles.schema_version, CURRENT_SCHEMA_VERSION);
         assert_eq!(profiles.active_profile_id.as_deref(), Some("p1"));
     }
+}
+
+/// Tailscale mesh networking preferences (default off; zero memory/runtime cost until enabled).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TailscalePreferences {
+    pub enable: bool,
+    pub hostname: String,
+    pub auth_key: String,
+    pub control_url: String,
+    pub ephemeral: bool,
+    pub accept_routes: bool,
+    pub exit_node: String,
+    pub exit_node_allow_lan_access: bool,
+    /// Outbound proxy or group that carries Tailscale TCP (control + DERP) on restricted networks.
+    pub dialer_proxy: String,
+    /// Local TCP ports exposed to tailnet peers (inbound). Never includes 1 (PeerAPI).
+    pub inbound_tcp: Vec<u16>,
+    /// Local UDP ports exposed to tailnet peers (inbound).
+    pub inbound_udp: Vec<u16>,
+}
+
+impl Default for TailscalePreferences {
+    fn default() -> Self {
+        Self {
+            enable: false,
+            hostname: String::new(),
+            auth_key: String::new(),
+            control_url: String::new(),
+            ephemeral: false,
+            accept_routes: false,
+            exit_node: String::new(),
+            exit_node_allow_lan_access: false,
+            dialer_proxy: String::new(),
+            inbound_tcp: Vec::new(),
+            inbound_udp: Vec::new(),
+        }
+    }
+}
+
+impl TailscalePreferences {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.control_url.trim().is_empty() == false {
+            let url = self.control_url.trim();
+            let rest = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .ok_or_else(|| "控制服务器 URL 需以 http:// 或 https:// 开头".to_owned())?;
+            if rest.is_empty() || rest.starts_with('/') || rest.contains(' ') {
+                return Err("控制服务器 URL 格式无效".into());
+            }
+        }
+        if self.dialer_proxy.trim().eq_ignore_ascii_case("TAILSCALE") {
+            return Err("拨号代理不能设为 TAILSCALE 自身（会循环）".into());
+        }
+        for &p in self.inbound_tcp.iter().chain(self.inbound_udp.iter()) {
+            if p == 0 {
+                return Err("入站端口号必须在 1-65535 之间".into());
+            }
+        }
+        if self.inbound_tcp.contains(&1) {
+            return Err("TCP 端口 1 是节点内置 PeerAPI 保留端口，不可用作入站".into());
+        }
+        Ok(())
+    }
+}
+
+/// Live Tailscale node status (normalized from Concord's `mesh.status` RPC).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TailscaleStatus {
+    /// `starting` | `needsLogin` | `needsApproval` | `running` | `stopped` | `failed`
+    pub state: String,
+    /// `idle` | `fetching` | `ready` | `failed`
+    pub login_state: String,
+    pub login_url: Option<String>,
+    pub login_error: Option<String>,
+    pub error: String,
+    pub tailnet_name: String,
+    pub own_ip: String,
+    pub own_name: String,
+    pub own_hostname: String,
+    pub exit_node: String,
+    pub peers: Vec<TailscalePeer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TailscalePeer {
+    pub id: String,
+    pub name: String,
+    pub dns_name: String,
+    pub addrs: Vec<String>,
+    pub os: String,
+    pub online: bool,
+    pub exit_option: bool,
+    pub last_seen: i64,
+    pub routes: Vec<String>,
+    pub rx: u64,
+    pub tx: u64,
 }

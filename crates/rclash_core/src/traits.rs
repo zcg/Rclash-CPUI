@@ -108,6 +108,63 @@ pub trait CoreBackend: Send + Sync {
             ))
         })
     }
+
+    /// Current Tailscale node status (Concord `mesh.status`).
+    fn tailscale_status(&self) -> BoxFuture<'_, Result<crate::config::TailscaleStatus, CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "tailscale status not supported".into(),
+            ))
+        })
+    }
+
+    /// Stream of Tailscale node status snapshots (Concord `mesh.watch`).
+    fn tailscale_watch(&self) -> BoxStream<'static, crate::config::TailscaleStatus> {
+        Box::pin(futures::stream::empty())
+    }
+
+    /// Re-apply login (ask for a fresh login URL when interactive login is needed).
+    fn tailscale_login(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "tailscale login not supported".into(),
+            ))
+        })
+    }
+
+    /// Logout from the tailnet and forget saved login state.
+    fn tailscale_logout(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "tailscale logout not supported".into(),
+            ))
+        })
+    }
+
+    /// Ping a tailnet peer address, returning `(latency_ms, path_label, via)`.
+    fn tailscale_ping(
+        &self,
+        _addr: String,
+    ) -> BoxFuture<'_, Result<(u64, String, String), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "tailscale ping not supported".into(),
+            ))
+        })
+    }
+
+    /// Apply updated Tailscale settings to the running kernel without restarting it.
+    /// On failure the caller is notified with an error.
+    fn tailscale_apply_prefs(
+        &self,
+        _prefs: crate::config::TailscalePreferences,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async {
+            Err(CoreError::Unsupported(
+                "tailscale apply not supported".into(),
+            ))
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

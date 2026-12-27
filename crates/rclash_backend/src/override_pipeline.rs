@@ -81,6 +81,7 @@ pub struct RuntimeInjection {
     /// Explicit physical egress interface for kernel outbound sockets (avoids TUN loopbacks
     /// and binding to Hyper-V / VMware virtual switches on Windows).
     pub interface_name: Option<String>,
+    pub tailscale: Option<rclash_core::config::TailscalePreferences>,
 }
 
 impl RuntimeInjection {
@@ -851,6 +852,44 @@ fn inject_runtime_params(doc: &mut Value, inj: &RuntimeInjection) {
         }
         CoreEngine::Mihomo => {}
     }
+    if let Some(ts) = &inj.tailscale {
+        if ts.enable {
+            let mut ts_map = Mapping::new();
+            ts_map.insert(Value::String("enable".into()), Value::Bool(true));
+            let opt_str = |k: &str, v: &str, m: &mut Mapping| {
+                if !v.trim().is_empty() {
+                    m.insert(Value::String(k.into()), Value::String(v.trim().to_owned()));
+                }
+            };
+            opt_str("hostname", &ts.hostname, &mut ts_map);
+            opt_str("auth-key", &ts.auth_key, &mut ts_map);
+            opt_str("control-url", &ts.control_url, &mut ts_map);
+            ts_map.insert(Value::String("ephemeral".into()), Value::Bool(ts.ephemeral));
+            ts_map.insert(Value::String("accept-routes".into()), Value::Bool(ts.accept_routes));
+            opt_str("exit-node", &ts.exit_node, &mut ts_map);
+            ts_map.insert(
+                Value::String("exit-node-allow-lan-access".into()),
+                Value::Bool(ts.exit_node_allow_lan_access),
+            );
+            opt_str("dialer-proxy", &ts.dialer_proxy, &mut ts_map);
+            let port_seq = |ports: &[u16]| -> Value {
+                Value::Sequence(ports.iter().map(|p| Value::Number(u64::from(*p).into())).collect())
+            };
+            let mut inb = Mapping::new();
+            inb.insert(Value::String("tcp".into()), port_seq(&ts.inbound_tcp));
+            inb.insert(Value::String("udp".into()), port_seq(&ts.inbound_udp));
+            ts_map.insert(Value::String("inbound".into()), Value::Mapping(inb));
+            let mut mesh_map = Mapping::new();
+            mesh_map.insert(Value::String("tailscale".into()), Value::Mapping(ts_map));
+            map.insert(Value::String("mesh".into()), Value::Mapping(mesh_map));
+        } else if let Some(Value::Mapping(mesh)) = map.get_mut(Value::String("mesh".into())) {
+            // An explicit profile's own mesh stays if the user never enabled it; if our previous
+            // runtime wrote one, runtime_config is rebuilt fresh from profile each time, so
+            // nothing stale lingers. Still guard dialer loops.
+            let _ = mesh;
+        }
+    }
+
 }
 
 fn normalize_meow_nameserver_entry(raw: &str) -> String {

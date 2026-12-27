@@ -16,6 +16,7 @@ pub struct BackendCapabilities {
     pub can_query_dns: bool,
     pub can_inspect_connections: bool,
     pub can_healthcheck_providers: bool,
+    pub can_manage_tailscale: bool,
 }
 
 impl BackendCapabilities {
@@ -34,6 +35,7 @@ impl BackendCapabilities {
             can_query_dns: false,
             can_inspect_connections: false,
             can_healthcheck_providers: false,
+            can_manage_tailscale: false,
         }
     }
 
@@ -50,6 +52,7 @@ impl BackendCapabilities {
             can_query_dns: false,
             can_inspect_connections: false,
             can_healthcheck_providers: false,
+            can_manage_tailscale: false,
         }
     }
 
@@ -82,6 +85,7 @@ impl BackendCapabilities {
         let e = engine.trim().to_ascii_lowercase();
         match e.as_str() {
             "concord" => {
+                self.can_manage_tailscale = true;
                 self.can_disable_rules = true;
                 self.can_flush_caches = true;
                 self.can_query_dns = true;
@@ -89,6 +93,7 @@ impl BackendCapabilities {
                 self.can_healthcheck_providers = true;
             }
             "mihomo" | "clash" => {
+                self.can_manage_tailscale = false;
                 self.can_disable_rules = true;
                 self.can_flush_caches = true;
                 self.can_query_dns = false;
@@ -96,6 +101,7 @@ impl BackendCapabilities {
                 self.can_healthcheck_providers = true;
             }
             "clash-rs" | "clashrs" | "clash.rs" | "meow" | "meow-rs" => {
+                self.can_manage_tailscale = false;
                 self.can_disable_rules = false;
                 self.can_flush_caches = false;
                 self.can_query_dns = false;
