@@ -25,6 +25,7 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>) {
         service_section(app, ui, zh);
     }
     general(app, ui, zh);
+    diagnostics_section(app, ui, zh);
     about_section(app, ui, zh);
 }
 
@@ -928,4 +929,138 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 app.client.test_link_now();
             }
         });
+}
+
+fn diagnostics_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    block(
+        ui,
+        t(zh, "Diagnostics & feedback", "诊断与反馈"),
+        t(zh, "Redacted — never includes subscription URLs or keys", "严格脱敏，不包含订阅链接与密钥"),
+        |ui| {
+            let mut cached: String = ui.local("diag-report-text", String::new);
+            ui.row().w_fill().gap(8).flex_wrap().children(|ui| {
+                if ui
+                    .button(t(zh, "Run diagnostics", "运行诊断"))
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    cached = collect_diag_text(app, true);
+                    ui.local_mut("diag-report-text", String::new, |s| *s = cached.clone());
+                }
+                if ui
+                    .button(t(zh, "Copy redacted report", "复制脱敏报告"))
+                    .small()
+                    .clicked()
+                {
+                    let text = collect_diag_text(app, false);
+                    crate::platform::copy_text(&text);
+                    app.client.notice = Some(
+                        t(zh, "Redacted diagnostic report copied", "已复制脱敏诊断报告到剪贴板").into(),
+                    );
+                    cached = text;
+                    ui.local_mut("diag-report-text", String::new, |s| *s = cached.clone());
+                }
+            });
+            if !cached.is_empty() {
+                ui.text(&cached).text_sm().mono().selectable();
+            }
+        },
+    );
+}
+
+fn collect_diag_text(app: &mut RclashApp, _with_detail: bool) -> String {
+    use rclash_backend::diagnose::{render_report, CheckStatus, DiagCheck};
+    use rclash_core::models::LogLevel;
+    let prefs = &app.client.prefs;
+    let port = if app.client.config.mixed_port > 0 {
+        app.client.config.mixed_port
+    } else {
+        prefs.managed_mixed_port
+    };
+    let mut checks = Vec::new();
+
+    // 1. Core health
+    let h = app.client.health;
+    let h_name = format!("{h:?}");
+    let (st, det) = match h {
+        crate::client::Health::Connected => (
+            CheckStatus::Pass,
+            format!("connected ({} {})", prefs.core_engine.display_name(), app.client.version.as_ref().map(|v| v.version.as_str()).unwrap_or("unknown")),
+        ),
+        crate::client::Health::Disconnected => (CheckStatus::Warn, "core stopped".to_string()),
+        _ => (CheckStatus::Warn, format!("state={h_name}")),
+    };
+    checks.push(DiagCheck { name: "Core".into(), status: st, detail: det });
+
+    // 2. Mixed port listening
+    let listen_ok = std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(300),
+    )
+    .is_ok();
+    checks.push(DiagCheck {
+        name: "Mixed port".into(),
+        status: if listen_ok { CheckStatus::Pass } else { CheckStatus::Warn },
+        detail: format!("port={port} listening={listen_ok}"),
+    });
+
+    // 3. System proxy ownership
+    let sp_state = app.client.prefs.sysproxy_enabled;
+    checks.push(DiagCheck {
+        name: "System proxy".into(),
+        status: if sp_state { CheckStatus::Pass } else { CheckStatus::Pass },
+        detail: format!("pref_enabled={sp_state}"),
+    });
+
+    // 4. TUN & service
+    checks.push(DiagCheck {
+        name: "TUN & Service".into(),
+        status: if prefs.tun_enabled && !app.client.service_running {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Pass
+        },
+        detail: format!("tun_enabled={} service_running={}", prefs.tun_enabled, app.client.service_running),
+    });
+
+    // 5. Tailscale (status enum + peer count only, never IPs or tailnet name)
+    if prefs.tailscale.enable {
+        if let Some(ts) = &app.client.tailscale_status {
+            checks.push(DiagCheck {
+                name: "Tailscale".into(),
+                status: if ts.state == "running" { CheckStatus::Pass } else { CheckStatus::Warn },
+                detail: format!("state={} peers={} has_own_ip={}", ts.state, ts.peers.len(), !ts.own_ip.is_empty()),
+            });
+        } else {
+            checks.push(DiagCheck {
+                name: "Tailscale".into(),
+                status: CheckStatus::Warn,
+                detail: "enabled, status not fetched yet".into(),
+            });
+        }
+    }
+
+    // 6. Recent core error logs (count only in last 10 min)
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let recent_errors = app
+        .client
+        .logs
+        .iter()
+        .filter(|l| l.level == LogLevel::Error && (now.saturating_sub(l.timestamp_secs)) <= 600)
+        .count();
+    checks.push(DiagCheck {
+        name: "Recent core errors".into(),
+        status: if recent_errors > 10 { CheckStatus::Warn } else { CheckStatus::Pass },
+        detail: format!("error_logs_last_10m={recent_errors}"),
+    });
+
+    let notes = vec![
+        format!("profile_count={} mode={:?}", app.client.profile_index.profiles.len(), prefs.routing_mode),
+        format!("reduce_motion={} zoom={}", prefs.reduce_motion, prefs.ui_zoom),
+    ];
+    render_report(env!("CARGO_PKG_VERSION"), std::env::consts::OS, &checks, &notes)
 }
