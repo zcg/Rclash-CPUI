@@ -299,14 +299,21 @@ fn status_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     {
                         app.client.refresh_tailscale_status();
                     }
-                    if ui
-                        .button(t(zh, "Retry login link", "重新获取登录链接"))
-                        .outline()
-                        .small()
-                        .disabled(app.client.tailscale_busy)
-                        .clicked()
-                    {
-                        app.client.tailscale_login();
+                    if st.state != "running" {
+                        let label = if st.login_url.is_some() {
+                            t(zh, "Re-fetch login link", "重新获取登录链接")
+                        } else {
+                            t(zh, "Get login link & sign in", "获取登录链接并登录")
+                        };
+                        if ui
+                            .button(label)
+                            .outline()
+                            .small()
+                            .disabled(app.client.tailscale_busy)
+                            .clicked()
+                        {
+                            app.client.tailscale_login();
+                        }
                     }
                     if !st.own_ip.is_empty() || st.state == "running" {
                         if ui

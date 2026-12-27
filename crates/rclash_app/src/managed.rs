@@ -16,7 +16,6 @@ mod desktop {
     use rclash_backend::{
         core_supervisor::managed_controller_endpoint,
         core_supervisor::resolve_core_binary_for_engine, core_supervisor::sha256_file,
-        tun_service::service_sync_core_slot_command, tun_service::trusted_core_slot,
         tun_service::DualTrackTunManager, tun_service::ServiceIpcClient, ConcordCliValidator,
         CoreSupervisor, GeoDbManager, ManagedCoreBackend, ManagedCoreConfig, MihomoCliValidator,
         MihomoClient, OverridePipeline, PipelineOutcome, ProfileStore, RuntimeInjection,
@@ -132,7 +131,7 @@ mod desktop {
             }
         };
         let mut injection = runtime_injection(prefs, &endpoint);
-        if !effective_tun {
+        if !prefs.tun_enabled {
             injection.tun_enable = Some(false);
         }
         let binary = resolve_core_binary_for_engine(
@@ -189,11 +188,9 @@ mod desktop {
         } else {
             false
         };
-        let launch_path = if use_elevated {
-            resolve_trusted_core(prefs.core_engine, &binary.path).await?
-        } else {
-            binary.path.clone()
-        };
+        // Core binary always stays in the user's directory (AppData / install folder).
+        // The service only elevates the process spawn; it never copies cores into ProgramData.
+        let launch_path = binary.path.clone();
         let injection = runtime_injection(prefs, &endpoint);
         let _ = GeoDbManager::new(paths.clone()).initialize_from_bundled(None);
         let outcome = prepare_outcome(
@@ -250,32 +247,6 @@ mod desktop {
         }
     }
 
-    async fn resolve_trusted_core(
-        engine: CoreEngine,
-        binary: &Path,
-    ) -> Result<std::path::PathBuf, CoreError> {
-        let expected = sha256_file(binary)?;
-        for alternate in [false, true] {
-            let path = trusted_core_slot(engine, alternate);
-            if sha256_file(&path).is_ok_and(|sha| sha == expected) {
-                return Ok(path);
-            }
-        }
-        let trusted = trusted_core_slot(engine, false);
-        let command = service_sync_core_slot_command(engine, binary, false);
-        let sync_res =
-            tokio::task::spawn_blocking(move || crate::platform::run_elevated_command(&command))
-                .await
-                .map_err(|err| CoreError::Privilege(err.to_string()))?;
-        if sync_res.is_err() || !sha256_file(&trusted).is_ok_and(|sha| sha == expected) {
-            return Err(CoreError::Privilege(format!(
-                "Administrator authorization cancelled or failed while syncing {} to the trusted service directory.",
-                engine.display_name()
-            )));
-        }
-        Ok(trusted)
-    }
-
     async fn start_elevated_backend(
         paths: &AppPaths,
         engine: CoreEngine,
@@ -314,6 +285,7 @@ mod desktop {
                 None,
                 None,
                 concord_tsnet_lib_next_to(binary_path),
+                Some(engine),
             )
             .await?;
         let ctrl_addr = started.controller_addr.ok_or_else(|| {
@@ -448,6 +420,7 @@ mod desktop {
             None,
             Some(rclash_core::service_ipc::ConcordIpcLaunch { listen_port: port, token: token.clone() }),
             ts_lib,
+            Some(rclash_core::config::CoreEngine::Concord),
         ).await?;
         let ctrl_addr = started.controller_addr.clone().ok_or_else(|| {
             CoreError::Privilege("rclash_service did not return controller_addr".into())
@@ -473,14 +446,29 @@ mod desktop {
             }
         };
         let ipc = rclash_backend::concord_ipc::ConcordIpcClient::connect(stream);
-        let home = started.isolated_runtime_dir.to_string_lossy().to_string();
-        ipc.call("core.init", serde_json::json!({"home": home}))
-            .await.map_err(CoreError::Transport)?;
-        let apply_file = started.isolated_runtime_dir.join("applied_profile.yaml");
-        rclash_backend::concord_ipc::apply_yaml_with_ctrl(&ipc, &apply_file, runtime_yaml, &ctrl_addr, &ctrl_secret)
-            .await.map_err(|e| e)?;
-        ipc.call("engine.start", serde_json::json!({}))
-            .await.map_err(CoreError::Transport)?;
+        // home MUST be App-writable so config.apply (Whole.path inside home) can write profile files
+        // without touching the SYSTEM-private service isolated directory.
+        let home_dir = paths.runtime_dir();
+        std::fs::create_dir_all(&home_dir).ok();
+        let home = home_dir.to_string_lossy().to_string();
+        let init_res: Result<(), CoreError> = async {
+            tokio::time::timeout(Duration::from_secs(5), ipc.hello())
+                .await
+                .map_err(|_| CoreError::Transport("concord core.hello timed out".into()))?
+                .map_err(CoreError::Transport)?;
+            ipc.call("core.init", serde_json::json!({"home": home}))
+                .await.map_err(CoreError::Transport)?;
+            let apply_file = home_dir.join("applied_profile.yaml");
+            rclash_backend::concord_ipc::apply_yaml_with_ctrl(&ipc, &apply_file, runtime_yaml, &ctrl_addr, &ctrl_secret).await
+        }.await;
+        if let Err(e) = init_res {
+            let _ = svc.stop_core().await;
+            return Err(e);
+        }
+        if let Err(e) = ipc.call("engine.start", serde_json::json!({})).await {
+            let _ = svc.stop_core().await;
+            return Err(CoreError::Transport(e));
+        }
         let client = Arc::new(MihomoClient::new(make_ep(&ctrl_addr))?);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {

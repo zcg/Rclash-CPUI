@@ -301,6 +301,33 @@ pub struct ServiceDaemon {
     next_session_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Returns whether the peer process that started the managed core is still running.
+fn peer_process_alive(peer: &PeerIdentity) -> bool {
+    let Some(pid) = peer.pid else { return false };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{OpenProcess, GetExitCodeProcess};
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        unsafe {
+            let h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                // Access denied means the process exists (and we simply lack query rights).
+                return windows_sys::Win32::Foundation::GetLastError() == 5; // ERROR_ACCESS_DENIED
+            }
+            let mut code: u32 = 0;
+            let ok = GetExitCodeProcess(h, &mut code);
+            windows_sys::Win32::Foundation::CloseHandle(h);
+            // STILL_ACTIVE = 259
+            ok != 0 && code == 259
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::kill(pid as i32, 0) == 0 || *libc::__errno_location() == libc::EPERM }
+    }
+}
+
 impl ServiceDaemon {
     pub fn new(
         policy: BinaryPolicy,
@@ -485,6 +512,7 @@ impl ServiceDaemon {
                 controller_addr,
                 concord_ipc,
                 concord_tsnet_lib,
+                engine: explicit_engine,
             } => {
                 let mut guard = self.active.lock().await;
                 if let Some(existing) = guard.as_mut() {
@@ -587,14 +615,16 @@ impl ServiceDaemon {
                     }
                 }
 
+                let effective_engine = explicit_engine.unwrap_or_else(|| verified.engine());
                 let concord_ipc_active =
-                    verified.engine() == CoreEngine::Concord && concord_ipc.is_some();
+                    effective_engine == CoreEngine::Concord && concord_ipc.is_some();
                 let mut child = match spawn_verified_core(
                     &verified,
                     &isolated_dir,
                     &config_file,
                     concord_ipc.as_ref(),
                     concord_tsnet_lib.as_deref(),
+                    Some(effective_engine),
                 ) {
                     Ok(c) => c,
                     Err(e) => {
@@ -655,7 +685,7 @@ impl ServiceDaemon {
                     session_id: sid,
                     owner: peer.clone(),
                     child,
-                    engine: verified.engine(),
+                    engine: effective_engine,
                     tun_enabled,
                     isolated_runtime_dir: isolated_dir.clone(),
                     config_file,
@@ -758,6 +788,19 @@ impl ServiceDaemon {
     }
 
     async fn cleanup_on_eof(&self, session_id: u64) {
+        // CRITICAL: Only reap the managed core when its owner process is genuinely GONE.
+        // Never kill a healthy proxy just because one short-lived IPC connection (e.g. status
+        // probe, reload request, or Tailscale control) disconnected while the App is running.
+        let owner_alive = {
+            let guard = self.active.lock().await;
+            match guard.as_ref() {
+                Some(s) if s.session_id == session_id => peer_process_alive(&s.owner),
+                _ => return,
+            }
+        };
+        if owner_alive {
+            return;
+        }
         let maybe_session = {
             let mut guard = self.active.lock().await;
             if guard.as_ref().is_some_and(|s| s.session_id == session_id) {

@@ -16,6 +16,10 @@ pub enum ServiceRequest {
     StartCore {
         binary_path: PathBuf,
         expected_sha256: Option<String>,
+        /// Explicit engine kind from the client so custom-renamed binaries (e.g. `my-core.exe`)
+        /// are recognized correctly. Older clients omit this field.
+        #[serde(default)]
+        engine: Option<crate::config::CoreEngine>,
         config_yaml: String,
         #[serde(default)]
         geodb_sources: Vec<(String, PathBuf)>,

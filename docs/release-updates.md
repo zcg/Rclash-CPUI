@@ -352,3 +352,30 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 ### 安装提示
 - **Windows**：先退出 Rclash-CPUI（托盘 → 退出）再运行 `setup.exe`。安装后在「设置 → TUN 系统服务」点一次「安装」将系统服务更新为管道修复版（这步很关键，解决旧服务管道半死问题）。
 - **Android**：versionCode 11，直接覆盖安装 arm64-v8a APK。
+
+## Rclash-CPUI v0.2.8-beta.14（正式版：Concord 原生内嵌 IPC 全链路打通）
+
+本版为正式 Release（Latest），针对 Concord 内核完成了底层通信协议的根因级重构与修复。
+
+### 根因级修复（为什么之前 Tailscale 一直拿不到真实链接）
+- **会话令牌长度错误**：Concord 官方 `Token::parse` 要求严格的 **32 位小写十六进制**（`TOKEN_LEN = 32`），而旧代码生成了 64 位，导致 `concord <port>` 内嵌进程每次启动都在读 token 阶段报 `malformed` 立即退出，随后被静默降级为 `concord run` HTTP 模式——这就是之前只能靠“猜日志”取链接的根本原因。现已修正为标准 32 位 hex。
+- **`core.hello` 门控与流信用协议**：Concord 规定 `core.hello` 未完成前拒绝一切请求；`$/credit` 消息必须用标准 JSON-RPC 通知包装。现已严格按官方协议实现：`core.hello` 同步握手 → `core.init` → `config.apply` → `engine.start` → `mesh.watch` 推送，**已在真实 Concord v0.1.1+3 二进制上实测拿到官方真实登录链接并通过 `mesh.watch` 实时收到状态与设备变化**。
+- **`config.apply` 参数对齐官方**：严格按官方 `source.whole` 协议传递 `host`（控制器地址与密钥）与 `tailscaleInbound`（组网入站端口），剔除无效字段。
+
+### 架构对齐 FlClash 最佳实践
+- **服务只负责启停，配置直连内核**：提权模式下 `rclash_service` 只负责用管理员权限拉起和停止进程；所有配置下发、Tailscale 开关/热应用全部通过 App 与内核之间的原生 IPC `config.apply` 直接完成。
+- **所有内核与数据都在用户目录**：不再把 `concord.exe` 拷贝到 `C:\ProgramData\Rclash\bin`，不往 SYSTEM 私有目录写配置。内核 home、`applied_profile.yaml`、Tailscale 登录凭证全部位于用户的 `%APPDATA%\Rclash-CPUI\runtime` 目录下（App 可写、SYSTEM 内核可读写，双向无权限墙）。
+- **支持自定义内核路径**：支持任意位置、任意文件名（如自定义目录下的 `my-concord.exe`）的 Concord 二进制，服务以 App 传入的内核类型与 SHA-256 精确校验执行，并以可写运行目录作为工作目录；自动匹配 `concord_tsnet.dll`（非 Unix setuid 下支持 `CONCORD_TSNET_LIB`）。
+- **原生服务守护修复**：
+  - 服务命名管道监听循环不再因单个客户端提前断开而退出（原 `res?` 致命 bug），运行时升级为多线程；
+  - 内核回收改为检测**发起进程 PID 是否真实存活**（`OpenProcess` + `GetExitCodeProcess`），不再因临时管道连接关闭而误杀正在运行的代理内核；
+  - 服务安装器支持重命名替换占用中的旧服务二进制，卡死旧服务会自动结束并更新。
+
+### Tailscale 交互
+- **纯原生状态驱动**：删除所有日志猜测与乐观假状态，完全以 `mesh.watch` / `mesh.status` 返回的真实状态为准（未登录 / 正在获取 / 已连接 / 失败原因）。
+- 拿到 `https://` 登录链接后自动尝试在浏览器打开（同时保留「在浏览器打开」「复制链接」按钮）；网页授权后由内核主动推送变为「已连接」并显示 `100.x` IP、设备列表、Exit Node 与 Ping。
+- 默认直连不走机场代理；非 Concord 内核不支持（开关置灰提示）；默认关闭不占内存；登录后非临时模式凭证持久化在 `runtime/tailscale/` 下免重登。
+
+### 安装提示（重要）
+- **Windows**：先完全退出 Rclash-CPUI（托盘右键退出），运行 `setup.exe` 安装。安装后打开「设置 → TUN 系统服务」**点一次「安装」**更新系统服务（把旧的服务二进制替换为本版修复版）。之后开启 Tailscale 即可一键获取链接完成登录。
+- **Android**：versionCode 12，直接覆盖安装 `arm64-v8a` 安装包。

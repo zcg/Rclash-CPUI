@@ -1274,12 +1274,20 @@ impl CoreSupervisor {
                     crate::concord_ipc::accept_and_handshake(&listener, &token).await
                 {
                     let ipc = crate::concord_ipc::ConcordIpcClient::connect(stream);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let ok_hello = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ipc.hello(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .is_some();
                     let home = config.paths.runtime_dir().to_string_lossy().to_string();
-                    let ok_init = ipc
-                        .call("core.init", serde_json::json!({"home": home}))
-                        .await
-                        .is_ok();
+                    let ok_init = ok_hello
+                        && ipc
+                            .call("core.init", serde_json::json!({"home": home}))
+                            .await
+                            .is_ok();
                     let ok_apply = ok_init
                         && crate::concord_ipc::apply_yaml_via_ipc(
                             &ipc,
@@ -1736,12 +1744,23 @@ impl ManagedCoreBackend {
     }
 
     pub async fn reload_runtime_config(&self, path: &Path) -> Result<(), CoreError> {
+        // Service's ONLY job is starting/stopping the elevated process. All config changes are
+        // delivered directly from App to the core over native IPC (or HTTP controller fallback).
+        if let Some(ipc) = self.concord_ipc_client() {
+            return crate::concord_ipc::apply_yaml_via_ipc(&ipc, path, self.client.endpoint()).await;
+        }
         let mut guard = self.runtime.lock().await;
         match guard.as_mut() {
             Some(ManagedRuntimeHandle::Unprivileged(sup)) => sup.reload_config(path).await,
-            Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
+            Some(ManagedRuntimeHandle::ServiceElevated { .. }) => {
                 let yaml = fs::read_to_string(path)?;
-                ipc.reload_config(yaml).await
+                let b = serde_json::to_vec(&serde_json::json!({ "payload": yaml }))
+                    .map_err(|e| CoreError::Serialization(e.to_string()))?;
+                self.client
+                    .transport()
+                    .request(hyper::Method::PUT, "/configs?force=true", Some(b))
+                    .await?;
+                Ok(())
             }
             None => {
                 let body = serde_json::json!({ "path": path.display().to_string() });

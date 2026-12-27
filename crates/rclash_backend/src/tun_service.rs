@@ -153,10 +153,12 @@ impl ServiceIpcClient {
         controller_addr: Option<String>,
         concord_ipc: Option<rclash_core::service_ipc::ConcordIpcLaunch>,
         concord_tsnet_lib: Option<PathBuf>,
+        engine: Option<CoreEngine>,
     ) -> Result<ServiceStartedSession, CoreError> {
         let req = ServiceRequest::StartCore {
             binary_path,
             expected_sha256,
+            engine,
             config_yaml,
             geodb_sources,
             sysproxy_backup_json,

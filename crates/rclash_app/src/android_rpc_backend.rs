@@ -1418,7 +1418,7 @@ impl CoreBackend for AndroidRpcBackend {
                     let Ok((_guard, mut rx)) = rpc
                         .open_sub(
                             "mesh.watch",
-                            json!({"network": "tailscale", "credit": 16, "maxBatchMs": 100}),
+                            json!({"network": "tailscale"}),
                         )
                         .await
                     else {

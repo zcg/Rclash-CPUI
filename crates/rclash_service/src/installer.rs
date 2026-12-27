@@ -132,6 +132,20 @@ pub mod windows_manage {
                 Ok(_) => return Ok(()),
                 Err(err) => {
                     last_err = Some(err);
+                    // Windows locks the executable image of a running service process for write,
+                    // but allows RENAMING it out of the way. Move the old image aside so the
+                    // fresh binary can be written immediately (even if an old service hangs on stop).
+                    if dst.exists() {
+                        let old_name = dst.with_extension("old.exe");
+                        let _ = fs::remove_file(&old_name);
+                        if fs::rename(dst, &old_name).is_ok() {
+                            if fs::copy(src, dst).is_ok() {
+                                return Ok(());
+                            }
+                            // Restore on unexpected failure.
+                            let _ = fs::rename(&old_name, dst);
+                        }
+                    }
                     if attempt < 19 {
                         thread::sleep(Duration::from_millis(100));
                     }
@@ -195,6 +209,31 @@ pub mod windows_manage {
         wait_for_service_stopped(svc, max_polls)
     }
 
+    fn force_terminate_stale_service() {
+        if let Ok(out) = Command::new("sc")
+            .args(["queryex", "RclashService"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("PID") {
+                    if let Some(colon) = rest.find(':') {
+                        if let Ok(pid) = rest[colon + 1..].trim().parse::<u32>() {
+                            if pid != 0 {
+                                let _ = Command::new("taskkill")
+                                    .args(["/F", "/PID", &pid.to_string()])
+                                    .creation_flags(CREATE_NO_WINDOW)
+                                    .output();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn install_windows_service(
         service_src: &Path,
         core_src: Option<&Path>,
@@ -242,13 +281,20 @@ pub mod windows_manage {
         };
 
         if let Some(svc) = existing.as_ref() {
-            stop_service_if_running(svc.0, 80)?;
+            if let Err(stop_err) = stop_service_if_running(svc.0, 50) {
+                eprintln!("[installer] graceful service stop failed ({stop_err}), terminating stale service process");
+                force_terminate_stale_service();
+                if let Err(err) = stop_service_if_running(svc.0, 50) {
+                    // If it is still marked for delete or stopping, proceed after a short grace period.
+                    eprintln!("[installer] service stop retry after kill: {err}");
+                    thread::sleep(Duration::from_millis(1000));
+                }
+            }
         }
 
         copy_with_retry(service_src, Path::new(WINDOWS_INSTALLED_SERVICE))?;
-        if let (Some(c_src), Some(c_dst)) = (core_src, core_dst) {
-            copy_with_retry(c_src, c_dst)?;
-        }
+        // Do not copy core binaries into ProgramData: cores run directly from user directories.
+        let _ = (core_src, core_dst);
 
         let svc_handle = if let Some(svc) = existing.take() {
             let changed = unsafe {

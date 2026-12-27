@@ -55,17 +55,11 @@ fn random_bytes_16() -> [u8; 16] {
     b
 }
 
+/// Generates the 32-character lowercase hex token (16 random bytes) required by
+/// `concord_ipc::Token::parse` (`TOKEN_LEN = 32`). Longer strings make Concord exit with `malformed`.
 pub fn generate_token() -> String {
-    let mut buf = Vec::with_capacity(32);
-    for round in 0..2u32 {
-        let mut b = random_bytes_16();
-        b[0] ^= (round * 91) as u8;
-        b[15] ^= (round * 37) as u8;
-        for byte in b {
-            buf.extend_from_slice(format!("{byte:02x}").as_bytes());
-        }
-    }
-    String::from_utf8(buf).unwrap_or_default()
+    let b = random_bytes_16();
+    b.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub fn sha256_hex(s: &str) -> String {
@@ -259,20 +253,22 @@ impl ConcordIpcClient {
         });
 
         let client = Arc::new(Self { inner });
-        // Core handshake/hello gate: core.hello must succeed before anything else.
-        let c2 = Arc::clone(&client);
-        tokio::spawn(async move {
-            let _ = c2
-                .call(
-                    "core.hello",
-                    json!({
-                        "protocol": {"min": 1, "max": 1},
-                        "client": {"name": "rclash-cpui", "version": env!("CARGO_PKG_VERSION")},
-                    }),
-                )
-                .await;
-        });
         client
+    }
+
+    /// Performs `core.hello` synchronously — Concord refuses ALL non-hello methods with
+    /// `hello_required` until `core.hello` has completed on this session.
+    pub async fn hello(&self) -> Result<Value, String> {
+        self.call_timeout(
+            "core.hello",
+            json!({
+                "protocol": {"min": 1, "max": 1},
+                "client": {"name": "rclash-cpui", "version": env!("CARGO_PKG_VERSION")},
+                "capabilities": [],
+            }),
+            Duration::from_secs(10),
+        )
+        .await
     }
 
     pub fn is_closed(&self) -> bool {
@@ -324,6 +320,13 @@ impl ConcordIpcClient {
         }
     }
 
+    pub fn send_credit(&self, sub_id: u64, n: u64) {
+        let body = json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"sub": sub_id, "n": n}})
+            .to_string()
+            .into_bytes();
+        let _ = self.inner.outbox.send(body);
+    }
+
     pub async fn open_sub(
         self: &Arc<Self>,
         method: &str,
@@ -361,6 +364,8 @@ impl ConcordIpcClient {
             .get("sub")
             .and_then(|s| s.as_u64())
             .ok_or_else(|| format!("missing sub id in {method} reply"))?;
+        // Pull-stream credit protocol: the core emits nothing until granted credit via $/credit.
+        self.send_credit(sub_id, 64);
         Ok((
             SubGuard {
                 inner: Arc::clone(&self.inner),
@@ -409,21 +414,25 @@ fn dispatch_incoming(inner: &Arc<Inner>, val: Value) {
     if val.get("method").and_then(|m| m.as_str()) == Some("$/event") {
         if let Some(params) = val.get("params") {
             let sub_id = params.get("sub").and_then(|s| s.as_u64()).unwrap_or(0);
-            let is_resync = params
-                .get("resync")
-                .and_then(|b| b.as_bool())
-                .unwrap_or(false);
-            if is_resync {
-                if let Ok(mut subs) = inner.subs.lock() {
-                    subs.remove(&sub_id);
-                }
-            } else if let Ok(subs) = inner.subs.lock() {
-                if let Some(tx) = subs.get(&sub_id) {
-                    let _ = tx.send(params.clone());
+            let is_resync = params.get("resync").and_then(|b| b.as_bool()).unwrap_or(false);
+            let count = params
+                .get("data")
+                .and_then(|d| d.as_array())
+                .map(|a| a.len() as u64)
+                .unwrap_or(0);
+            if !is_resync {
+                if let Ok(subs) = inner.subs.lock() {
+                    if let Some(tx) = subs.get(&sub_id) {
+                        // Forward the full event batch (with a local marker so watch consumer knows batch format).
+                        let _ = tx.send(json!({"__events": params.get("data").cloned().unwrap_or(Value::Array(vec![]))}));
+                    }
                 }
             }
-            let credit = json!({"sub": sub_id, "n": 1}).to_string().into_bytes();
-            let _ = inner.outbox.send(credit);
+            // Always replenish credit for consumed events (minimum 1 to keep Latest stream flowing).
+            let body = json!({"jsonrpc": "2.0", "method": "$/credit", "params": {"sub": sub_id, "n": count.max(1)}})
+                .to_string()
+                .into_bytes();
+            let _ = inner.outbox.send(body);
         }
     }
 }
@@ -567,44 +576,36 @@ pub async fn apply_yaml_text_via_ipc(
     let mut value: serde_json::Value = serde_yaml_ng::from_str(yaml)
         .map_err(|e| rclash_core::CoreError::Validation(format!("invalid YAML: {e}")))?;
     let mut host_obj = serde_json::Map::new();
-    let mut options_obj = serde_json::Map::new();
+    let options_obj = serde_json::Map::new();
+    let mut tailscale_inbound = serde_json::json!({"tcp": [], "udp": []});
+
     if let Some(map) = value.as_object_mut() {
-        if let Some(ec) = map
-            .remove("external-controller")
-            .and_then(|v| v.as_str().map(str::to_owned))
-        {
+        if let Some(ec) = map.remove("external-controller").and_then(|v| v.as_str().map(str::to_owned)) {
             host_obj.insert("externalController".into(), json!(ec));
         }
-        if let Some(sec) = map
-            .remove("secret")
-            .and_then(|v| v.as_str().map(str::to_owned))
-        {
+        if let Some(sec) = map.remove("secret").and_then(|v| v.as_str().map(str::to_owned)) {
             host_obj.insert("secret".into(), json!(sec));
         }
-        if let Some(lan) = map.get("allow-lan").and_then(|v| v.as_bool()) {
-            options_obj.insert("allowLan".into(), json!(lan));
-        }
-        if let Some(mp) = map.get("mixed-port").and_then(|v| v.as_u64()) {
-            options_obj.insert("mixedPort".into(), json!(mp));
-        }
-        if let Some(lv) = map.get("log-level").and_then(|v| v.as_str()) {
-            let lv_clean = match lv {
-                "warn" => "warning",
-                other => other,
-            };
-            options_obj.insert("logLevel".into(), json!(lv_clean));
-        }
-        if let Some(ipv6) = map.get("ipv6").and_then(|v| v.as_bool()) {
-            options_obj.insert("ipv6".into(), json!(ipv6));
-        }
-        if let Some(md) = map.get("mode").and_then(|v| v.as_str()) {
-            options_obj.insert("mode".into(), json!(md));
+        // A core that a host drives takes tailnet peer ports from `tailscaleInbound` only.
+        if let Some(inb) = map
+            .get_mut("mesh")
+            .and_then(|m| m.get_mut("tailscale"))
+            .and_then(|t| t.as_object_mut())
+            .and_then(|t| t.remove("inbound"))
+        {
+            tailscale_inbound = json!({
+                "tcp": inb.get("tcp").cloned().unwrap_or(json!([])),
+                "udp": inb.get("udp").cloned().unwrap_or(json!([])),
+            });
         }
     }
+
     if let rclash_core::models::EndpointTransport::Http { base_url, .. } = &endpoint.transport {
         if !host_obj.contains_key("externalController") {
-            let addr = base_url.trim_start_matches("http://");
-            host_obj.insert("externalController".into(), json!(addr));
+            host_obj.insert(
+                "externalController".into(),
+                json!(base_url.trim_start_matches("http://")),
+            );
         }
     }
     if !host_obj.contains_key("secret") {
@@ -612,6 +613,7 @@ pub async fn apply_yaml_text_via_ipc(
             host_obj.insert("secret".into(), json!(sec));
         }
     }
+
     let clean_yaml = serde_yaml_ng::to_string(&value)
         .map_err(|e| rclash_core::CoreError::Serialization(e.to_string()))?;
     let apply_file = if path.file_name().and_then(|s| s.to_str()) == Some("applied_profile.yaml") {
@@ -633,6 +635,7 @@ pub async fn apply_yaml_text_via_ipc(
                     "path": apply_file.to_string_lossy(),
                     "options": Value::Object(options_obj),
                     "host": Value::Object(host_obj),
+                    "tailscaleInbound": tailscale_inbound,
                 }
             }
         }),
@@ -666,7 +669,7 @@ pub fn spawn_tailscale_watch(
             let ipc2 = Arc::clone(&ipc);
             let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
             tokio::spawn(async move {
-                let params = json!({"network": "tailscale", "credit": 16, "maxBatchMs": 100});
+                let params = json!({"network": "tailscale"});
                 let Ok((_guard, mut rx)) = ipc2.open_sub("mesh.watch", params).await else {
                     // Fallback: light polling only when mesh.watch is refused.
                     let mut itv = tokio::time::interval(Duration::from_secs(3));
@@ -693,6 +696,12 @@ pub fn spawn_tailscale_watch(
                     if let Some(snap) = v.get("__snapshot") {
                         if out_tx.send(status_from_rpc(snap)).is_err() {
                             break;
+                        }
+                    } else if let Some(arr) = v.get("__events").and_then(|d| d.as_array()) {
+                        if let Some(last) = arr.last() {
+                            if out_tx.send(status_from_rpc(last)).is_err() {
+                                break;
+                            }
                         }
                     } else if let Some(data) = v.get("data") {
                         if let Some(last) = data.as_array().and_then(|a| a.last()) {
@@ -727,34 +736,25 @@ pub async fn apply_yaml_with_ctrl(
     let mut value: serde_json::Value = serde_yaml_ng::from_str(yaml)
         .map_err(|e| rclash_core::CoreError::Validation(format!("invalid YAML: {e}")))?;
     let mut host_obj = serde_json::Map::new();
-    let mut options_obj = serde_json::Map::new();
+    let options_obj = serde_json::Map::new();
     if let Some(map) = value.as_object_mut() {
         map.remove("external-controller");
         map.remove("secret");
-        if let Some(lan) = map.get("allow-lan").and_then(|v| v.as_bool()) {
-            options_obj.insert("allowLan".into(), json!(lan));
-        }
-        if let Some(mp) = map.get("mixed-port").and_then(|v| v.as_u64()) {
-            options_obj.insert("mixedPort".into(), json!(mp));
-        }
-        if let Some(lv) = map.get("log-level").and_then(|v| v.as_str()) {
-            let lv_clean = match lv {
-                "warn" => "warning",
-                other => other,
-            };
-            options_obj.insert("logLevel".into(), json!(lv_clean));
-        }
-        if let Some(ipv6) = map.get("ipv6").and_then(|v| v.as_bool()) {
-            options_obj.insert("ipv6".into(), json!(ipv6));
-        }
-        if let Some(md) = map.get("mode").and_then(|v| v.as_str()) {
-            options_obj.insert("mode".into(), json!(md));
-        }
     }
     host_obj.insert("externalController".into(), json!(ctrl_addr));
     if !secret.is_empty() {
         host_obj.insert("secret".into(), json!(secret));
     }
+    let tailscale_inbound = value
+        .get_mut("mesh")
+        .and_then(|m| m.get_mut("tailscale"))
+        .and_then(|t| t.as_object_mut())
+        .and_then(|t| t.remove("inbound"))
+        .map(|inb| json!({
+            "tcp": inb.get("tcp").cloned().unwrap_or(json!([])),
+            "udp": inb.get("udp").cloned().unwrap_or(json!([])),
+        }))
+        .unwrap_or_else(|| json!({"tcp": [], "udp": []}));
     let clean_yaml = serde_yaml_ng::to_string(&value)
         .map_err(|e| rclash_core::CoreError::Serialization(e.to_string()))?;
     std::fs::write(apply_file, clean_yaml.as_bytes()).map_err(|e| {
@@ -768,6 +768,7 @@ pub async fn apply_yaml_with_ctrl(
                     "path": apply_file.to_string_lossy(),
                     "options": Value::Object(options_obj),
                     "host": Value::Object(host_obj),
+                    "tailscaleInbound": tailscale_inbound,
                 }
             }
         }),

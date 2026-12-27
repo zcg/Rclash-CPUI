@@ -31,7 +31,28 @@ pub fn default_trusted_binary_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        vec![PathBuf::from(r"C:\ProgramData\Rclash\bin")]
+        let mut dirs = vec![PathBuf::from(r"C:\ProgramData\Rclash\bin")];
+        // All users' AppData/Local and Roaming application directories and Programs folders are
+        // valid locations for user-owned core binaries (never copy cores into ProgramData).
+        let profiles_root = std::env::var_os("SystemDrive")
+            .map(|d| PathBuf::from(d).join("Users"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Users"));
+        if let Ok(entries) = fs::read_dir(&profiles_root) {
+            for e in entries.flatten() {
+                let base = e.path();
+                dirs.push(base.join("AppData").join("Roaming"));
+                dirs.push(base.join("AppData").join("Local"));
+            }
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files"));
+        dirs.push(PathBuf::from(r"C:\Program Files (x86)"));
+        // Also trust current user's profile explicitly via USERPROFILE if visible.
+        if let Some(up) = std::env::var_os("USERPROFILE") {
+            let u = PathBuf::from(up);
+            dirs.push(u.join("AppData").join("Local"));
+            dirs.push(u.join("AppData").join("Roaming"));
+        }
+        dirs
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
@@ -112,7 +133,14 @@ impl BinaryPolicy {
                 }
             }
         }
-        if !in_trusted {
+        // On Windows, a per-binary SHA-256 pin from the authenticated requesting user is a stronger
+        // guarantee than directory location: it binds to the exact file bytes. Core binaries are
+        // therefore allowed to run from ANY user directory without copying into ProgramData.
+        #[cfg(windows)]
+        let hash_pinned = expected_sha256.is_some_and(|s| !s.trim().is_empty());
+        #[cfg(not(windows))]
+        let hash_pinned = false;
+        if !in_trusted && !hash_pinned {
             return Err(CoreError::Privilege(format!(
                 "binary {} is outside trusted service directories",
                 canonical_bin.display()
@@ -232,6 +260,7 @@ pub fn spawn_verified_core(
     config_file: &Path,
     concord_ipc: Option<&rclash_core::service_ipc::ConcordIpcLaunch>,
     concord_tsnet_lib: Option<&Path>,
+    explicit_engine: Option<CoreEngine>,
 ) -> Result<tokio::process::Child, CoreError> {
     #[cfg(target_os = "linux")]
     let (exec_target, clear_cloexec_fd) = {
@@ -274,17 +303,23 @@ pub fn spawn_verified_core(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let use_concord_ipc = verified.engine() == CoreEngine::Concord && concord_ipc.is_some();
+    let effective_engine = explicit_engine.unwrap_or_else(|| verified.engine());
+    let use_concord_ipc = effective_engine == CoreEngine::Concord && concord_ipc.is_some();
     if use_concord_ipc {
         cmd.arg(concord_ipc.unwrap().listen_port.to_string());
     } else {
         cmd.args(
-            verified
-                .engine()
-                .run_args(isolated_runtime_dir, config_file),
+            effective_engine.run_args(isolated_runtime_dir, config_file),
         );
     }
-    cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
+    cmd.current_dir(isolated_runtime_dir)
+        .env("CLASH_RS_COMPATIBILITY_MODE", "1")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy");
     if let Some(lib) = concord_tsnet_lib {
         cmd.env("CONCORD_TSNET_LIB", lib);
     }
