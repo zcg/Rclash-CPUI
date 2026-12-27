@@ -318,12 +318,7 @@ impl App for RclashApp {
                 || app.is_window_minimized(Window::MAIN);
             if hidden_or_minimized && !self.minimized_paused {
                 self.minimized_paused = true;
-                if main_present {
-                    self.client.pause_telemetry_for_minimize();
-                } else {
-                    self.client.enter_lightweight();
-                }
-                crate::platform::reclaim_memory();
+                self.client.enter_lightweight();
             } else if !hidden_or_minimized && self.minimized_paused {
                 self.minimized_paused = false;
                 self.client.exit_lightweight();
