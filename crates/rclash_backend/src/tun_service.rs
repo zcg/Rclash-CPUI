@@ -447,19 +447,14 @@ pub fn service_install_command_for_engine(
     }
     #[cfg(target_os = "windows")]
     {
-        let mut cmd = vec![
+        let cmd = vec![
             service_bin.display().to_string(),
             "--install-service".into(),
             "--service-src".into(),
             service_bin.display().to_string(),
         ];
-        if let Some(m_bin) = core_bin {
-            let installed_core = trusted_service_core_path(engine);
-            cmd.push("--core-src".into());
-            cmd.push(m_bin.display().to_string());
-            cmd.push("--core-dst".into());
-            cmd.push(installed_core.display().to_string());
-        }
+        // Cores always run from user directories; never copy core binaries into ProgramData.
+        let _ = (engine, core_bin);
         cmd
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

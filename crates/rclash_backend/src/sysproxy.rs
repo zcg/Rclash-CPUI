@@ -430,6 +430,31 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
     pub fn current_server(&self) -> Result<Option<(String, u16)>, CoreError> {
         self.driver.current_server()
     }
+
+    /// If OS system proxy is enabled and points to loopback port `port`, but no process is
+    /// listening on that loopback port, force-disable system proxy to prevent internet blackout.
+    pub fn clear_if_stale_loopback(&self, port: u16) -> bool {
+        let Ok(Some((host, cur_port))) = self.driver.current_server() else {
+            return false;
+        };
+        if cur_port != port || !(host == "127.0.0.1" || host == "localhost" || host == "::1") {
+            return false;
+        }
+        let alive = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(300),
+        )
+        .is_ok();
+        if alive {
+            return false;
+        }
+        let ok = self.driver.restore_snapshot(&[]).is_ok();
+        if ok {
+            let _ = fs::remove_file(self.paths.sysproxy_dirty_lock_file());
+            let _ = fs::remove_file(self.paths.sysproxy_backup_file());
+        }
+        ok
+    }
 }
 
 /// Real OS-backed system proxy driver (macOS `networksetup`, Windows Registry, Linux gsettings/KDE).

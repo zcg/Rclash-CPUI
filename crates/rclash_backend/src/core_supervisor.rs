@@ -1318,78 +1318,25 @@ impl CoreSupervisor {
                 }
             }
         }
-        if concord_ipc_client.is_none() {
-            // Embedded mode unavailable: fall back to `concord run` cleanly (write endpoint into config).
+        if config.engine == CoreEngine::Concord && concord_ipc_client.is_none() {
+            // Mechanism rule (same as FlClash): Concord runs ONLY in native embedded IPC mode.
+            // Never fall back to `concord run` HTTP mode — surface the exact startup failure instead.
             let _ = child.kill().await;
             let _ = child.wait().await;
             if let Some(t) = stderr_drain_task.take() {
                 t.abort();
             }
-            let body = std::fs::read_to_string(&config.runtime_config_path).ok();
-            if let Some(raw) = body {
-                if let Ok(mut v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
-                    if let Some(m) = v.as_mapping_mut() {
-                        if let rclash_core::models::EndpointTransport::Http { base_url, .. } =
-                            &client.endpoint().transport
-                        {
-                            m.insert(
-                                serde_yaml_ng::Value::String("external-controller".into()),
-                                serde_yaml_ng::Value::String(
-                                    base_url.trim_start_matches("http://").into(),
-                                ),
-                            );
-                        }
-                        if let Some(sec) = &client.endpoint().secret {
-                            m.insert(
-                                serde_yaml_ng::Value::String("secret".into()),
-                                serde_yaml_ng::Value::String(sec.clone()),
-                            );
-                        }
-                    }
-                    if let Ok(y) = serde_yaml_ng::to_string(&v) {
-                        let _ = std::fs::write(&config.runtime_config_path, y);
-                    }
-                }
-            }
-            let mut cmd2 = Command::new(&config.binary_path);
-            crate::hide_console_window(&mut cmd2);
-            cmd2.args(
-                config
-                    .engine
-                    .run_args(&config.paths.runtime_dir(), &config.runtime_config_path),
-            )
-            .env("CLASH_RS_COMPATIBILITY_MODE", "1")
-            .env_remove("HTTP_PROXY")
-            .env_remove("HTTPS_PROXY")
-            .env_remove("ALL_PROXY")
-            .env_remove("http_proxy")
-            .env_remove("https_proxy")
-            .env_remove("all_proxy")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-            if let Some(dir) = config.binary_path.parent() {
-                let lib = dir.join("concord_tsnet.dll");
-                if lib.is_file() {
-                    cmd2.env("CONCORD_TSNET_LIB", &lib);
-                }
-            }
-            child = cmd2.spawn().map_err(|e| {
-                CoreError::Transport(format!("failed to spawn {engine_name} fallback: {e}"))
-            })?;
-            stderr_drain_task = child.stderr.take().map(|mut stderr| {
-                let tail = stderr_tail.clone();
-                tokio::spawn(async move {
-                    let mut chunk = [0u8; 1024];
-                    while let Ok(n) = stderr.read(&mut chunk).await {
-                        if n == 0 {
-                            break;
-                        }
-                        push_stderr_tail(&tail, &chunk[..n]);
-                    }
-                })
-            });
+            let tail = stderr_tail
+                .lock()
+                .ok()
+                .map(|q| String::from_utf8_lossy(&q.iter().copied().collect::<Vec<u8>>()).into_owned())
+                .unwrap_or_default();
+            let detail = tail.trim();
+            return Err(CoreError::Transport(if detail.is_empty() {
+                "Concord native IPC session could not be established (core did not handshake or rejected initial config.apply)".into()
+            } else {
+                format!("Concord native IPC startup failed: {detail}")
+            }));
         }
 
         let deadline = Instant::now() + startup_timeout;
@@ -1724,8 +1671,12 @@ impl ManagedCoreBackend {
     }
 
     pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
+        let had_ipc = self
+            .concord_ipc
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
         if let Some(ipc) = self.concord_ipc_client() {
-            // App-owned runtime dir is always writable by App and readable by the core.
             let stage_dir = self
                 .user_runtime_config_path
                 .lock()
@@ -1742,6 +1693,11 @@ impl ManagedCoreBackend {
                 self.client.endpoint(),
             )
             .await;
+        }
+        if had_ipc {
+            return Err(CoreError::Transport(
+                "Concord native IPC channel is disconnected; restart the core to restore native session".into(),
+            ));
         }
         // Non-IPC (HTTP `concord run`): send the YAML text directly as `payload` — no disk path
         // sharing needed, works identically for user and SYSTEM-elevated cores.

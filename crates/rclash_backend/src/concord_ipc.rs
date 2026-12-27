@@ -580,12 +580,11 @@ pub async fn apply_yaml_text_via_ipc(
     let mut tailscale_inbound = serde_json::json!({"tcp": [], "udp": []});
 
     if let Some(map) = value.as_object_mut() {
-        if let Some(ec) = map.remove("external-controller").and_then(|v| v.as_str().map(str::to_owned)) {
-            host_obj.insert("externalController".into(), json!(ec));
-        }
-        if let Some(sec) = map.remove("secret").and_then(|v| v.as_str().map(str::to_owned)) {
-            host_obj.insert("secret".into(), json!(sec));
-        }
+        // CRITICAL: host.externalController and host.secret belong exclusively to the App's live
+        // `endpoint` connection. Never adopt a stale port/secret from YAML (doing so moves the
+        // controller away from the App's port and causes os error 10061 on the next request).
+        map.remove("external-controller");
+        map.remove("secret");
         // A core that a host drives takes tailnet peer ports from `tailscaleInbound` only.
         if let Some(inb) = map
             .get_mut("mesh")
@@ -601,18 +600,15 @@ pub async fn apply_yaml_text_via_ipc(
     }
 
     if let rclash_core::models::EndpointTransport::Http { base_url, .. } = &endpoint.transport {
-        if !host_obj.contains_key("externalController") {
-            host_obj.insert(
-                "externalController".into(),
-                json!(base_url.trim_start_matches("http://")),
-            );
-        }
+        host_obj.insert(
+            "externalController".into(),
+            json!(base_url.trim_start_matches("http://")),
+        );
     }
-    if !host_obj.contains_key("secret") {
-        if let Some(sec) = &endpoint.secret {
-            host_obj.insert("secret".into(), json!(sec));
-        }
-    }
+    host_obj.insert(
+        "secret".into(),
+        json!(endpoint.secret.clone().unwrap_or_default()),
+    );
 
     let clean_yaml = serde_yaml_ng::to_string(&value)
         .map_err(|e| rclash_core::CoreError::Serialization(e.to_string()))?;

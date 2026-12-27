@@ -181,7 +181,11 @@ mod desktop {
                 false
             } else {
                 if !status.supports_engine(prefs.core_engine) {
-                    return Err(CoreError::Privilege(status.guidance));
+                    return Err(CoreError::Privilege(format!(
+                        "OUTDATED_SERVICE: service protocol {:?} < required {}",
+                        status.protocol_version,
+                        rclash_core::config::CONCORD_TUN_SERVICE_PROTOCOL
+                    )));
                 }
                 true
             }
@@ -254,11 +258,9 @@ mod desktop {
         runtime_yaml: &str,
     ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
         if engine == CoreEngine::Concord {
-            if let Ok(managed) =
-                start_elevated_concord_ipc(paths, binary_path, runtime_yaml).await
-            {
-                return Ok(managed);
-            }
+            // Mechanism rule: Concord runs ONLY in native embedded IPC mode via the service.
+            // Never fall back to `concord run` HTTP mode — any failure here is surfaced directly.
+            return start_elevated_concord_ipc(paths, binary_path, runtime_yaml).await;
         }
         let mut ipc = ServiceIpcClient::connect_default().await?;
         let expected_sha = Some(sha256_file(binary_path)?);
@@ -352,48 +354,6 @@ mod desktop {
             .filter(|p| p.is_file())
     }
 
-    async fn finish_elevated_http(
-        ep: rclash_core::models::CoreEndpoint,
-        mut ipc: rclash_backend::tun_service::ServiceIpcClient,
-        paths: &AppPaths,
-        binary_path: &Path,
-        started: rclash_backend::tun_service::ServiceStartedSession,
-    ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
-        let addr = started.controller_addr.clone().unwrap_or_else(|| match &ep.transport {
-            EndpointTransport::Http { base_url, .. } => base_url.trim_start_matches("http://").to_owned(),
-            _ => "127.0.0.1:9090".into(),
-        });
-        let mut ep2 = ep.clone();
-        ep2.transport = EndpointTransport::Http { base_url: format!("http://{addr}"), tls_mode: TlsMode::SystemRoots };
-        if started.controller_secret.is_some() { ep2.secret = started.controller_secret.clone(); }
-        let client = Arc::new(MihomoClient::new(ep2)?);
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if client.get_version().await.is_ok() { break; }
-            if let Ok(st) = ipc.status_detail().await {
-                if !st.running {
-                    let err = st.last_exit_error.unwrap_or_else(|| "core exited before controller ready".into());
-                    return Err(CoreError::Transport(err));
-                }
-            }
-            if std::time::Instant::now() >= deadline {
-                let _ = ipc.stop_core().await;
-                return Err(CoreError::Transport("timed out waiting for elevated Concord controller readiness".into()));
-            }
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-        Ok(Arc::new(
-            ManagedCoreBackend::from_service_elevated(
-                client,
-                ipc,
-                binary_path.to_path_buf(),
-                started.pid,
-                started.isolated_runtime_dir,
-            )
-            .with_concord_ipc(None, Some(paths.runtime_config_file())),
-        ))
-    }
-
     async fn start_elevated_concord_ipc(
         paths: &AppPaths,
         binary_path: &Path,
@@ -440,9 +400,11 @@ mod desktop {
         };
         let stream = match rclash_backend::concord_ipc::accept_and_handshake(&listener, &token).await {
             Ok(s) => s,
-            Err(_) => {
-                let ep = make_ep(&ctrl_addr);
-                return finish_elevated_http(ep, svc, paths, binary_path, started).await;
+            Err(e) => {
+                let _ = svc.stop_core().await;
+                return Err(CoreError::Transport(format!(
+                    "elevated Concord did not establish native IPC session: {e}"
+                )));
             }
         };
         let ipc = rclash_backend::concord_ipc::ConcordIpcClient::connect(stream);

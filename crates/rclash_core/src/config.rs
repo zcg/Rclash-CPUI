@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
-pub const CONCORD_TUN_SERVICE_PROTOCOL: u32 = 2;
+pub const CONCORD_TUN_SERVICE_PROTOCOL: u32 = 3;
 pub const CUSTOM_PALETTE_ID: &str = "custom";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
