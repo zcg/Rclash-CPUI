@@ -164,6 +164,7 @@ struct ActiveSession {
     controller_secret: String,
     sysproxy_backup_json: Option<String>,
     stderr_tail: StderrTail,
+    concord_ipc_mode: bool,
     stderr_drain_task: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -482,6 +483,8 @@ impl ServiceDaemon {
                 geodb_sources,
                 sysproxy_backup_json,
                 controller_addr,
+                concord_ipc,
+                concord_tsnet_lib,
             } => {
                 let mut guard = self.active.lock().await;
                 if let Some(existing) = guard.as_mut() {
@@ -584,7 +587,15 @@ impl ServiceDaemon {
                     }
                 }
 
-                let mut child = match spawn_verified_core(&verified, &isolated_dir, &config_file) {
+                let concord_ipc_active =
+                    verified.engine() == CoreEngine::Concord && concord_ipc.is_some();
+                let mut child = match spawn_verified_core(
+                    &verified,
+                    &isolated_dir,
+                    &config_file,
+                    concord_ipc.as_ref(),
+                    concord_tsnet_lib.as_deref(),
+                ) {
                     Ok(c) => c,
                     Err(e) => {
                         return ServiceResponse::Error {
@@ -616,6 +627,25 @@ impl ServiceDaemon {
                     })
                 });
 
+                if concord_ipc_active {
+                    if let (Some(mut stdin), Some(info)) =
+                        (child.stdin.take(), concord_ipc.as_ref())
+                    {
+                        use tokio::io::AsyncWriteExt;
+                        let _ = stdin
+                            .write_all(
+                                format!(
+                                    "{}
+",
+                                    info.token
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = stdin.shutdown().await;
+                        drop(stdin);
+                    }
+                }
                 let pid = child.id().unwrap_or(0);
                 let sid = self
                     .next_session_id
@@ -634,6 +664,7 @@ impl ServiceDaemon {
                     sysproxy_backup_json,
                     stderr_tail,
                     stderr_drain_task,
+                    concord_ipc_mode: concord_ipc_active,
                 });
 
                 ServiceResponse::Started {
@@ -678,6 +709,10 @@ impl ServiceDaemon {
                             code: "IO_ERROR".into(),
                             message: e.to_string(),
                         };
+                    }
+                    if sess.concord_ipc_mode {
+                        // The host applies via Concord IPC `config.apply` itself; skip HTTP PUT.
+                        return ServiceResponse::Reloaded;
                     }
                     (
                         sess.controller_addr.clone(),

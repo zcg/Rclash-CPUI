@@ -102,6 +102,7 @@ mod desktop {
             routing_mode: Some(prefs.routing_mode),
             tun_enable: Some(prefs.tun_enabled),
             interface_name,
+            tailscale: Some(prefs.tailscale.clone()),
             ..Default::default()
         };
         if prefs.tun_enabled {
@@ -264,6 +265,13 @@ mod desktop {
         binary_path: &Path,
         runtime_yaml: &str,
     ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
+        if engine == CoreEngine::Concord {
+            if let Ok(managed) =
+                start_elevated_concord_ipc(paths, binary_path, runtime_yaml).await
+            {
+                return Ok(managed);
+            }
+        }
         let mut ipc = ServiceIpcClient::connect_default().await?;
         let expected_sha = Some(sha256_file(binary_path)?);
         let geodb_sources: Vec<(String, std::path::PathBuf)> = GeoDbManager::new(paths.clone())
@@ -287,6 +295,8 @@ mod desktop {
                 geodb_sources,
                 None,
                 None,
+                None,
+                concord_tsnet_lib_next_to(binary_path),
             )
             .await?;
         let ctrl_addr = started.controller_addr.ok_or_else(|| {
@@ -337,6 +347,124 @@ mod desktop {
             started.pid,
             started.isolated_runtime_dir,
         )))
+    }
+
+    fn concord_tsnet_lib_next_to(binary: &Path) -> Option<std::path::PathBuf> {
+        let p = binary.parent()?.join("concord_tsnet.dll");
+        if p.is_file() {
+            return Some(p);
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("sidecar").join("concord_tsnet.dll")))
+            .filter(|p| p.is_file())
+    }
+
+    async fn finish_elevated_http(
+        ep: rclash_core::models::CoreEndpoint,
+        mut ipc: rclash_backend::tun_service::ServiceIpcClient,
+        binary_path: &Path,
+        started: rclash_backend::tun_service::ServiceStartedSession,
+    ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
+        let addr = started.controller_addr.clone().unwrap_or_else(|| match &ep.transport {
+            EndpointTransport::Http { base_url, .. } => base_url.trim_start_matches("http://").to_owned(),
+            _ => "127.0.0.1:9090".into(),
+        });
+        let mut ep2 = ep.clone();
+        ep2.transport = EndpointTransport::Http { base_url: format!("http://{addr}"), tls_mode: TlsMode::SystemRoots };
+        if started.controller_secret.is_some() { ep2.secret = started.controller_secret.clone(); }
+        let client = Arc::new(MihomoClient::new(ep2)?);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if client.get_version().await.is_ok() { break; }
+            if let Ok(st) = ipc.status_detail().await {
+                if !st.running {
+                    let err = st.last_exit_error.unwrap_or_else(|| "core exited before controller ready".into());
+                    return Err(CoreError::Transport(err));
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = ipc.stop_core().await;
+                return Err(CoreError::Transport("timed out waiting for elevated Concord controller readiness".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        Ok(Arc::new(ManagedCoreBackend::from_service_elevated(client, ipc, binary_path.to_path_buf(), started.pid, started.isolated_runtime_dir)))
+    }
+
+    async fn start_elevated_concord_ipc(
+        paths: &AppPaths,
+        binary_path: &Path,
+        runtime_yaml: &str,
+    ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| CoreError::Transport(e.to_string()))?;
+        let port = listener.local_addr().map_err(|e| CoreError::Transport(e.to_string()))?.port();
+        let token = rclash_backend::concord_ipc::generate_token();
+        let mut svc = rclash_backend::tun_service::ServiceIpcClient::connect_default().await?;
+        let geodb_sources: Vec<(String, std::path::PathBuf)> = GeoDbManager::new(paths.clone())
+            .statuses().into_iter().filter(|s| s.exists).map(|s| {
+                let name = if s.name == "geosite.dat" { "GeoSite.dat".into() } else { s.name };
+                (name, s.path)
+            }).collect();
+        let ts_lib = concord_tsnet_lib_next_to(binary_path);
+        let started = svc.start_core(
+            binary_path.to_path_buf(),
+            Some(sha256_file(binary_path)?),
+            runtime_yaml.to_owned(),
+            geodb_sources,
+            None,
+            None,
+            Some(rclash_core::service_ipc::ConcordIpcLaunch { listen_port: port, token: token.clone() }),
+            ts_lib,
+        ).await?;
+        let ctrl_addr = started.controller_addr.clone().ok_or_else(|| {
+            CoreError::Privilege("rclash_service did not return controller_addr".into())
+        })?;
+        let ctrl_secret = started.controller_secret.clone().unwrap_or_default();
+        let make_ep = |addr: &str| rclash_core::models::CoreEndpoint {
+            id: "managed-service".into(),
+            name: "Rclash Managed Core (TUN)".into(),
+            transport: EndpointTransport::Http {
+                base_url: format!("http://{addr}"),
+                tls_mode: TlsMode::SystemRoots,
+            },
+            secret: Some(ctrl_secret.clone()),
+            is_auto_discovered: false,
+            is_verge_managed: false,
+            allow_runtime_config_patch: Some(true),
+        };
+        let stream = match rclash_backend::concord_ipc::accept_and_handshake(&listener, &token).await {
+            Ok(s) => s,
+            Err(_) => {
+                let ep = make_ep(&ctrl_addr);
+                return finish_elevated_http(ep, svc, binary_path, started).await;
+            }
+        };
+        let ipc = rclash_backend::concord_ipc::ConcordIpcClient::connect(stream);
+        let home = started.isolated_runtime_dir.to_string_lossy().to_string();
+        ipc.call("core.init", serde_json::json!({"home": home}))
+            .await.map_err(CoreError::Transport)?;
+        let apply_file = started.isolated_runtime_dir.join("applied_profile.yaml");
+        rclash_backend::concord_ipc::apply_yaml_with_ctrl(&ipc, &apply_file, runtime_yaml, &ctrl_addr, &ctrl_secret)
+            .await.map_err(|e| e)?;
+        ipc.call("engine.start", serde_json::json!({}))
+            .await.map_err(CoreError::Transport)?;
+        let client = Arc::new(MihomoClient::new(make_ep(&ctrl_addr))?);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if client.get_version().await.is_ok() { break; }
+            if std::time::Instant::now() >= deadline {
+                let _ = svc.stop_core().await;
+                return Err(CoreError::Transport("timed out waiting for elevated Concord controller readiness".into()));
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let managed = ManagedCoreBackend::from_service_elevated(
+            client, svc, binary_path.to_path_buf(), started.pid, started.isolated_runtime_dir,
+        ).with_concord_ipc(Some(ipc), Some(paths.runtime_config_file()));
+        Ok(Arc::new(managed))
     }
 
     pub async fn stop(managed: &Arc<ManagedCoreBackend>) {

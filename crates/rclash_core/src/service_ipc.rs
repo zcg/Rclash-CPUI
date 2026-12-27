@@ -23,11 +23,25 @@ pub enum ServiceRequest {
         sysproxy_backup_json: Option<String>,
         #[serde(default)]
         controller_addr: Option<String>,
+        /// Optional Concord embedded-host IPC parameters. Older services ignore this field
+        /// and launch the core with `concord run` (HTTP mode) as before.
+        #[serde(default)]
+        concord_ipc: Option<ConcordIpcLaunch>,
+        #[serde(default)]
+        concord_tsnet_lib: Option<PathBuf>,
     },
     ReloadConfig {
         config_yaml: String,
     },
     StopCore,
+}
+
+/// Parameters telling `rclash_service` to launch Concord in embedded-host mode: the core dials
+/// 127.0.0.1:`listen_port` and authenticates with the 32-hex-digit session `token` via stdin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConcordIpcLaunch {
+    pub listen_port: u16,
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

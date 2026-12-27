@@ -151,6 +151,8 @@ impl ServiceIpcClient {
         geodb_sources: Vec<(String, PathBuf)>,
         sysproxy_backup_json: Option<String>,
         controller_addr: Option<String>,
+        concord_ipc: Option<rclash_core::service_ipc::ConcordIpcLaunch>,
+        concord_tsnet_lib: Option<PathBuf>,
     ) -> Result<ServiceStartedSession, CoreError> {
         let req = ServiceRequest::StartCore {
             binary_path,
@@ -159,6 +161,8 @@ impl ServiceIpcClient {
             geodb_sources,
             sysproxy_backup_json,
             controller_addr,
+            concord_ipc,
+            concord_tsnet_lib,
         };
         match self.send_request(&req).await? {
             ServiceResponse::Started {

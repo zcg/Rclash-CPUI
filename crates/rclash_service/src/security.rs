@@ -230,6 +230,8 @@ pub fn spawn_verified_core(
     verified: &VerifiedBinary,
     isolated_runtime_dir: &Path,
     config_file: &Path,
+    concord_ipc: Option<&rclash_core::service_ipc::ConcordIpcLaunch>,
+    concord_tsnet_lib: Option<&Path>,
 ) -> Result<tokio::process::Child, CoreError> {
     #[cfg(target_os = "linux")]
     let (exec_target, clear_cloexec_fd) = {
@@ -272,18 +274,32 @@ pub fn spawn_verified_core(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    cmd.args(
-        verified
-            .engine()
-            .run_args(isolated_runtime_dir, config_file),
-    )
-    .env("CLASH_RS_COMPATIBILITY_MODE", "1")
-    .stdin(std::process::Stdio::null())
+    let use_concord_ipc = verified.engine() == CoreEngine::Concord && concord_ipc.is_some();
+    if use_concord_ipc {
+        cmd.arg(concord_ipc.unwrap().listen_port.to_string());
+    } else {
+        cmd.args(
+            verified
+                .engine()
+                .run_args(isolated_runtime_dir, config_file),
+        );
+    }
+    cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1");
+    if let Some(lib) = concord_tsnet_lib {
+        cmd.env("CONCORD_TSNET_LIB", lib);
+    }
+    cmd.stdin(if use_concord_ipc {
+        std::process::Stdio::piped()
+    } else {
+        std::process::Stdio::null()
+    })
     .stdout(std::process::Stdio::null())
     .stderr(std::process::Stdio::piped())
-    .kill_on_drop(true)
-    .spawn()
-    .map_err(|e| CoreError::Privilege(format!("failed to spawn verified core: {e}")))
+    .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .map_err(|e| CoreError::Privilege(format!("failed to spawn verified core: {e}")))?;
+    Ok(child)
 }
 
 /// Prepares a root/SYSTEM-owned isolated per-user `-d` runtime directory and copies
