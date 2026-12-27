@@ -218,6 +218,8 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 
 ## Rclash-CPUI v0.2.8-beta.9（Android 修复版：VPN 启动、配置校验与 RPC 能力）
 
+> 本版为正式 Release（非 Pre-release），已设为 Latest，可直接在 Releases 页面看到。
+
 仅发布在个人 fork (`zcg/Rclash-CPUI`)。本版修复 beta.8 在 Android 上暴露的启动失败与校验报错，并补齐 Android 端的内核能力与若干解析缺陷。
 
 ### 关键修复
