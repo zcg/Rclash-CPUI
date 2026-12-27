@@ -90,8 +90,8 @@ pub use sysproxy::{
     collect_proxy_env_conflicts, detect_proxy_env_conflicts, format_proxy_env_conflict_summary,
     shell_proxy_export_snippet, CrashSafeSystemProxy, DirtyLockRecord, LinuxDesktopProxyKind,
     NicProxySnapshot, OsSystemProxyDriver, ProxyEnvConflict, ProxyEnvSource, RecoveryOutcome,
-    SystemProxyBackup, SystemProxyDriver,
-, ProxyOwnership };
+    SystemProxyBackup, SystemProxyDriver, ProxyOwnership,
+};
 pub use transport::MihomoTransport;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use tun_service::{

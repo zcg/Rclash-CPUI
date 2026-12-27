@@ -14,35 +14,29 @@ pub struct DiagCheck {
     pub detail: String,
 }
 
-/// Strips credentials, URLs, IPs, home-directory usernames and secret-like tokens
-/// from arbitrary text so it is safe to paste into an issue or chat.
 pub fn redact_sensitive(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let win_users = r"C:\Users\";
+    let mut out_tokens: Vec<String> = Vec::new();
     for token in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
         if token.starts_with("http://") || token.starts_with("https://") || token.starts_with("socks") {
-            out.push_str("<url>");
-        } else if token.contains(":\Users\\") || token.contains(":/Users/") {
-            if let Some(pos) = token.find(":\Users\\") {
-                let rest = &token[pos + 8..];
-                let after = rest.split('\').skip(1).collect::<Vec<_>>().join("\\");
-                out.push_str(&format!("{}{}", &token[..pos + 8], after));
-            } else if let Some(pos) = token.find(":/Users/") {
-                out.push_str("<user-path>");
-            } else {
-                out.push_str("<path>");
-            }
+            out_tokens.push("<url>".to_string());
+        } else if let Some(pos) = token.find(win_users) {
+            let rest = &token[pos + win_users.len()..];
+            let after: Vec<&str> = rest.split('\\').skip(1).collect();
+            let mut s = token[..pos + win_users.len()].to_string();
+            s.push_str(&after.join(r"\"));
+            out_tokens.push(s);
+        } else if token.contains(":/Users/") {
+            out_tokens.push("<user-path>".to_string());
         } else if looks_like_ip(token) {
-            out.push_str("<ip>");
+            out_tokens.push("<ip>".to_string());
         } else if token.len() >= 24 && token.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            out.push_str("<token>");
+            out_tokens.push("<token>".to_string());
         } else {
-            out.push_str(token);
+            out_tokens.push(token.to_string());
         }
     }
-    out
+    out_tokens.join(" ")
 }
 
 fn looks_like_ip(token: &str) -> bool {
@@ -92,7 +86,7 @@ mod tests {
 
     #[test]
     fn redacts_urls_ips_tokens_and_user_paths() {
-        let raw = "dial tcp 203.0.113.9:443 failed at C:\Users\alice\cfg.yaml https://sub.example.com/a?token=abcdef0123456789abcdef0123456789";
+        let raw = r"dial tcp 203.0.113.9:443 failed at C:\Users\alice\cfg.yaml https://sub.example.com/a?token=abcdef0123456789abcdef0123456789";
         let r = redact_sensitive(raw);
         assert!(!r.contains("203.0.113.9"), "{r}");
         assert!(!r.contains("alice"), "{r}");
