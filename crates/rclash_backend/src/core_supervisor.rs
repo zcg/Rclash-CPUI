@@ -1161,6 +1161,7 @@ pub struct CoreSupervisor {
     exit_rx: watch::Receiver<Option<String>>,
     stop_tx: Option<oneshot::Sender<()>>,
     done_rx: Option<oneshot::Receiver<()>>,
+    pub(crate) concord_ipc: Option<Arc<crate::concord_ipc::ConcordIpcClient>>,
 }
 
 impl CoreSupervisor {
@@ -1184,24 +1185,50 @@ impl CoreSupervisor {
 
         let client = Arc::new(MihomoClient::new(config.controller_endpoint.clone())?);
 
+        // Concord embedded-host IPC mode exposes native `mesh.*` RPC and `config.apply`.
+        let concord_ipc_requested = config.engine == CoreEngine::Concord;
+        let mut ipc_listener = None;
+        let mut ipc_token = None;
+        if concord_ipc_requested {
+            if let Ok(l) = tokio::net::TcpListener::bind("127.0.0.1:0").await {
+                ipc_listener = Some(l);
+                ipc_token = Some(crate::concord_ipc::generate_token());
+            }
+        }
+        let use_ipc = ipc_listener.is_some();
         let mut cmd = Command::new(&config.binary_path);
         crate::hide_console_window(&mut cmd);
-        cmd.args(
-            config
-                .engine
-                .run_args(&config.paths.runtime_dir(), &config.runtime_config_path),
-        )
-        .env("CLASH_RS_COMPATIBILITY_MODE", "1")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        if let (Some(l), Some(_)) = (&ipc_listener, &ipc_token) {
+            let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
+            cmd.arg(port.to_string());
+        } else {
+            cmd.args(
+                config
+                    .engine
+                    .run_args(&config.paths.runtime_dir(), &config.runtime_config_path),
+            );
+        }
+        cmd.env("CLASH_RS_COMPATIBILITY_MODE", "1")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .stdin(if use_ipc {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if let Some(dir) = config.binary_path.parent() {
+            let lib = dir.join("concord_tsnet.dll");
+            if lib.is_file() {
+                cmd.env("CONCORD_TSNET_LIB", &lib);
+            }
+        }
 
         let mut child = cmd.spawn().map_err(|e| {
             CoreError::Transport(format!(
@@ -1213,7 +1240,7 @@ impl CoreSupervisor {
         let stderr_tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
             STDERR_TAIL_LIMIT,
         )));
-        let stderr_drain_task = child.stderr.take().map(|mut stderr| {
+        let mut stderr_drain_task = child.stderr.take().map(|mut stderr| {
             let tail = stderr_tail.clone();
             tokio::spawn(async move {
                 let mut chunk = [0u8; 1024];
@@ -1225,6 +1252,126 @@ impl CoreSupervisor {
                 }
             })
         });
+
+        let mut concord_ipc_client: Option<Arc<crate::concord_ipc::ConcordIpcClient>> = None;
+        if use_ipc {
+            if let (Some(listener), Some(token)) = (ipc_listener.take(), ipc_token.take()) {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use tokio::io::AsyncWriteExt as _;
+                    let _ = stdin
+                        .write_all(
+                            format!(
+                                "{token}
+"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
+                }
+                if let Ok(stream) =
+                    crate::concord_ipc::accept_and_handshake(&listener, &token).await
+                {
+                    let ipc = crate::concord_ipc::ConcordIpcClient::connect(stream);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let home = config.paths.runtime_dir().to_string_lossy().to_string();
+                    let ok_init = ipc
+                        .call("core.init", serde_json::json!({"home": home}))
+                        .await
+                        .is_ok();
+                    let ok_apply = ok_init
+                        && crate::concord_ipc::apply_yaml_via_ipc(
+                            &ipc,
+                            &config.runtime_config_path,
+                            client.endpoint(),
+                        )
+                        .await
+                        .is_ok();
+                    if ok_apply
+                        && ipc
+                            .call("engine.start", serde_json::json!({}))
+                            .await
+                            .is_ok()
+                    {
+                        concord_ipc_client = Some(ipc);
+                    }
+                }
+            }
+        }
+        if concord_ipc_client.is_none() {
+            // Embedded mode unavailable: fall back to `concord run` cleanly (write endpoint into config).
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if let Some(t) = stderr_drain_task.take() {
+                t.abort();
+            }
+            let body = std::fs::read_to_string(&config.runtime_config_path).ok();
+            if let Some(raw) = body {
+                if let Ok(mut v) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&raw) {
+                    if let Some(m) = v.as_mapping_mut() {
+                        if let rclash_core::models::EndpointTransport::Http { base_url, .. } =
+                            &client.endpoint().transport
+                        {
+                            m.insert(
+                                serde_yaml_ng::Value::String("external-controller".into()),
+                                serde_yaml_ng::Value::String(
+                                    base_url.trim_start_matches("http://").into(),
+                                ),
+                            );
+                        }
+                        if let Some(sec) = &client.endpoint().secret {
+                            m.insert(
+                                serde_yaml_ng::Value::String("secret".into()),
+                                serde_yaml_ng::Value::String(sec.clone()),
+                            );
+                        }
+                    }
+                    if let Ok(y) = serde_yaml_ng::to_string(&v) {
+                        let _ = std::fs::write(&config.runtime_config_path, y);
+                    }
+                }
+            }
+            let mut cmd2 = Command::new(&config.binary_path);
+            crate::hide_console_window(&mut cmd2);
+            cmd2.args(
+                config
+                    .engine
+                    .run_args(&config.paths.runtime_dir(), &config.runtime_config_path),
+            )
+            .env("CLASH_RS_COMPATIBILITY_MODE", "1")
+            .env_remove("HTTP_PROXY")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("ALL_PROXY")
+            .env_remove("http_proxy")
+            .env_remove("https_proxy")
+            .env_remove("all_proxy")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+            if let Some(dir) = config.binary_path.parent() {
+                let lib = dir.join("concord_tsnet.dll");
+                if lib.is_file() {
+                    cmd2.env("CONCORD_TSNET_LIB", &lib);
+                }
+            }
+            child = cmd2.spawn().map_err(|e| {
+                CoreError::Transport(format!("failed to spawn {engine_name} fallback: {e}"))
+            })?;
+            stderr_drain_task = child.stderr.take().map(|mut stderr| {
+                let tail = stderr_tail.clone();
+                tokio::spawn(async move {
+                    let mut chunk = [0u8; 1024];
+                    while let Ok(n) = stderr.read(&mut chunk).await {
+                        if n == 0 {
+                            break;
+                        }
+                        push_stderr_tail(&tail, &chunk[..n]);
+                    }
+                })
+            });
+        }
 
         let deadline = Instant::now() + startup_timeout;
         loop {
@@ -1305,6 +1452,7 @@ impl CoreSupervisor {
             exit_rx,
             stop_tx: Some(stop_tx),
             done_rx: Some(done_rx),
+            concord_ipc: concord_ipc_client,
         })
     }
 
@@ -1325,6 +1473,14 @@ impl CoreSupervisor {
     }
 
     pub async fn reload_config(&self, config_path: &Path) -> Result<(), CoreError> {
+        if let Some(ipc) = &self.concord_ipc {
+            return crate::concord_ipc::apply_yaml_via_ipc(
+                ipc,
+                config_path,
+                self.client.endpoint(),
+            )
+            .await;
+        }
         let body = serde_json::json!({
             "path": config_path.display().to_string(),
         });
@@ -1379,11 +1535,17 @@ pub struct ManagedCoreBackend {
     capabilities: BackendCapabilities,
     runtime: Arc<Mutex<Option<ManagedRuntimeHandle>>>,
     elevated: bool,
+    pub(crate) concord_ipc:
+        Arc<std::sync::Mutex<Option<Arc<crate::concord_ipc::ConcordIpcClient>>>>,
+    pub(crate) runtime_config_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    pub(crate) core_home_dir: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
 
 impl ManagedCoreBackend {
     pub fn from_supervisor(supervisor: CoreSupervisor) -> Self {
         let client = supervisor.client().clone();
+        let cfg_path = Some(supervisor.config().runtime_config_path.clone());
+        let ipc = supervisor.concord_ipc.clone();
         Self {
             client,
             capabilities: BackendCapabilities::managed(),
@@ -1391,7 +1553,41 @@ impl ManagedCoreBackend {
                 supervisor,
             )))),
             elevated: false,
+            concord_ipc: Arc::new(std::sync::Mutex::new(ipc)),
+            runtime_config_path: Arc::new(std::sync::Mutex::new(cfg_path.clone())),
+            core_home_dir: Arc::new(std::sync::Mutex::new(
+                cfg_path.and_then(|p| p.parent().map(PathBuf::from)),
+            )),
         }
+    }
+
+    pub fn with_concord_ipc(
+        self,
+        ipc: Option<Arc<crate::concord_ipc::ConcordIpcClient>>,
+        runtime_config_path: Option<PathBuf>,
+    ) -> Self {
+        if let Ok(mut slot) = self.concord_ipc.lock() {
+            *slot = ipc;
+        }
+        if let Some(p) = runtime_config_path {
+            if let Ok(mut slot) = self.core_home_dir.lock() {
+                if slot.is_none() {
+                    *slot = p.parent().map(PathBuf::from);
+                }
+            }
+            if let Ok(mut slot) = self.runtime_config_path.lock() {
+                *slot = Some(p);
+            }
+        }
+        self
+    }
+
+    pub fn concord_ipc_client(&self) -> Option<Arc<crate::concord_ipc::ConcordIpcClient>> {
+        self.concord_ipc
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|c| !c.is_closed())
     }
 
     pub fn from_client_for_managed(
@@ -1405,6 +1601,9 @@ impl ManagedCoreBackend {
                 supervisor.map(ManagedRuntimeHandle::Unprivileged),
             )),
             elevated: false,
+            concord_ipc: Arc::new(std::sync::Mutex::new(None)),
+            runtime_config_path: Arc::new(std::sync::Mutex::new(None)),
+            core_home_dir: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1415,6 +1614,7 @@ impl ManagedCoreBackend {
         pid: u32,
         isolated_runtime_dir: PathBuf,
     ) -> Self {
+        let apply_file = isolated_runtime_dir.join("applied_profile.yaml");
         Self {
             client,
             capabilities: BackendCapabilities::managed(),
@@ -1422,9 +1622,12 @@ impl ManagedCoreBackend {
                 ipc,
                 binary_path,
                 pid,
-                isolated_runtime_dir,
+                isolated_runtime_dir: isolated_runtime_dir.clone(),
             }))),
             elevated: true,
+            concord_ipc: Arc::new(std::sync::Mutex::new(None)),
+            runtime_config_path: Arc::new(std::sync::Mutex::new(Some(apply_file))),
+            core_home_dir: Arc::new(std::sync::Mutex::new(Some(isolated_runtime_dir))),
         }
     }
 
@@ -1497,6 +1700,19 @@ impl ManagedCoreBackend {
     /// toggling system proxy. Writes back to the kernel's canonical runtime_config_path so
     /// the core keeps pointing at the same configuration file it was launched with.
     pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
+        if let Some(ipc) = self.concord_ipc_client() {
+            let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
+            let p = dir
+                .map(|d| d.join("applied_profile.yaml"))
+                .unwrap_or_else(|| std::env::temp_dir().join("applied_profile.yaml"));
+            return crate::concord_ipc::apply_yaml_text_via_ipc(
+                &ipc,
+                &p,
+                yaml,
+                self.client.endpoint(),
+            )
+            .await;
+        }
         let mut guard = self.runtime.lock().await;
         match guard.as_mut() {
             Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
@@ -1559,6 +1775,9 @@ impl ManagedCoreBackend {
     }
 
     pub async fn stop_managed(&self) -> Result<(), CoreError> {
+        if let Ok(mut slot) = self.concord_ipc.lock() {
+            *slot = None;
+        }
         let mut guard = self.runtime.lock().await;
         match guard.take() {
             Some(ManagedRuntimeHandle::Unprivileged(mut sup)) => sup.stop().await,
@@ -1568,4 +1787,179 @@ impl ManagedCoreBackend {
     }
 }
 
-crate::external_backend::forward_core_backend!(ManagedCoreBackend);
+crate::external_backend::forward_core_backend!(ManagedCoreBackend, ts_managed);
+
+impl ManagedCoreBackend {
+    fn ts_status_inner(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<rclash_core::config::TailscaleStatus, CoreError>>
+    {
+        Box::pin(async move {
+            if let Some(ipc) = self.concord_ipc_client() {
+                let v = ipc
+                    .call("mesh.status", serde_json::json!({"network": "tailscale"}))
+                    .await
+                    .map_err(CoreError::Transport)?;
+                return Ok(crate::concord_ipc::status_from_rpc(&v));
+            }
+            Err(CoreError::Unsupported(
+                "Tailscale status requires Concord in embedded IPC mode (currently HTTP-only / elevated non-IPC mode)".into(),
+            ))
+        })
+    }
+
+    fn ts_simple_action(
+        &self,
+        method: &'static str,
+    ) -> futures::future::BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let ipc = self.concord_ipc_client().ok_or_else(|| {
+                CoreError::Unsupported("Tailscale control requires Concord IPC mode".into())
+            })?;
+            ipc.call(method, serde_json::json!({"network": "tailscale"}))
+                .await
+                .map_err(CoreError::Transport)?;
+            Ok(())
+        })
+    }
+
+    fn ts_ping_inner(
+        &self,
+        addr: String,
+    ) -> futures::future::BoxFuture<'_, Result<(u64, String, String), CoreError>> {
+        Box::pin(async move {
+            let ipc = self.concord_ipc_client().ok_or_else(|| {
+                CoreError::Unsupported("Tailscale ping requires Concord IPC mode".into())
+            })?;
+            let v = ipc
+                .call(
+                    "mesh.ping",
+                    serde_json::json!({"network": "tailscale", "addr": addr, "timeoutMs": 5000}),
+                )
+                .await
+                .map_err(CoreError::Transport)?;
+            let us = v.get("latencyUs").and_then(|x| x.as_u64()).unwrap_or(0);
+            let path = match v.get("path").and_then(|x| x.as_str()).unwrap_or("direct") {
+                "relay" => "DERP",
+                "peer" => "Peer",
+                _ => "Direct",
+            }
+            .to_owned();
+            let via = v
+                .get("via")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
+            Ok((us / 1000, path, via))
+        })
+    }
+
+    fn ts_apply_prefs_inner(
+        &self,
+        prefs: rclash_core::config::TailscalePreferences,
+    ) -> futures::future::BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
+            let path = match dir {
+                Some(d) => d.join("applied_profile.yaml"),
+                None => self
+                    .runtime_config_path
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .ok_or_else(|| CoreError::Transport("runtime config path unknown".into()))?,
+            };
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|e| CoreError::Transport(format!("read runtime_config.yaml: {e}")))?;
+            let mut doc: serde_yaml_ng::Value =
+                serde_yaml_ng::from_str(&raw).map_err(|e| CoreError::Validation(e.to_string()))?;
+            inject_ts_yaml(&mut doc, &prefs);
+            let yaml = serde_yaml_ng::to_string(&doc)
+                .map_err(|e| CoreError::Serialization(e.to_string()))?;
+            if let Some(ipc) = self.concord_ipc_client() {
+                crate::concord_ipc::apply_yaml_text_via_ipc(
+                    &ipc,
+                    &path,
+                    &yaml,
+                    self.client.endpoint(),
+                )
+                .await?;
+            } else {
+                self.reload_runtime(&yaml).await?;
+            }
+            Ok(())
+        })
+    }
+}
+
+fn inject_ts_yaml(doc: &mut serde_yaml_ng::Value, ts: &rclash_core::config::TailscalePreferences) {
+    let Some(map) = doc.as_mapping_mut() else {
+        return;
+    };
+    if !ts.enable {
+        map.remove(serde_yaml_ng::Value::String("mesh".into()));
+        return;
+    }
+    let mut ts_map = serde_yaml_ng::Mapping::new();
+    let ins = |m: &mut serde_yaml_ng::Mapping, k: &str, v: serde_yaml_ng::Value| {
+        m.insert(serde_yaml_ng::Value::String(k.into()), v);
+    };
+    ins(&mut ts_map, "enable", serde_yaml_ng::Value::Bool(true));
+    for (k, v) in [
+        ("hostname", &ts.hostname),
+        ("auth-key", &ts.auth_key),
+        ("control-url", &ts.control_url),
+        ("exit-node", &ts.exit_node),
+        ("dialer-proxy", &ts.dialer_proxy),
+    ] {
+        if !v.trim().is_empty() {
+            ins(
+                &mut ts_map,
+                k,
+                serde_yaml_ng::Value::String(v.trim().into()),
+            );
+        }
+    }
+    ins(
+        &mut ts_map,
+        "ephemeral",
+        serde_yaml_ng::Value::Bool(ts.ephemeral),
+    );
+    ins(
+        &mut ts_map,
+        "accept-routes",
+        serde_yaml_ng::Value::Bool(ts.accept_routes),
+    );
+    ins(
+        &mut ts_map,
+        "exit-node-allow-lan-access",
+        serde_yaml_ng::Value::Bool(ts.exit_node_allow_lan_access),
+    );
+    let seq = |ports: &[u16]| {
+        serde_yaml_ng::Value::Sequence(
+            ports
+                .iter()
+                .map(|p| serde_yaml_ng::Value::Number(u64::from(*p).into()))
+                .collect(),
+        )
+    };
+    let mut inb = serde_yaml_ng::Mapping::new();
+    ins(&mut inb, "tcp", seq(&ts.inbound_tcp));
+    ins(&mut inb, "udp", seq(&ts.inbound_udp));
+    ins(&mut ts_map, "inbound", serde_yaml_ng::Value::Mapping(inb));
+    let mut mesh = serde_yaml_ng::Mapping::new();
+    ins(
+        &mut mesh,
+        "tailscale",
+        serde_yaml_ng::Value::Mapping(ts_map),
+    );
+    ins(map, "mesh", serde_yaml_ng::Value::Mapping(mesh));
+}
+
+impl ManagedCoreBackend {
+    pub(crate) fn ts_watch_stream(
+        &self,
+    ) -> futures::stream::BoxStream<'static, rclash_core::config::TailscaleStatus> {
+        crate::concord_ipc::spawn_tailscale_watch(self.concord_ipc_client())
+    }
+}

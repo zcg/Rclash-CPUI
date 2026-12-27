@@ -26,7 +26,7 @@ impl ExternalCoreBackend {
 
 /// Both backends forward every call to their `MihomoClient`; only capabilities differ.
 macro_rules! forward_core_backend {
-    ($backend:ty) => {
+    ($backend:ty $(, $tail_mod:ident)?) => {
         const _: () = {
             use futures::future::BoxFuture;
             use futures::stream::BoxStream;
@@ -194,6 +194,8 @@ macro_rules! forward_core_backend {
                 ) -> BoxStream<'static, Result<LogEntry, CoreError>> {
                     self.client.subscribe_logs(level)
                 }
+
+                ts_methods!{self $(, $tail_mod)?}
             }
         };
     };
