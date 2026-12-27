@@ -5,6 +5,7 @@ pub mod client;
 pub mod concord_ipc;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod core_supervisor;
+pub mod delay_cache;
 pub mod diagnose;
 pub mod diff;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]

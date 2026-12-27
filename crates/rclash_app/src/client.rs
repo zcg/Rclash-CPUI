@@ -422,6 +422,7 @@ pub struct Client {
     pub proxies_search: String,
     pub proxies_group: Option<String>,
     pub delays: HashMap<String, Option<u32>>,
+    delay_cache: rclash_backend::delay_cache::DelayCache,
     pub testing_groups: HashSet<String>,
     pub testing_nodes: HashSet<String>,
     pub group_gen: HashMap<String, u64>,
@@ -531,6 +532,7 @@ impl Client {
         let runtime_handle = runtime.handle().clone();
         let (tx, rx) = async_channel::unbounded();
         let secrets = Arc::new(FileSecrets::load(paths.data_dir.clone()));
+        let delay_cache = rclash_backend::delay_cache::DelayCache::load(&paths);
         let store = ProfileStore::new(paths.clone());
         let index = rclash_backend::profile_sync::open_library(&store)
             .or_else(|_| store.try_load_index())
@@ -594,6 +596,7 @@ impl Client {
             proxies_search: String::new(),
             proxies_group: None,
             delays: HashMap::new(),
+            delay_cache,
             testing_groups: HashSet::new(),
             testing_nodes: HashSet::new(),
             group_gen: HashMap::new(),
@@ -683,6 +686,21 @@ impl Client {
             silent_autostart,
             start_requested: false,
             active_streams: HashSet::new(),
+        }
+    }
+
+    pub fn seed_cached_delays(&mut self) {
+        let Some(pid) = self
+            .profile_index
+            .active_profile_id
+            .clone()
+            .or_else(|| self.profile_index.active_profile_or_first().map(|p| p.id.clone()))
+        else {
+            return;
+        };
+        let cached = self.delay_cache.get_profile(&pid);
+        for (name, d) in cached {
+            self.delays.entry(name).or_insert(Some(d));
         }
     }
 
@@ -1127,6 +1145,8 @@ impl Client {
         self.exit_ip = None;
         self.exit_ip_failed = false;
         self.service_probes = ServiceProbeEntry::defaults();
+        self.delays.clear();
+        self.seed_cached_delays();
         self.spawn_snapshot(generation, backend.clone());
         self.spawn_telemetry(generation, backend);
         self.watch_exit(generation);
@@ -1907,6 +1927,9 @@ impl Client {
                             for (name, delay) in &map {
                                 self.delays.insert(name.clone(), Some(*delay));
                             }
+                            if let Some(pid) = &self.profile_index.active_profile_id {
+                                self.delay_cache.record(pid, &map);
+                            }
                             for entry in &mut self.proxies.groups {
                                 if entry.name == group {
                                     entry.delay = map.values().copied().min();
@@ -1928,6 +1951,11 @@ impl Client {
                     match result {
                         Ok(delay) => {
                             self.delays.insert(name.clone(), Some(delay));
+                            if let Some(pid) = &self.profile_index.active_profile_id {
+                                let mut one = std::collections::BTreeMap::new();
+                                one.insert(name.clone(), delay);
+                                self.delay_cache.record(pid, &one);
+                            }
                             if let Some(node) = self.proxies.nodes.get_mut(&name) {
                                 node.delay = Some(delay);
                             }
@@ -2423,6 +2451,8 @@ impl Client {
             return;
         }
         self.selected_profile_id = Some(id.to_owned());
+        self.delays.clear();
+        self.seed_cached_delays();
         self.notice = Some("Profile activated".into());
         self.last_error = None;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
