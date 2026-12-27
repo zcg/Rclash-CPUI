@@ -25,6 +25,7 @@ pub mod streams;
 pub mod subscription;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod sysproxy;
+pub mod sysproxy_watch;
 pub mod transport;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod tun_service;

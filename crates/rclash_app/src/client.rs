@@ -243,6 +243,7 @@ pub enum Event {
         error: Option<String>,
         silent: bool,
     },
+    SysproxyRegistryChanged,
     WatchdogTick {
         generation: u64,
     },
@@ -479,6 +480,9 @@ pub struct Client {
     watchdog_cooldown_until: Option<Instant>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     sysproxy_repair_last: Option<Instant>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    sysproxy_watch: Option<rclash_backend::sysproxy_watch::SysproxyWatchHandle>,
+    sysproxy_dirty_now: bool,
     last_traffic_ts: u64,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub geodb_statuses: Vec<GeoDbFileStatus>,
@@ -642,6 +646,9 @@ impl Client {
             watchdog_cooldown_until: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             sysproxy_repair_last: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            sysproxy_watch: None,
+            sysproxy_dirty_now: false,
             last_traffic_ts: 0,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             geodb_statuses,
@@ -1613,6 +1620,9 @@ impl Client {
                         self.last_error = Some(message);
                         self.notice = None;
                     }
+                }
+                Event::SysproxyRegistryChanged => {
+                    self.sysproxy_dirty_now = true;
                 }
                 Event::WatchdogTick { generation } => {
                     if self.page == NavPage::Tailscale && self.prefs.tailscale.enable {
@@ -3554,6 +3564,14 @@ impl Client {
         if std::env::args().any(|a| a == "--ui-preview") {
             return;
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let tx_watch = self.tx.clone();
+            let waker_watch = self.waker.clone();
+            self.sysproxy_watch = rclash_backend::sysproxy_watch::spawn(move || {
+                emit(&tx_watch, &waker_watch, Event::SysproxyRegistryChanged);
+            });
+        }
         if let Some(task) = self.watchdog_task.take() {
             task.abort();
         }
@@ -3596,6 +3614,11 @@ impl Client {
         {
             self.check_iface_change(generation);
             self.repair_sysproxy_drift(now);
+            if self.sysproxy_dirty_now {
+                self.sysproxy_dirty_now = false;
+                self.sysproxy_repair_last = None;
+                self.repair_sysproxy_drift(now);
+            }
         }
     }
 
