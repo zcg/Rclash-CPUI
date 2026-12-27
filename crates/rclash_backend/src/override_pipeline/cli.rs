@@ -1,3 +1,25 @@
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize, Default)]
+struct ConcordCheckReport {
+    #[serde(default)]
+    warnings: Vec<ConcordWarning>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ConcordWarning {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    message: String,
+}
+
 use super::ConfigValidator;
 use futures::future::BoxFuture;
 use rclash_core::CoreError;
@@ -66,16 +88,66 @@ impl ConfigValidator for ConcordCliValidator {
                 .output()
                 .await
                 .map_err(|e| CoreError::Validation(format!("failed to run concord -t: {e}")))?;
-            if output.status.success() {
-                return Ok(());
-            }
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(CoreError::Validation(format!(
-                "concord -t failed: {}{}",
-                stdout.trim(),
-                stderr.trim()
-            )))
+            let report: Option<ConcordCheckReport> = serde_json::from_str(stdout.trim()).ok();
+            if !output.status.success() {
+                let detail = report
+                    .as_ref()
+                    .and_then(|r| r.error.as_deref())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        let s = format!("{}{}", stdout.trim(), stderr.trim());
+                        if s.trim().is_empty() { format!("exit status {}", output.status) } else { s.trim().to_string() }
+                    });
+                return Err(CoreError::Validation(format!("concord -t failed: {detail}")));
+            }
+            if let Some(report) = &report {
+                if let Some(err) = report.error.as_deref().filter(|e| !e.trim().is_empty()) {
+                    return Err(CoreError::Validation(format!("concord -t failed: {err}")));
+                }
+                let blocking: Vec<String> = report
+                    .warnings
+                    .iter()
+                    .filter(|w| w.level != "info")
+                    .map(|w| {
+                        let path = w.path.as_deref().filter(|p| !p.is_empty()).unwrap_or("/");
+                        format!("[{}] {} ({})", w.code.as_deref().unwrap_or("warning"), w.message, path)
+                    })
+                    .collect();
+                if !blocking.is_empty() {
+                    return Err(CoreError::Validation(format!(
+                        "配置预检发现 {} 项可能影响运行行为的告警，已拒绝下发并保留当前可用配置：
+{}",
+                        blocking.len(),
+                        blocking.into_iter().take(5).collect::<Vec<_>>().join("
+")
+                    )));
+                }
+            }
+            Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod concord_report_tests {
+    use super::*;
+
+    #[test]
+    fn parses_info_and_warning_levels() {
+        let info_only: ConcordCheckReport = serde_json::from_str(
+            r#"{"warnings":[{"level":"info","code":"proxy_option","path":"/proxies/0","message":"kept"}]}"#,
+        )
+        .unwrap();
+        assert!(info_only.error.is_none());
+        assert_eq!(info_only.warnings.len(), 1);
+        assert!(info_only.warnings.iter().all(|w| w.level == "info"));
+
+        let has_warn: ConcordCheckReport = serde_json::from_str(
+            r#"{"warnings":[{"level":"warning","code":"dropped","path":"/dns","message":"field dropped on windows"}]}"#,
+        )
+        .unwrap();
+        assert!(has_warn.warnings.iter().any(|w| w.level != "info"));
     }
 }

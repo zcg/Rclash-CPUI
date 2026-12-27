@@ -363,8 +363,11 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         if is_desktop() {
             let mut fail_closed = app.client.prefs.fail_closed;
             if ui
-                .switch(&mut fail_closed)
-                .label(t(zh, "Fail-closed on crash", "断网保护（防真实 IP 泄露）"))
+                .switch(
+                    &mut fail_closed,
+                    t(zh, "Fail-closed on crash", "断网保护（防真实 IP 泄露）"),
+                )
+                .changed()
             {
                 app.client.prefs.fail_closed = fail_closed;
                 app.client.save_prefs();
@@ -372,8 +375,11 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             ui.text(t(zh, "While auto-restarting after a core crash, keep system proxy pointing at the local port so traffic never bypasses the proxy directly. Dead proxy is still cleared after all retries fail or on manual stop.", "内核崩溃自动重启期间保持系统代理指向本地端口，避免重启瞬间流量绕过代理直连泄露真实 IP；全部重试失败或手动停止内核时仍会自动恢复。")).text_sm().muted();
             let mut port_fb = app.client.prefs.port_fallback;
             if ui
-                .switch(&mut port_fb)
-                .label(t(zh, "Auto-shift occupied port", "混合端口被占用时自动顺延"))
+                .switch(
+                    &mut port_fb,
+                    t(zh, "Auto-shift occupied port", "混合端口被占用时自动顺延"),
+                )
+                .changed()
             {
                 app.client.prefs.port_fallback = port_fb;
                 app.client.save_prefs();
