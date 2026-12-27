@@ -613,3 +613,61 @@ pub fn service_uninstall_command() -> Vec<String> {
         ]
     }
 }
+
+/// Helper readiness states, mirroring FlClash's `HelperReadiness` (helper_client.dart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceReadiness {
+    Ready,
+    NotReady,
+}
+
+/// FlClash-style readiness check (`_readyFromOk` + `_installedCopyIsCurrent`):
+/// 1. Service responds to `ping` over its IPC endpoint and speaks a compatible protocol;
+/// 2. The installed service binary matches the packaged `rclash_service.exe` byte-for-byte
+///    (so an outdated installed service is never trusted or allowed to reject new cores).
+pub async fn service_readiness() -> ServiceReadiness {
+    if let Ok(mut client) = ServiceIpcClient::connect_default().await {
+        match client.ping().await {
+            Ok((_, protocol_version)) => {
+                if protocol_version != rclash_core::config::CONCORD_TUN_SERVICE_PROTOCOL {
+                    return ServiceReadiness::NotReady;
+                }
+            }
+            Err(_) => return ServiceReadiness::NotReady,
+        }
+    } else {
+        return ServiceReadiness::NotReady;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let Some(packaged) = packaged_service_binary_path() else {
+            return ServiceReadiness::NotReady;
+        };
+        let installed = PathBuf::from(r"C:\ProgramData\Rclash\bin\rclash_service.exe");
+        if !installed_copy_is_current(&installed, &packaged) {
+            return ServiceReadiness::NotReady;
+        }
+    }
+    ServiceReadiness::Ready
+}
+
+/// Path to `rclash_service.exe` shipped beside the running desktop app executable.
+pub fn packaged_service_binary_path() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let p = dir.join(if cfg!(windows) {
+        "rclash_service.exe"
+    } else {
+        "rclash_service"
+    });
+    p.is_file().then_some(p)
+}
+
+#[cfg(target_os = "windows")]
+fn installed_copy_is_current(installed: &std::path::Path, packaged: &std::path::Path) -> bool {
+    match (std::fs::read(installed), std::fs::read(packaged)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}

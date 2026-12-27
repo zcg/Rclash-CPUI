@@ -144,6 +144,41 @@ mod desktop {
         prepare_outcome(paths, index, profile, prefs, &injection, binary.as_deref()).await
     }
 
+    /// FlClash `registerHelperService` mechanism (lib/core/desktop/privilege.dart):
+    /// Before starting an elevated core, verify the installed service binary is byte-for-byte
+    /// identical to the bundled one and speaks the current protocol. If not, elevate ONCE to
+    /// install/upgrade the service, then poll `service_readiness` until ready BEFORE spawning.
+    /// Never starts a core against an outdated service and never retries after a failure.
+    async fn ensure_service_ready_preflight() -> Result<(), CoreError> {
+        if rclash_backend::service_readiness().await == rclash_backend::ServiceReadiness::Ready {
+            return Ok(());
+        }
+        let service_bin = rclash_backend::packaged_service_binary_path().ok_or_else(|| {
+            CoreError::Privilege("rclash_service binary not found beside the application".into())
+        })?;
+        let args = vec![
+            service_bin.display().to_string(),
+            "--install-service".into(),
+        ];
+        tokio::task::spawn_blocking(move || crate::platform::run_elevated_command(&args))
+            .await
+            .map_err(|e| CoreError::Privilege(e.to_string()))?
+            .map_err(CoreError::Privilege)?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if rclash_backend::service_readiness().await
+                == rclash_backend::ServiceReadiness::Ready
+            {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(CoreError::Privilege(
+            "TUN 系统服务更新后未在限定时间内就绪，请重试".into(),
+        ))
+    }
+
     pub async fn start(
         paths: &AppPaths,
         index: &ProfileIndex,
@@ -194,6 +229,9 @@ mod desktop {
         };
         // Core binary always stays in the user's directory (AppData / install folder).
         // The service only elevates the process spawn; it never copies cores into ProgramData.
+        if use_elevated {
+            ensure_service_ready_preflight().await?;
+        }
         let launch_path = binary.path.clone();
         let injection = runtime_injection(prefs, &endpoint);
         let _ = GeoDbManager::new(paths.clone()).initialize_from_bundled(None);

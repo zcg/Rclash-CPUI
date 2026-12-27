@@ -187,14 +187,6 @@ pub enum Event {
         ok: bool,
         message: String,
     },
-    #[cfg(target_os = "windows")]
-    ServiceOutdatedDetected,
-    #[cfg(target_os = "windows")]
-    ServiceAutoUpgradeDone {
-        error: Option<String>,
-        running: bool,
-        resume_start: bool,
-    },
     TailscalePingDone {
         addr: String,
         text: String,
@@ -420,8 +412,6 @@ pub struct Client {
     pub tailscale_busy: bool,
     pending_tailscale_login: bool,
     auto_opened_ts_url: Option<String>,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    auto_service_upgrade_attempted: bool,
     pub starting_since: Option<Instant>,
     pub tailscale_pings: HashMap<String, String>,
     pub sub_name: String,
@@ -606,8 +596,6 @@ impl Client {
             tailscale_busy: false,
             pending_tailscale_login: false,
             auto_opened_ts_url: None,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            auto_service_upgrade_attempted: false,
             starting_since: None,
             tailscale_pings: HashMap::new(),
             log_control_tx: None,
@@ -1527,7 +1515,6 @@ impl Client {
                         self.last_error = None;
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if self.health == Health::Connected {
-                            self.auto_service_upgrade_attempted = false;
                             self.health = Health::Disconnected;
                             self.start_managed();
                         }
@@ -1540,28 +1527,6 @@ impl Client {
                 }
                 Event::TailscaleStatusFetchQuiet => {
                     self.spawn_tailscale_status_fetch();
-                }
-                #[cfg(target_os = "windows")]
-                Event::ServiceOutdatedDetected => {
-                    if !self.service_busy {
-                        self.try_auto_upgrade_service(self.prefs.managed_mode_enabled);
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                Event::ServiceAutoUpgradeDone {
-                    error,
-                    running,
-                    resume_start,
-                } => {
-                    self.service_busy = false;
-                    self.service_running = running;
-                    if let Some(err) = error {
-                        self.last_error = Some(format!("TUN 服务自动更新未完成: {err}"));
-                    } else if resume_start && running {
-                        self.notice = Some("TUN 服务已自动更新完成，正在启动内核…".into());
-                        self.health = Health::Disconnected;
-                        self.start_managed();
-                    }
                 }
                 Event::TailscalePingDone { addr, text } => {
                     self.tailscale_pings.insert(addr, text);
@@ -1691,22 +1656,17 @@ impl Client {
                             self.starting_since = None;
                             #[cfg(target_os = "windows")]
                             {
-                                let msg = self.last_error.clone().unwrap_or_default();
-                                if !self.auto_service_upgrade_attempted && Self::is_outdated_service_error(&msg) {
-                                    self.try_auto_upgrade_service(true);
-                                    continue;
-                                }
-                                if self.prefs.tun_enabled && Self::is_outdated_service_error(&msg) {
-                                    self.auto_service_upgrade_attempted = false;
-                                }
                                 self.cleanup_dead_sysproxy();
+                                if let Some(err) = &self.last_error {
+                                    if err.contains("Administrator authorization was cancelled") {
+                                        self.last_error = Some("TUN 启动需要管理员授权以更新系统服务，本次授权被取消。请在「设置 → 虚拟网卡」中重试或关闭虚拟网卡使用系统代理。".into());
+                                    }
+                                }
                             }
                         }
                         continue;
                     }
                     if let Some(backend) = backend {
-                        #[cfg(target_os = "windows")]
-                        { self.auto_service_upgrade_attempted = false; }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if let Some(managed) = managed {
                             self.managed = Some(managed);
@@ -3222,54 +3182,6 @@ impl Client {
     }
 
     #[cfg(target_os = "windows")]
-    fn is_outdated_service_error(msg: &str) -> bool {
-        msg.contains("OUTDATED_SERVICE")
-            || msg.contains("outside trusted service directories")
-            || msg.contains("SECURITY_REJECTED")
-    }
-
-    #[cfg(target_os = "windows")]
-    fn try_auto_upgrade_service(&mut self, resume_start: bool) {
-        if self.service_busy {
-            return;
-        }
-        self.service_busy = true;
-        self.auto_service_upgrade_attempted = true;
-        self.notice = Some("检测到 TUN 系统服务版本较旧，正在自动升级服务（需一次管理员授权）…".into());
-        self.last_error = None;
-        let service_bin = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("rclash_service.exe")))
-            .filter(|p| p.is_file());
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.runtime_handle.spawn(async move {
-            let error = if let Some(sbin) = service_bin {
-                let args = vec![sbin.display().to_string(), "--install-service".into()];
-                tokio::task::spawn_blocking(move || crate::platform::run_elevated_command(&args).err())
-                    .await
-                    .unwrap_or_else(|e| Some(e.to_string()))
-            } else {
-                Some("rclash_service.exe not found next to application".into())
-            };
-            let running = rclash_backend::DualTrackTunManager::default()
-                .detect_available_track()
-                .await
-                .service_reachable;
-            emit(
-                &tx,
-                &waker,
-                Event::ServiceAutoUpgradeDone {
-                    error,
-                    running,
-                    resume_start,
-                },
-            );
-        });
-    }
-
-    #[cfg(target_os = "windows")]
-    #[cfg(target_os = "windows")]
     fn cleanup_dead_sysproxy(&mut self) {
         let proxy = rclash_backend::CrashSafeSystemProxy::new(
             self.paths.clone(),
@@ -3286,24 +3198,13 @@ impl Client {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
-            let status = rclash_backend::DualTrackTunManager::default()
-                .detect_available_track()
-                .await;
-            let outdated = status.service_reachable
-                && status.protocol_version.is_some_and(|v| {
-                    v < rclash_core::config::CONCORD_TUN_SERVICE_PROTOCOL
-                });
+            let ready = rclash_backend::service_readiness().await
+                == rclash_backend::ServiceReadiness::Ready;
             emit(
                 &tx,
                 &waker,
-                Event::ServiceStatus {
-                    running: status.service_reachable && !outdated,
-                },
+                Event::ServiceStatus { running: ready },
             );
-            #[cfg(target_os = "windows")]
-            if outdated {
-                emit(&tx, &waker, Event::ServiceOutdatedDetected);
-            }
         });
     }
 
