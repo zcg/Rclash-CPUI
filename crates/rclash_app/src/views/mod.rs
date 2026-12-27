@@ -283,46 +283,50 @@ pub fn nav_icon(page: NavPage) -> IconName {
     }
 }
 
-fn emit_toasts(app: &mut RclashApp, ui: &mut Ui<'_>) {
-    ui.set_toast_position(cpui::ToastPosition::TopCenter);
-    if let Some(note) = app.client.notice.take() {
-        ui.toast(note).success().duration(std::time::Duration::from_secs(4));
-    }
-    // Persistent health errors stay visible as a banner; transient action errors become toasts.
-    let persistent_health = app.client.health == Health::Error && app.client.health_error.is_some();
-    if let Some(err) = app.client.last_error.take() {
-        if persistent_health && app.client.health_error.as_deref() == Some(err.as_str()) {
-            app.client.last_error = Some(err);
-        } else {
-            ui.toast(err)
-                .danger()
-                .duration(std::time::Duration::from_secs(5));
-        }
-    }
-}
-
 fn notices(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
-    if app.client.health != Health::Error {
+    let zh = app.is_zh();
+    let has_any = app.client.last_error.is_some()
+        || app.client.notice.is_some()
+        || (app.client.health == Health::Error && app.client.health_error.is_some());
+    if !has_any {
         return;
     }
-    let Some(err) = app.client.health_error.clone() else {
-        return;
-    };
-    let zh = app.is_zh();
     ui.column()
         .w_fill()
         .px(if narrow { 16 } else { 28 })
         .pt(12)
         .gap(8)
         .children(|ui| {
-            if ui
-                .alert(err)
-                .title(t(zh, "Core connection error", "内核连接异常"))
-                .danger()
-                .closable()
-                .closed()
-            {
-                app.client.health_error = None;
+            if let Some(err) = app.client.last_error.clone() {
+                if ui
+                    .alert(err)
+                    .title(t(zh, "Operation failed", "操作失败"))
+                    .danger()
+                    .closable()
+                    .closed()
+                {
+                    app.client.last_error = None;
+                }
+            }
+            if let Some(notice) = app.client.notice.clone() {
+                if ui.alert(notice).primary().closable().closed() {
+                    app.client.notice = None;
+                }
+            }
+            if app.client.health == Health::Error {
+                if let Some(err) = app.client.health_error.clone() {
+                    if app.client.last_error.as_deref() != Some(err.as_str()) {
+                        if ui
+                            .alert(err)
+                            .title(t(zh, "Connection error", "连接错误"))
+                            .danger()
+                            .closable()
+                            .closed()
+                        {
+                            app.client.health_error = None;
+                        }
+                    }
+                }
             }
         });
 }
@@ -336,7 +340,6 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         .children(|ui| {
             page_header(app, ui, narrow);
             notices(app, ui, narrow);
-            emit_toasts(app, ui);
 
             match app.client.page {
                 NavPage::Home | NavPage::Profiles | NavPage::Tailscale | NavPage::Settings => {
