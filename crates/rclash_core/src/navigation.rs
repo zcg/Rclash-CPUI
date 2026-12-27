@@ -3,6 +3,7 @@ pub enum NavPage {
     Home,
     Proxies,
     Profiles,
+    Tailscale,
     Connections,
     Rules,
     Logs,
@@ -10,10 +11,11 @@ pub enum NavPage {
 }
 
 impl NavPage {
-    pub const ALL: [NavPage; 7] = [
+    pub const ALL: [NavPage; 8] = [
         NavPage::Home,
         NavPage::Proxies,
         NavPage::Profiles,
+        NavPage::Tailscale,
         NavPage::Connections,
         NavPage::Rules,
         NavPage::Logs,
@@ -29,6 +31,7 @@ impl NavPage {
             Self::Connections => Self::Home,
             Self::Rules => Self::Profiles,
             Self::Logs => Self::Settings,
+            Self::Tailscale => Self::Home,
             page => page,
         }
     }
@@ -37,6 +40,7 @@ impl NavPage {
         match self {
             Self::Home => strings.nav_home,
             Self::Proxies => strings.nav_proxies,
+            Self::Tailscale => "Tailscale",
             Self::Profiles => strings.nav_profiles,
             Self::Connections => strings.nav_connections,
             Self::Rules => strings.nav_rules,

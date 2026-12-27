@@ -407,7 +407,6 @@ pub struct Client {
     pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
     pub tailscale_busy: bool,
     pub tailscale_pings: HashMap<String, String>,
-    pub tailscale_page: bool,
     pub sub_name: String,
     pub sub_url: String,
     pub endpoint_name: String,
@@ -589,7 +588,6 @@ impl Client {
             tailscale_status: None,
             tailscale_busy: false,
             tailscale_pings: HashMap::new(),
-            tailscale_page: false,
             log_control_tx: None,
             tailscale_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1458,16 +1456,24 @@ impl Client {
                         Some(err) => self.last_error = Some(err),
                         None => {
                             self.last_error = None;
+                            self.health_error = None;
                             self.notice = Some(if running {
                                 "TUN service installed".into()
                             } else {
                                 "TUN service removed".into()
                             });
+                            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                            if running && self.prefs.tun_enabled && self.prefs.managed_mode_enabled
+                            {
+                                if self.health != Health::Connected {
+                                    self.start_managed();
+                                }
+                            }
                         }
                     }
                 }
                 Event::WatchdogTick { generation } => {
-                    if self.tailscale_page && self.prefs.tailscale.enable {
+                    if self.page == NavPage::Tailscale && self.prefs.tailscale.enable {
                         self.spawn_tailscale_status_fetch();
                     }
                     self.handle_watchdog_tick(generation);
@@ -1696,6 +1702,9 @@ impl Client {
                     }
                 }
                 Event::Log { generation, entry } => {
+                    if entry.payload.contains("Tailscale") || entry.payload.contains("tailscale") {
+                        self.ingest_tailscale_log_line(&entry.payload);
+                    }
                     if generation == self.generation
                         && !self.logs_paused
                         && (self.prefs.managed_log_level == LogLevel::Debug
@@ -1755,8 +1764,16 @@ impl Client {
                     self.tailscale_busy = false;
                     if ok {
                         self.notice = Some(message);
-                        if let Some(backend) = self.backend.clone() {
-                            self.spawn_tailscale_watch(backend);
+                        if self.prefs.tailscale.enable {
+                            if let Some(b) = self.backend.clone() {
+                                self.spawn_tailscale_watch(b);
+                            }
+                            let tx = self.tx.clone();
+                            let waker = self.waker.clone();
+                            self.runtime_handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_millis(1800)).await;
+                                emit(&tx, &waker, Event::TailscaleFallbackTick);
+                            });
                         }
                         self.refresh();
                     } else {
@@ -2378,22 +2395,6 @@ impl Client {
             self.notice = Some("Tailscale 设置已保存，启动代理内核后生效".into());
             return;
         };
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let is_http_only = self
-            .managed
-            .as_ref()
-            .is_some_and(|m| m.concord_ipc_client().is_none());
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let is_http_only = false;
-
-        if is_http_only {
-            // Legacy `concord run` HTTP mode: hot restart via start_managed() rebuilds
-            // runtime_config.yaml from prefs.tailscale and keeps ownership consistent.
-            self.last_error = None;
-            self.notice = Some("正在应用 Tailscale 配置…".into());
-            self.start_managed();
-            return;
-        }
 
         self.tailscale_busy = true;
         self.last_error = None;
@@ -2461,38 +2462,46 @@ impl Client {
         });
     }
 
-    fn refresh_tailscale_fallback_from_logs(&mut self) {
+    fn ingest_tailscale_log_line(&mut self, line: &str) {
         let mut st =
             self.tailscale_status
                 .clone()
                 .unwrap_or_else(|| rclash_core::config::TailscaleStatus {
-                    state: "running".into(),
+                    state: "starting".into(),
                     ..Default::default()
                 });
-        let mut found_login = false;
-        for entry in self.logs.iter() {
-            if !entry.payload.contains("Tailscale") && !entry.payload.contains("tailscale") {
-                continue;
+        if let Some(pos) = line.find("https://") {
+            let tail = &line[pos..];
+            let end = tail
+                .find(|c: char| c.is_whitespace() || c == ')')
+                .unwrap_or(tail.len());
+            let url = tail[..end].to_owned();
+            if url.contains("login.") || url.contains("/a/") {
+                st.state = "needsLogin".into();
+                st.login_state = "ready".into();
+                st.login_url = Some(url);
             }
-            let line = &entry.payload;
-            if let Some(pos) = line.find("https://") {
-                let tail = &line[pos..];
-                let end = tail
-                    .find(|c: char| c.is_whitespace() || c == ')')
-                    .unwrap_or(tail.len());
-                let url = tail[..end].to_owned();
-                if url.contains("login.") || url.contains("/a/") {
-                    st.state = "needsLogin".into();
-                    st.login_state = "ready".into();
-                    st.login_url = Some(url);
-                    found_login = true;
-                }
-            }
-            if !found_login && line.contains("state: Running") {
-                st.state = "running".into();
+        }
+        if line.contains("state: Running") {
+            st.state = "running".into();
+            st.login_state = "idle".into();
+            st.login_url = None;
+        } else if line.contains("state: NeedsLogin") {
+            st.state = "needsLogin".into();
+            if st.login_state != "ready" {
+                st.login_state = "fetching".into();
             }
         }
         self.tailscale_status = Some(st);
+    }
+
+    fn refresh_tailscale_fallback_from_logs(&mut self) {
+        let lines: Vec<String> = self.logs.iter().map(|e| e.payload.clone()).collect();
+        for p in lines {
+            if p.contains("Tailscale") || p.contains("tailscale") {
+                self.ingest_tailscale_log_line(&p);
+            }
+        }
     }
 
     pub fn refresh_tailscale_status(&mut self) {
@@ -2504,7 +2513,29 @@ impl Client {
             self.last_error = Some("请先启动代理内核".into());
             return;
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let is_http_only = self
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.concord_ipc_client().is_none());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let is_http_only = false;
+
+        if is_http_only {
+            self.last_error = None;
+            self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
+                state: "starting".into(),
+                login_state: "fetching".into(),
+                ..Default::default()
+            });
+            self.notice = Some("正在启用原生组网控制通道以获取登录链接…".into());
+            self.prefs.tailscale.enable = true;
+            self.save_prefs();
+            self.start_managed();
+            return;
+        }
         self.tailscale_busy = true;
+        self.last_error = None;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
@@ -2517,14 +2548,18 @@ impl Client {
                         message: "正在向控制服务器请求登录链接…".into(),
                     },
                 ),
-                Err(e) => emit(
-                    &tx,
-                    &waker,
-                    Event::TailscaleAction {
-                        ok: false,
-                        message: format!("请求登录失败: {e}"),
-                    },
-                ),
+                Err(e) => {
+                    let _ = e;
+                    emit(&tx, &waker, Event::TailscaleFallbackTick);
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::TailscaleAction {
+                            ok: true,
+                            message: "登录链接正在生成中，如已登录过则会复用当前会话".into(),
+                        },
+                    );
+                }
             }
         });
     }
@@ -2533,6 +2568,23 @@ impl Client {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let is_http_only = self
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.concord_ipc_client().is_none());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let is_http_only = false;
+
+        if is_http_only {
+            self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
+                state: "stopped".into(),
+                ..Default::default()
+            });
+            self.notice =
+                Some("当前为 HTTP 模式：点击「保存并应用」或重启代理即可重新登录新账号。".into());
+            return;
+        }
         self.tailscale_busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -2562,6 +2614,15 @@ impl Client {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.concord_ipc_client().is_none())
+        {
+            self.notice = Some("当前内核以 HTTP 模式运行：在「设置 → TUN 系统服务」点击「安装」升级服务后即可使用实时 Ping。".into());
+            return;
+        }
         self.tailscale_pings.insert(addr.clone(), "…".into());
         let tx = self.tx.clone();
         let waker = self.waker.clone();

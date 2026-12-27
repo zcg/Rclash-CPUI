@@ -70,26 +70,40 @@ def main() -> None:
     env["TARGET_CXX"] = str(cxx)
     env["BINDGEN_EXTRA_CLANG_ARGS"] = f"--target={triple}{api} --sysroot={llvm_prebuilt.as_posix()}/sysroot"
 
-    # Build tiny .exe wrappers so concord-tsnet's build.rs (which rejects .cmd CC paths on Windows)
-    # can cross-compile libconcord_tsnet.so with cgo for Android.
-    if os.name == "nt" and not check_only:
-        tools_dir = ROOT / "target" / "tools"
-        tools_dir.mkdir(parents=True, exist_ok=True)
-        for suffix, clang_name in (("aarch64", "aarch64-linux-android24-clang.cmd"), ("x86_64", "x86_64-linux-android24-clang.cmd")):
-            clang_exe = str((llvm_bin / "clang.exe").resolve()).replace("\\", "/")
-            go_target = "aarch64-linux-android24" if suffix == "aarch64" else "x86_64-linux-android24"
-            exe_out = tools_dir / f"cc_{suffix}.exe"
-            src_go = tools_dir / f"cc_{suffix}.go"
-            tmpl = (ROOT / "scripts" / "cc-wrapper.go.tmpl").read_text(encoding="utf-8")
-            want = tmpl.replace("__CLANG_EXE__", clang_exe).replace("__ANDROID_TARGET__", go_target)
-            need = True
-            if exe_out.is_file() and src_go.is_file():
-                need = src_go.read_text(encoding="utf-8") != want
-            if need:
-                src_go.write_text(want, encoding="utf-8")
-                subprocess.run(["go", "build", "-ldflags=-s -w", "-o", str(exe_out), str(src_go)], check=True, cwd=ROOT)
-            # Point CC_<triple> at the wrapper only when compiling release artifacts (check skips Go build via no-op flag if desired).
-            env[f"CC_{triple.replace('-', '_')}"] = str(exe_out)
+    # Build libconcord_tsnet.so directly with the Go toolchain (outside Cargo's target dir so
+    # C dependencies like boring-sys / ring never see CC_* overrides and keep incremental cache).
+    goos_arch = {"arm64-v8a": ("android", "arm64"), "x86_64": ("android", "amd64")}[abi]
+    cache_lib_dir = ROOT / ".cache" / "tsnet-android" / abi
+    cache_lib = cache_lib_dir / "libconcord_tsnet.so"
+    clang_exe = (llvm_bin / "clang.exe").resolve().as_posix()
+    go_env = env.copy()
+    go_env["CGO_ENABLED"] = "1"
+    go_env["GOOS"], go_env["GOARCH"] = goos_arch
+    go_env["CC"] = f"{clang_exe} --target={triple}{api}"
+    go_env["PATH"] = str(llvm_bin) + os.pathsep + go_env.get("PATH", "")
+    # Locate concord go source dir from the cargo git checkout used by concord-android.
+    concord_rev = "fcd534e14290150415c52bff02509ad330499105"
+    cargo_git = Path(os.environ.get("CARGO_HOME", "D:/Rust/cargo")) / "git" / "checkouts"
+    go_src = None
+    if cargo_git.is_dir():
+        for ck in cargo_git.glob("concord-*/fcd534e/crates/tsnet/go"):
+            if (ck / "main.go").is_file():
+                go_src = ck
+                break
+    need_go = not cache_lib.is_file()
+    if not need_go and go_src is not None:
+        # Rebuild only when Go sources are newer than cached library.
+        newest_src = max((p.stat().st_mtime for p in go_src.rglob("*.go")), default=0.0)
+        need_go = newest_src > cache_lib.stat().st_mtime
+    if go_src is not None and need_go:
+        cache_lib_dir.mkdir(parents=True, exist_ok=True)
+        tags = " ".join((go_src / "omit-tags.txt").read_text(encoding="utf-8").split())
+        subprocess.run([
+            "go", "build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false",
+            "-tags", tags, "-ldflags=-s -w -buildid=", "-o", str(cache_lib), ".",
+        ], cwd=go_src, env=go_env, check=True)
+    elif not cache_lib.is_file():
+        print("WARNING: could not locate concord tsnet go sources to build libconcord_tsnet.so")
 
     flag = [] if debug else ["--release"]
     verb = "check" if check_only else "build"
@@ -117,14 +131,9 @@ def main() -> None:
     jni_dir = ROOT / "packaging" / "mobile" / "android" / "app" / "build" / "rust" / abi
     jni_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built_so, jni_dir / "librclash_app.so")
-    # Bundle libconcord_tsnet.so (lazy-loaded by Concord only when mesh.tailscale.enable=true).
-    build_root = ROOT / "target" / triple / sub / "build"
-    found = sorted(build_root.glob("concord-tsnet-*/out/libconcord_tsnet.so"), key=lambda p: p.stat().st_mtime) if build_root.is_dir() else []
-    if found:
-        shutil.copy2(found[-1], jni_dir / "libconcord_tsnet.so")
-        print(f"Bundled libconcord_tsnet.so from {found[-1]}")
-    else:
-        print("WARNING: libconcord_tsnet.so not found in build output; Tailscale on Android will be disabled")
+    if cache_lib.is_file():
+        shutil.copy2(cache_lib, jni_dir / "libconcord_tsnet.so")
+        print(f"Bundled libconcord_tsnet.so ({cache_lib.stat().st_size} bytes) into {jni_dir}")
     stl = llvm_prebuilt / "sysroot" / "usr" / "lib" / triple / "libc++_shared.so"
     if stl.is_file():
         shutil.copy2(stl, jni_dir / "libc++_shared.so")

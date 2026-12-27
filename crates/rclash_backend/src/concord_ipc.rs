@@ -110,7 +110,7 @@ pub async fn accept_and_handshake(
     listener: &TcpListener,
     token_hex: &str,
 ) -> std::io::Result<TcpStream> {
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(25), listener.accept())
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
         .await
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "core did not dial IPC")
@@ -766,6 +766,72 @@ pub async fn apply_yaml_with_ctrl(
             "source": {
                 "whole": {
                     "path": apply_file.to_string_lossy(),
+                    "options": Value::Object(options_obj),
+                    "host": Value::Object(host_obj),
+                }
+            }
+        }),
+    )
+    .await
+    .map_err(|e| {
+        if e.to_ascii_lowercase().contains("unsupported") || e.contains("host owns") {
+            rclash_core::CoreError::Unsupported(e)
+        } else {
+            rclash_core::CoreError::Transport(e)
+        }
+    })?;
+    Ok(())
+}
+
+/// Applies a profile file that ALREADY EXISTS on disk and is readable by the core (e.g. written
+/// by the privileged service into its isolated dir). Never writes to `path` from the App.
+pub async fn apply_existing_file_via_ipc(
+    ipc: &Arc<ConcordIpcClient>,
+    path: &std::path::Path,
+    endpoint: &rclash_core::models::CoreEndpoint,
+) -> Result<(), rclash_core::CoreError> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| rclash_core::CoreError::Transport(format!("read runtime config: {e}")))?;
+    let value: serde_json::Value = serde_yaml_ng::from_str(&raw)
+        .map_err(|e| rclash_core::CoreError::Validation(format!("invalid YAML: {e}")))?;
+    let mut options_obj = serde_json::Map::new();
+    if let Some(map) = value.as_object() {
+        if let Some(lan) = map.get("allow-lan").and_then(|v| v.as_bool()) {
+            options_obj.insert("allowLan".into(), json!(lan));
+        }
+        if let Some(mp) = map.get("mixed-port").and_then(|v| v.as_u64()) {
+            options_obj.insert("mixedPort".into(), json!(mp));
+        }
+        if let Some(lv) = map.get("log-level").and_then(|v| v.as_str()) {
+            let lv_clean = match lv {
+                "warn" => "warning",
+                other => other,
+            };
+            options_obj.insert("logLevel".into(), json!(lv_clean));
+        }
+        if let Some(ipv6) = map.get("ipv6").and_then(|v| v.as_bool()) {
+            options_obj.insert("ipv6".into(), json!(ipv6));
+        }
+        if let Some(md) = map.get("mode").and_then(|v| v.as_str()) {
+            options_obj.insert("mode".into(), json!(md));
+        }
+    }
+    let mut host_obj = serde_json::Map::new();
+    if let rclash_core::models::EndpointTransport::Http { base_url, .. } = &endpoint.transport {
+        host_obj.insert(
+            "externalController".into(),
+            json!(base_url.trim_start_matches("http://")),
+        );
+    }
+    if let Some(sec) = &endpoint.secret {
+        host_obj.insert("secret".into(), json!(sec));
+    }
+    ipc.call(
+        "config.apply",
+        json!({
+            "source": {
+                "whole": {
+                    "path": path.to_string_lossy(),
                     "options": Value::Object(options_obj),
                     "host": Value::Object(host_obj),
                 }

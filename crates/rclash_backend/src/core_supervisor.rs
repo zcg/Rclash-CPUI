@@ -1539,6 +1539,7 @@ pub struct ManagedCoreBackend {
         Arc<std::sync::Mutex<Option<Arc<crate::concord_ipc::ConcordIpcClient>>>>,
     pub(crate) runtime_config_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
     pub(crate) core_home_dir: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    pub(crate) user_runtime_config_path: Arc<std::sync::Mutex<Option<PathBuf>>>,
 }
 
 impl ManagedCoreBackend {
@@ -1556,8 +1557,9 @@ impl ManagedCoreBackend {
             concord_ipc: Arc::new(std::sync::Mutex::new(ipc)),
             runtime_config_path: Arc::new(std::sync::Mutex::new(cfg_path.clone())),
             core_home_dir: Arc::new(std::sync::Mutex::new(
-                cfg_path.and_then(|p| p.parent().map(PathBuf::from)),
+                cfg_path.clone().and_then(|p| p.parent().map(PathBuf::from)),
             )),
+            user_runtime_config_path: Arc::new(std::sync::Mutex::new(cfg_path)),
         }
     }
 
@@ -1569,7 +1571,10 @@ impl ManagedCoreBackend {
         if let Ok(mut slot) = self.concord_ipc.lock() {
             *slot = ipc;
         }
-        if let Some(p) = runtime_config_path {
+        if let Some(p) = runtime_config_path.clone() {
+            if let Ok(mut slot) = self.user_runtime_config_path.lock() {
+                *slot = Some(p.clone());
+            }
             if let Ok(mut slot) = self.core_home_dir.lock() {
                 if slot.is_none() {
                     *slot = p.parent().map(PathBuf::from);
@@ -1604,6 +1609,7 @@ impl ManagedCoreBackend {
             concord_ipc: Arc::new(std::sync::Mutex::new(None)),
             runtime_config_path: Arc::new(std::sync::Mutex::new(None)),
             core_home_dir: Arc::new(std::sync::Mutex::new(None)),
+            user_runtime_config_path: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -1615,6 +1621,10 @@ impl ManagedCoreBackend {
         isolated_runtime_dir: PathBuf,
     ) -> Self {
         let apply_file = isolated_runtime_dir.join("applied_profile.yaml");
+        let user_rt = isolated_runtime_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.join("runtime_config.yaml"));
         Self {
             client,
             capabilities: BackendCapabilities::managed(),
@@ -1628,6 +1638,7 @@ impl ManagedCoreBackend {
             concord_ipc: Arc::new(std::sync::Mutex::new(None)),
             runtime_config_path: Arc::new(std::sync::Mutex::new(Some(apply_file))),
             core_home_dir: Arc::new(std::sync::Mutex::new(Some(isolated_runtime_dir))),
+            user_runtime_config_path: Arc::new(std::sync::Mutex::new(user_rt)),
         }
     }
 
@@ -1692,18 +1703,31 @@ impl ManagedCoreBackend {
             .map_err(|_| CoreError::Transport(format!("Mixed port 127.0.0.1:{port} is not ready")))
     }
 
-    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
-    /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
-    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
-    /// toggling system proxy. Concord rebuilds outbound sockets and interface bindings.
-    /// Hot-reloads runtime YAML in place without killing the core, dropping TUN routes, or
-    /// toggling system proxy. Writes back to the kernel's canonical runtime_config_path so
-    /// the core keeps pointing at the same configuration file it was launched with.
     pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
         if let Some(ipc) = self.concord_ipc_client() {
-            let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
-            let p = dir
-                .map(|d| d.join("applied_profile.yaml"))
+            if self.elevated {
+                // Elevated core runs from a SYSTEM-owned isolated dir: let rclash_service write
+                // `runtime_config.yaml` into that dir (as SYSTEM), then apply it via IPC.
+                let mut svc = ServiceIpcClient::connect_default().await?;
+                svc.reload_config(yaml.to_owned()).await?;
+                // reload_config's service handler skips HTTP PUT in IPC mode; locate the file.
+                let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
+                if let Some(d) = dir {
+                    let path_in_home = d.join("runtime_config.yaml");
+                    return crate::concord_ipc::apply_existing_file_via_ipc(
+                        &ipc,
+                        &path_in_home,
+                        self.client.endpoint(),
+                    )
+                    .await;
+                }
+            }
+            let p = self
+                .user_runtime_config_path
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|p| p.parent().map(|d| d.join("applied_profile.yaml")))
                 .unwrap_or_else(|| std::env::temp_dir().join("applied_profile.yaml"));
             return crate::concord_ipc::apply_yaml_text_via_ipc(
                 &ipc,
@@ -1859,34 +1883,34 @@ impl ManagedCoreBackend {
         prefs: rclash_core::config::TailscalePreferences,
     ) -> futures::future::BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
-            let path = match dir {
-                Some(d) => d.join("applied_profile.yaml"),
-                None => self
-                    .runtime_config_path
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .ok_or_else(|| CoreError::Transport("runtime config path unknown".into()))?,
-            };
-            let raw = std::fs::read_to_string(&path)
-                .map_err(|e| CoreError::Transport(format!("read runtime_config.yaml: {e}")))?;
+            // Read base YAML from App-writable runtime_config.yaml first (always fresh & writable by App).
+            let user_rt = self
+                .user_runtime_config_path
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            let mut bases: Vec<PathBuf> = Vec::new();
+            if let Some(u) = &user_rt {
+                bases.push(u.clone());
+            }
+            if let Ok(g) = self.runtime_config_path.lock() {
+                if let Some(p) = g.as_ref() {
+                    bases.push(p.clone());
+                }
+            }
+            let base_path = bases
+                .into_iter()
+                .find(|p| p.is_file())
+                .ok_or_else(|| CoreError::Transport("runtime config path unknown".into()))?;
+            let raw = std::fs::read_to_string(&base_path)
+                .map_err(|e| CoreError::Transport(format!("read runtime config: {e}")))?;
             let mut doc: serde_yaml_ng::Value =
                 serde_yaml_ng::from_str(&raw).map_err(|e| CoreError::Validation(e.to_string()))?;
             inject_ts_yaml(&mut doc, &prefs);
             let yaml = serde_yaml_ng::to_string(&doc)
                 .map_err(|e| CoreError::Serialization(e.to_string()))?;
-            if let Some(ipc) = self.concord_ipc_client() {
-                crate::concord_ipc::apply_yaml_text_via_ipc(
-                    &ipc,
-                    &path,
-                    &yaml,
-                    self.client.endpoint(),
-                )
-                .await?;
-            } else {
-                self.reload_runtime(&yaml).await?;
-            }
+
+            self.reload_runtime(&yaml).await?;
             Ok(())
         })
     }

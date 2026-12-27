@@ -2,7 +2,7 @@
 //! and FlClash's section layout. Off by default: when disabled, Concord never loads
 //! `concord_tsnet.dll` (or `libconcord_tsnet.so`), using zero runtime memory for Tailscale.
 
-use super::{block, divider, t};
+use super::{block, t};
 use crate::app::RclashApp;
 use cpui::{IconName, Style, Ui};
 use rclash_core::config::TailscalePreferences;
@@ -98,67 +98,68 @@ fn state_badge(ui: &mut Ui<'_>, state: &str, zh: bool) {
 
 pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
-    let can_ts = app.client.capabilities.can_manage_tailscale
-        || app.client.prefs.core_engine == rclash_core::config::CoreEngine::Concord;
-
-    // Hero toggle card
     let theme = ui.theme();
-    let panel = Style::column()
-        .w_fill()
-        .p(if narrow { 16.0 } else { 20.0 })
-        .gap(12.0)
-        .bg(theme.muted)
-        .rounded(theme.radius_lg)
-        .border(1, theme.border);
-    ui.container(panel).children(|ui| {
-        ui.row().w_fill().gap(12).flex_wrap().items_center().children(|ui| {
-            ui.icon(IconName::Shield).size(22).text_color(theme.accent);
-            ui.column().w_fill().gap(4).children(|ui| {
-                ui.text(t(zh, "Tailscale Mesh Networking", "Tailscale 异地组网")).font_semibold();
-                ui.text(t(
-                    zh,
-                    "Connect your devices into one private network (NAT traversal / WireGuard). Off by default — loads nothing into memory until enabled.",
-                    "把散落在各地的设备连成同一个私有网络（NAT 打洞 / WireGuard 加密）。默认关闭，不占用任何运行内存；开启后才加载组网模块。",
-                ))
-                .text_sm()
-                .muted();
+    let is_concord = app.client.prefs.core_engine == rclash_core::config::CoreEngine::Concord;
+    let can_ts = app.client.capabilities.can_manage_tailscale && is_concord;
+
+    ui.row().w_fill().gap(10).flex_wrap().items_center().children(|ui| {
+        ui.text(t(
+            zh,
+            "Private mesh networking (NAT traversal / WireGuard). Off by default and uses no memory until enabled.",
+            "私有组网（NAT 打洞 / WireGuard）。默认关闭不占内存，开启后才加载组网模块。",
+        ))
+        .text_sm()
+        .muted();
+    });
+
+    block(ui, t(zh, "Mesh toggle", "组网开关"), "", |ui| {
+        ui.row()
+            .w_fill()
+            .gap(12)
+            .flex_wrap()
+            .items_center()
+            .children(|ui| {
+                let mut enabled = app.client.prefs.tailscale.enable;
+                let label = if enabled {
+                    t(zh, "Tailscale enabled", "已启用 Tailscale")
+                } else {
+                    t(zh, "Enable Tailscale", "启用 Tailscale")
+                };
+                let switched = ui.switch(&mut enabled, label).disabled(!can_ts).changed();
+                if switched {
+                    app.client.set_tailscale_enabled(enabled);
+                }
+                if app.client.tailscale_busy {
+                    ui.text(t(zh, "Applying…", "正在应用…")).text_sm().muted();
+                }
+                ui.spacer();
+                if app.client.prefs.tailscale.enable {
+                    let st = app.client.tailscale_status.as_ref();
+                    let state = st.map(|s| s.state.as_str()).unwrap_or("starting");
+                    state_badge(ui, state, zh);
+                }
             });
-        });
-        divider(ui);
-        ui.row().w_fill().gap(12).flex_wrap().items_center().children(|ui| {
-            let mut enabled = app.client.prefs.tailscale.enable;
-            let label = if enabled {
-                t(zh, "Tailscale enabled", "已启用 Tailscale")
-            } else {
-                t(zh, "Enable Tailscale", "启用 Tailscale")
-            };
-            let switched = ui
-                .switch(&mut enabled, label)
-                .disabled(!can_ts)
-                .changed();
-            if switched {
-                app.client.set_tailscale_enabled(enabled);
-            }
-            if app.client.tailscale_busy {
-                ui.text(t(zh, "Applying…", "正在应用…")).text_sm().muted();
-            }
-            ui.spacer();
-            if app.client.prefs.tailscale.enable {
-                let st = app.client.tailscale_status.as_ref();
-                let state = st.map(|s| s.state.as_str()).unwrap_or("starting");
-                state_badge(ui, state, zh);
-            }
-        });
         if !can_ts {
+            let warning = theme.warning;
             ui.text(t(
                 zh,
                 "Tailscale mesh requires the Concord engine. Switch the core engine to Concord in Settings.",
                 "Tailscale 组网依赖 Concord 内核。请在「设置 → 内核引擎」切换到 Concord 后使用。",
             ))
             .text_sm()
-            .text_color(theme.warning);
+            .text_color(warning);
         }
     });
+
+    if !is_concord {
+        ui.alert(t(
+            zh,
+            "Tailscale mesh is exclusive to the Concord engine; the current engine does not support it.",
+            "Tailscale 异地组网是 Concord 内核专属能力，当前内核不支持，无法开启。请切换到 Concord 内核。",
+        ))
+        .warning();
+        return;
+    }
 
     if !app.client.prefs.tailscale.enable {
         if app.client.prefs.core_engine != rclash_core::config::CoreEngine::Concord {

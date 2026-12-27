@@ -262,6 +262,7 @@ pub fn nav_label(page: NavPage, zh: bool) -> &'static str {
         NavPage::Home => t(zh, "Overview", "概览"),
         NavPage::Proxies => t(zh, "Proxies", "代理"),
         NavPage::Profiles => t(zh, "Profiles", "配置"),
+        NavPage::Tailscale => "Tailscale",
         NavPage::Connections => t(zh, "Connections", "连接"),
         NavPage::Rules => t(zh, "Rules", "规则"),
         NavPage::Logs => t(zh, "Logs", "日志"),
@@ -274,6 +275,7 @@ pub fn nav_icon(page: NavPage) -> IconName {
         NavPage::Home => IconName::Home,
         NavPage::Proxies => IconName::Globe,
         NavPage::Profiles => IconName::Layers,
+        NavPage::Tailscale => IconName::Shield,
         NavPage::Connections => IconName::Link,
         NavPage::Rules => IconName::Brackets,
         NavPage::Logs => IconName::Terminal,
@@ -365,19 +367,20 @@ fn icon_nav_button(
     }
 }
 
-fn ts_sidebar_row(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
-    let _ = zh;
+fn ts_nav_sidebar_item(app: &mut RclashApp, ui: &mut Ui<'_>, page: &mut NavPage) {
     let theme = ui.theme();
-    let selected = app.client.tailscale_page;
+    let on = app.client.prefs.tailscale.enable;
+    let selected = *page == NavPage::Tailscale;
+    // Enabled -> bright foreground; disabled (not enabled yet) -> muted grey, brightens on hover.
+    let fg = if selected || on {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
     let bg = if selected {
         theme.muted
     } else {
         theme.surface.alpha(0.0)
-    };
-    let fg = if selected {
-        theme.foreground
-    } else {
-        theme.muted_foreground
     };
     let ((), resp) = ui
         .row()
@@ -391,41 +394,14 @@ fn ts_sidebar_row(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         .hover(move |s| s.bg(theme.muted))
         .children_with_response(|ui| {
             ui.icon(IconName::Shield).size(16).text_color(fg);
-            ui.text("Tailscale").text_sm().text_color(fg);
+            ui.text("Tailscale").text_color(fg).truncate();
+            ui.spacer();
+            if on {
+                ui.badge("ON").success();
+            }
         });
     if resp.clicked() {
-        app.client.tailscale_page = !app.client.tailscale_page;
-    }
-}
-
-fn ts_icon_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
-    let theme = ui.theme();
-    let selected = app.client.tailscale_page;
-    let bg = if selected {
-        theme.muted
-    } else {
-        theme.surface.alpha(0.0)
-    };
-    let fg = if selected {
-        theme.foreground
-    } else {
-        theme.muted_foreground
-    };
-    let ((), resp) = ui
-        .row()
-        .size(40, 34)
-        .rounded(theme.radius)
-        .bg(bg)
-        .hover(move |s| s.bg(theme.muted))
-        .center()
-        .children_with_response(|ui| {
-            ui.icon(IconName::Shield).size(17).text_color(fg);
-        });
-    if resp.hovered() {
-        ui.tooltip(&resp, "Tailscale");
-    }
-    if resp.clicked() {
-        app.client.tailscale_page = !app.client.tailscale_page;
+        *page = NavPage::Tailscale;
     }
 }
 
@@ -495,6 +471,7 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     NavPage::Home,
                     NavPage::Proxies,
                     NavPage::Profiles,
+                    NavPage::Tailscale,
                     NavPage::Connections,
                     NavPage::Rules,
                     NavPage::Logs,
@@ -503,10 +480,9 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                 ui.column().w_fill().gap(4).items_center().children(|ui| {
                     for (i, nav) in pages.into_iter().enumerate() {
                         if i == 3 {
-                            ts_icon_nav(app, ui);
                             divider(ui);
                         }
-                        if i == 3 || i == 6 {
+                        if i == 4 || i == 7 {
                             divider(ui);
                         }
                         icon_nav_button(
@@ -526,8 +502,9 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                             .icon(nav_icon(nav));
                     }
                 });
-                ui.container(Style::default().h(4)).children(|_| {});
-                ts_sidebar_row(app, ui, zh);
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ts_nav_sidebar_item(app, ui, &mut page);
+                });
                 ui.sidebar_label(t(zh, "Observe", "观测"));
                 ui.column().w_fill().gap(2).children(|ui| {
                     for nav in [NavPage::Connections, NavPage::Rules, NavPage::Logs] {
@@ -552,7 +529,6 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
             }
             if page != app.client.page {
                 app.client.page = page;
-                app.client.tailscale_page = false;
             }
 
             ui.spacer();
@@ -599,7 +575,7 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
             divider(ui);
             ui.column().w_fill().px(12).py(8).gap(4).children(|ui| {
                 {
-                    let ts_active = app.client.tailscale_page;
+                    let ts_active = app.client.page == NavPage::Tailscale;
                     let bg = if ts_active {
                         theme.accent.alpha(0.16)
                     } else {
@@ -625,7 +601,7 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
                                 .text_color(fg);
                         });
                     if resp.clicked() {
-                        app.client.tailscale_page = true;
+                        app.client.page = NavPage::Tailscale;
                     }
                 }
                 for group in [[NavPage::Connections, NavPage::Rules, NavPage::Logs]] {
@@ -698,7 +674,6 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     });
                 if resp.clicked() {
                     app.client.page = nav;
-                    app.client.tailscale_page = false;
                 }
             }
             // 5th slot: Connections/Observe switcher entry that keeps all secondary pages reachable
@@ -743,7 +718,6 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
 fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
     let page = app.client.page;
-    let ts_page = app.client.tailscale_page;
     let theme = ui.theme();
     ui.column().w_fill().bg(theme.background).children(|ui| {
         ui.row()
@@ -753,17 +727,7 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .gap(10)
             .items_center()
             .children(|ui| {
-                if ts_page {
-                    if ui
-                        .button(t(zh, "Back", "返回"))
-                        .icon(IconName::ChevronLeft)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        app.client.tailscale_page = false;
-                    }
-                } else if narrow && !NavPage::PRIMARY.contains(&page) {
+                if narrow && !NavPage::PRIMARY.contains(&page) && page != NavPage::Tailscale {
                     if ui
                         .button(t(zh, "Back", "返回"))
                         .icon(IconName::ChevronLeft)
@@ -774,11 +738,7 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         app.client.page = page.primary();
                     }
                 }
-                if ts_page {
-                    ui.heading(t(zh, "Tailscale", "Tailscale 组网"));
-                } else {
-                    ui.heading(nav_label(page, zh));
-                }
+                ui.heading(nav_label(page, zh));
                 ui.spacer();
                 match app.client.health {
                     Health::Connected => {
@@ -809,21 +769,9 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         .children(|ui| {
             page_header(app, ui, narrow);
             notices(app, ui, narrow);
-            if app.client.tailscale_page {
-                ui.scroll().w_fill().fill().children(|ui| {
-                    let pad = if narrow { 18 } else { 28 };
-                    let gap = if narrow { 24 } else { 32 };
-                    ui.column()
-                        .w_fill()
-                        .px(pad)
-                        .py(pad)
-                        .gap(gap)
-                        .children(|ui| tailscale::view(app, ui, narrow));
-                });
-                return;
-            }
+
             match app.client.page {
-                NavPage::Home | NavPage::Profiles | NavPage::Settings => {
+                NavPage::Home | NavPage::Profiles | NavPage::Tailscale | NavPage::Settings => {
                     ui.scroll().w_fill().fill().children(|ui| {
                         let pad = if narrow { 18 } else { 28 };
                         let gap = if narrow { 24 } else { 32 };
@@ -835,6 +783,7 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                             .children(|ui| match app.client.page {
                                 NavPage::Home => home::view(app, ui, narrow),
                                 NavPage::Profiles => profiles::view(app, ui, narrow),
+                                NavPage::Tailscale => tailscale::view(app, ui, narrow),
                                 _ => settings::view(app, ui),
                             });
                     });
