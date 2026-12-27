@@ -1312,3 +1312,63 @@ mod ownership_tests {
         );
     }
 }
+
+
+#[cfg(test)]
+mod clear_safety_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MockDriver {
+        state: Mutex<(bool, Option<(String, u16)>, usize)>,
+    }
+
+    impl SystemProxyDriver for MockDriver {
+        fn capture_snapshot(&self) -> Result<Vec<NicProxySnapshot>, CoreError> {
+            Ok(Vec::new())
+        }
+        fn apply_proxy(&self, host: &str, port: u16, _bypass: &[String]) -> Result<(), CoreError> {
+            self.state.lock().unwrap().0 = true;
+            self.state.lock().unwrap().1 = Some((host.to_string(), port));
+            Ok(())
+        }
+        fn restore_snapshot(&self, _snapshot: &[NicProxySnapshot]) -> Result<(), CoreError> {
+            let mut g = self.state.lock().unwrap();
+            g.0 = false;
+            g.1 = None;
+            g.2 += 1;
+            Ok(())
+        }
+        fn is_enabled(&self) -> Result<bool, CoreError> {
+            Ok(self.state.lock().unwrap().0)
+        }
+        fn current_server(&self) -> Result<Option<(String, u16)>, CoreError> {
+            Ok(self.state.lock().unwrap().1.clone())
+        }
+    }
+
+    #[test]
+    fn clear_does_not_overwrite_external_proxy_takeover() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(tmp.path().to_path_buf());
+        let driver = Arc::new(MockDriver::default());
+        let proxy = CrashSafeSystemProxy::new(paths.clone(), driver.clone());
+        proxy.set_system_proxy("127.0.0.1", 7890, &[]).unwrap();
+
+        // Simulate another proxy app switching OS proxy to 127.0.0.1:7897.
+        driver.apply_proxy("127.0.0.1", 7897, &[]).unwrap();
+        proxy.clear_system_proxy().unwrap();
+
+        // Must have kept the other app's proxy (7897) and only removed our dirty files.
+        assert_eq!(driver.current_server().unwrap(), Some(("127.0.0.1".into(), 7897)));
+        assert!(driver.is_enabled().unwrap());
+        assert!(!proxy.is_dirty());
+        assert_eq!(driver.state.lock().unwrap().2, 0);
+
+        // And we can take over again afterwards.
+        proxy.set_system_proxy("127.0.0.1", 7890, &[]).unwrap();
+        proxy.clear_system_proxy().unwrap();
+        assert!(!driver.is_enabled().unwrap());
+    }
+}

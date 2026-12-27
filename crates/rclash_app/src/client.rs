@@ -480,6 +480,8 @@ pub struct Client {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_restart_attempts: u32,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    auto_restart_in_progress: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_crash_times: Vec<Instant>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_healthy_since: Option<Instant>,
@@ -655,6 +657,8 @@ impl Client {
             core_restart_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             core_restart_attempts: 0,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            auto_restart_in_progress: false,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             core_crash_times: Vec::new(),
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -904,11 +908,13 @@ impl Client {
         self.generation += 1;
         self.core_restart_task.take().map(|t| t.abort());
         self.core_restart_attempts = 0;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            self.core_crash_times.clear();
-            self.core_healthy_since = None;
-            self.controller_fail_streak = 0;
+        if !self.auto_restart_in_progress {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                self.core_crash_times.clear();
+                self.core_healthy_since = None;
+                self.controller_fail_streak = 0;
+            }
         }
         let generation = self.generation;
         let previous_managed = self.managed.take();
@@ -1073,6 +1079,7 @@ impl Client {
             self.core_crash_times.clear();
             self.core_healthy_since = None;
             self.controller_fail_streak = 0;
+            self.auto_restart_in_progress = false;
         }
         self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1134,6 +1141,10 @@ impl Client {
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.auto_restart_in_progress {
+            self.auto_restart_in_progress = false;
+        }
         self.starting_since = None;
         self.health_error = None;
         self.connections.clear();
@@ -1246,6 +1257,7 @@ impl Client {
             .retain(|t| now.duration_since(*t) < Duration::from_secs(WINDOW_SECS));
         let idx = self.core_crash_times.len();
         if idx >= BACKOFFS_MS.len() {
+            self.auto_restart_in_progress = false;
             self.health_error = Some(
                 "内核多次异常退出，已停止自动重启，请检查日志后手动启动。".into(),
             );
@@ -1265,6 +1277,7 @@ impl Client {
             return;
         }
         self.core_crash_times.push(now);
+        self.auto_restart_in_progress = true;
         let delay_ms = BACKOFFS_MS[idx];
         if !self.prefs.fail_closed && self.prefs.sysproxy_enabled {
             let paths = self.paths.clone();
@@ -1305,6 +1318,7 @@ impl Client {
             {
                 self.core_crash_times.clear();
                 self.core_restart_attempts = 0;
+                self.auto_restart_in_progress = false;
             }
             return;
         }

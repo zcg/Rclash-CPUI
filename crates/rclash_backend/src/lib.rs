@@ -1,3 +1,4 @@
+pub mod backoff;
 #[macro_use]
 pub(crate) mod ts_forward;
 pub mod client;
