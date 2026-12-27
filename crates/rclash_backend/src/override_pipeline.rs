@@ -82,6 +82,7 @@ pub struct RuntimeInjection {
     /// and binding to Hyper-V / VMware virtual switches on Windows).
     pub interface_name: Option<String>,
     pub tailscale: Option<rclash_core::config::TailscalePreferences>,
+    pub find_process_mode: Option<String>,
 }
 
 impl RuntimeInjection {
@@ -743,6 +744,12 @@ fn inject_runtime_params(doc: &mut Value, inj: &RuntimeInjection) {
         Value::String("log-level".into()),
         Value::String(inj.log_level.as_mihomo_str().to_string()),
     );
+    if let Some(fpm) = inj.find_process_mode.as_deref().filter(|v| matches!(*v, "off" | "strict" | "always")) {
+        map.insert(
+            Value::String("find-process-mode".into()),
+            Value::String(fpm.to_string()),
+        );
+    }
     if let Some(mode) = inj.routing_mode {
         map.insert(
             Value::String("mode".into()),

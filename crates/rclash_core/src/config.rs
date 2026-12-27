@@ -307,6 +307,19 @@ pub struct Preferences {
     pub outbound_interface: Option<String>,
     #[serde(default)]
     pub tailscale: TailscalePreferences,
+    /// Process attribution mode for managed cores: "off", "strict" (on-demand) or "always".
+    #[serde(default = "default_find_process_mode")]
+    pub find_process_mode: String,
+    /// Automatic subscription refresh interval in hours (0 = disabled). Default: 6 hours.
+    #[serde(default = "default_sub_auto_update_hours")]
+    pub subscription_auto_update_hours: u32,
+}
+
+fn default_find_process_mode() -> String {
+    "strict".to_string()
+}
+fn default_sub_auto_update_hours() -> u32 {
+    6
 }
 
 pub const DEFAULT_MIXED_PORT: u16 = 7890;
@@ -357,6 +370,8 @@ impl Default for Preferences {
             subscription_proxy_mode: SubscriptionProxyMode::AutoFallback,
             outbound_interface: None,
             tailscale: TailscalePreferences::default(),
+            find_process_mode: default_find_process_mode(),
+            subscription_auto_update_hours: default_sub_auto_update_hours(),
         }
     }
 }

@@ -116,6 +116,14 @@ fn apply_engine_features_for_host(caps: &mut BackendCapabilities, kind: &str) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubRefreshState {
+    Idle,
+    Updating,
+    Success,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
     Disconnected,
     Connecting,
@@ -182,6 +190,16 @@ pub enum Event {
     Preview {
         result: rclash_backend::PipelineOutcome,
     },
+    SubRefreshStatus {
+        id: String,
+        state: SubRefreshState,
+        error: Option<String>,
+    },
+    SubBatchRefreshDone {
+        updated: usize,
+        failed: usize,
+        index: Option<ProfileIndex>,
+    },
     TailscaleStatus(rclash_core::config::TailscaleStatus),
     TailscaleAction {
         ok: bool,
@@ -197,6 +215,7 @@ pub enum Event {
         enable: bool,
         message: String,
     },
+    RefreshExitIpAfterSwitch,
     Prefs(Box<Preferences>),
     #[cfg(target_os = "android")]
     AndroidCoreReady {
@@ -410,6 +429,11 @@ pub struct Client {
     pub preview_open: bool,
     pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
     pub tailscale_busy: bool,
+    pub sub_refresh_states: HashMap<String, SubRefreshState>,
+    pub sub_refresh_updated_at: HashMap<String, i64>,
+    pub last_home_refresh_at: Option<Instant>,
+    pub last_auto_sub_update_at: Option<Instant>,
+    pub batch_refresh_running: bool,
     pending_tailscale_login: bool,
     auto_opened_ts_url: Option<String>,
     pub starting_since: Option<Instant>,
@@ -594,6 +618,11 @@ impl Client {
             log_task: None,
             tailscale_status: None,
             tailscale_busy: false,
+            sub_refresh_states: HashMap::new(),
+            sub_refresh_updated_at: HashMap::new(),
+            last_home_refresh_at: None,
+            last_auto_sub_update_at: None,
+            batch_refresh_running: false,
             pending_tailscale_login: false,
             auto_opened_ts_url: None,
             starting_since: None,
@@ -1416,6 +1445,9 @@ impl Client {
                 Event::AndroidRestartRequested => {
                     self.start_managed();
                 }
+                Event::RefreshExitIpAfterSwitch => {
+                    self.refresh_exit_ip();
+                }
                 Event::ExitIp { result } => {
                     self.exit_ip_loading = false;
                     self.exit_ip_failed = result.is_none();
@@ -1485,6 +1517,40 @@ impl Client {
                                     self.start_managed();
                                 }
                             }
+                        }
+                    }
+                }
+                Event::SubRefreshStatus { id, state, error } => {
+                    self.sub_refresh_states.insert(id.clone(), state);
+                    if state == SubRefreshState::Success {
+                        self.sub_refresh_updated_at.insert(
+                            id,
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0),
+                        );
+                        self.last_error = None;
+                    } else if let Some(err) = error {
+                        self.last_error = Some(format!("订阅更新失败：{err}"));
+                    }
+                }
+                Event::SubBatchRefreshDone { updated, failed, index } => {
+                    self.batch_refresh_running = false;
+                    if let Some(index) = index {
+                        self.profile_index = index;
+                    }
+                    self.refresh();
+                    self.refresh_exit_ip();
+                    if failed == 0 {
+                        self.notice = Some(if updated > 0 {
+                            format!("已更新 {updated} 个订阅")
+                        } else {
+                            "没有可刷新的订阅".into()
+                        });
+                    } else {
+                        if self.last_error.is_none() {
+                            self.last_error = Some(format!("{failed} 个订阅更新失败（详见列表红色标记）"));
                         }
                     }
                 }
@@ -1963,6 +2029,12 @@ impl Client {
             backend.select_proxy(group, node).await?;
             Ok(None)
         });
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            emit(&tx, &waker, Event::RefreshExitIpAfterSwitch);
+        });
     }
 
     pub fn test_group_delay(&mut self, group: String) {
@@ -2325,17 +2397,18 @@ impl Client {
     }
 
     pub fn refresh_subscription(&mut self, id: String) {
-        let Some(request) = SubscriptionRequest::refresh(&self.profile_index, id, &self.prefs)
+        let Some(request) = SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs)
         else {
             self.last_error = Some("Profile is not a subscription".into());
             return;
         };
+        self.sub_refresh_states.insert(id.clone(), SubRefreshState::Updating);
         let store = ProfileStore::new(self.paths.clone());
         let secrets = self.secrets.clone();
         let index = self.profile_index.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        self.notice = Some("Refreshing subscription...".into());
+        self.notice = Some("正在刷新订阅…".into());
         self.runtime_handle.spawn(async move {
             let result = async {
                 let download = request.download(Some(secrets)).await?;
@@ -2344,17 +2417,24 @@ impl Client {
                 Ok::<_, rclash_core::CoreError>(index)
             }
             .await;
-            let event = match result {
-                Ok(index) => Event::Profiles {
-                    index: Ok(index),
-                    message: Some("Subscription refreshed".into()),
-                },
-                Err(err) => Event::Profiles {
-                    index: Err(err.to_string()),
-                    message: None,
-                },
-            };
-            emit(&tx, &waker, event);
+            match result {
+                Ok(index) => {
+                    emit(&tx, &waker, Event::SubRefreshStatus {
+                        id: id.clone(),
+                        state: SubRefreshState::Success,
+                        error: None,
+                    });
+                    emit(&tx, &waker, Event::SubBatchRefreshDone { updated: 1, failed: 0, index: Some(index) });
+                }
+                Err(err) => {
+                    emit(&tx, &waker, Event::SubRefreshStatus {
+                        id: id.clone(),
+                        state: SubRefreshState::Failed,
+                        error: Some(err.to_string()),
+                    });
+                    emit(&tx, &waker, Event::SubBatchRefreshDone { updated: 0, failed: 1, index: None });
+                }
+            }
         });
     }
 
@@ -3000,6 +3080,156 @@ impl Client {
             emit(&tx, &waker, Event::ExitIp { result });
         });
     }
+    /// Home manual refresh: exit IP + active subscription info + snapshot, with 10s anti-spam cooldown.
+    pub fn refresh_home_info(&mut self) {
+        let now = Instant::now();
+        if let Some(last) = self.last_home_refresh_at {
+            if now.duration_since(last) < Duration::from_secs(10) {
+                let left = 10 - now.duration_since(last).as_secs().min(9);
+                self.notice = Some(format!("刚刚已刷新过，请 {left} 秒后再试"));
+                return;
+            }
+        }
+        self.last_home_refresh_at = Some(now);
+        self.refresh_exit_ip();
+        self.refresh();
+        self.probe_service_statuses(None);
+        if let Some(id) = self.profile_index.active_profile_id.clone() {
+            if matches!(
+                self.profile_index.profiles.iter().find(|p| p.id == id).map(|p| &p.kind),
+                Some(rclash_core::models::ProfileKind::Subscription { .. })
+            ) {
+                self.refresh_subscription(id);
+            }
+        }
+    }
+
+    pub fn set_find_process_mode(&mut self, mode: String) {
+        if !matches!(mode.as_str(), "off" | "strict" | "always") {
+            return;
+        }
+        self.prefs.find_process_mode = mode.clone();
+        self.save_prefs();
+        if let Some(backend) = self.backend.clone() {
+            self.runtime_handle.spawn(async move {
+                let _ = backend
+                    .patch_configs(rclash_core::models::CoreConfigPatch {
+                        find_process_mode: Some(mode),
+                        ..Default::default()
+                    })
+                    .await;
+            });
+        }
+    }
+
+    pub fn set_subscription_auto_update_hours(&mut self, hours: u32) {
+        self.prefs.subscription_auto_update_hours = hours;
+        self.save_prefs();
+    }
+
+    pub fn refresh_all_subscriptions(&mut self, silent: bool) {
+        if self.batch_refresh_running {
+            if !silent {
+                self.notice = Some("正在刷新订阅，请稍候…".into());
+            }
+            return;
+        }
+        let ids: Vec<String> = self
+            .profile_index
+            .profiles
+            .iter()
+            .filter(|p| matches!(p.kind, rclash_core::models::ProfileKind::Subscription { .. }))
+            .map(|p| p.id.clone())
+            .collect();
+        if ids.is_empty() {
+            if !silent {
+                self.notice = Some("当前没有可刷新的订阅".into());
+            }
+            return;
+        }
+        self.batch_refresh_running = true;
+        self.last_auto_sub_update_at = Some(Instant::now());
+        for id in &ids {
+            self.sub_refresh_states.insert(id.clone(), SubRefreshState::Updating);
+        }
+        if !silent {
+            self.notice = Some(format!("正在刷新 {} 个订阅…", ids.len()));
+        }
+        let requests: Vec<(String, SubscriptionRequest)> = ids
+            .iter()
+            .filter_map(|id| SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs).map(|r| (id.clone(), r)))
+            .collect();
+        let store = ProfileStore::new(self.paths.clone());
+        let secrets = self.secrets.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let mut downloaded = Vec::new();
+            let mut iter = requests.into_iter();
+            loop {
+                let batch: Vec<_> = iter.by_ref().take(4).collect();
+                if batch.is_empty() { break; }
+                let mut futs = Vec::new();
+                for (id, req) in batch {
+                    let sec = secrets.clone();
+                    futs.push(async move { (id, req.download(Some(sec)).await.map_err(|e| e.to_string())) });
+                }
+                downloaded.extend(futures::future::join_all(futs).await);
+            }
+            let mut latest_index = store.try_load_index().unwrap_or_default();
+            let mut updated = 0usize;
+            let mut failed = 0usize;
+            for (id, res) in downloaded {
+                match res {
+                    Ok(dl) => match dl.publish(&store, &mut latest_index) {
+                        Ok(_) => {
+                            updated += 1;
+                            emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Success, error: None });
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Failed, error: Some(e.to_string()) });
+                        }
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Failed, error: Some(e) });
+                    }
+                }
+            }
+            emit(&tx, &waker, Event::SubBatchRefreshDone { updated, failed, index: Some(latest_index) });
+        });
+    }
+
+    fn check_auto_subscription_update(&mut self) {
+        let hours = self.prefs.subscription_auto_update_hours;
+        if hours == 0 || self.batch_refresh_running {
+            return;
+        }
+        let interval = Duration::from_secs(hours as u64 * 3600);
+        if let Some(t) = self.last_auto_sub_update_at {
+            if t.elapsed() < interval {
+                return;
+            }
+        } else {
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let latest_sub_ts = self
+                .profile_index
+                .profiles
+                .iter()
+                .filter_map(|p| p.updated_at.as_deref()?.trim().parse::<i64>().ok())
+                .max()
+                .unwrap_or(0);
+            if now_unix.saturating_sub(latest_sub_ts) < interval.as_secs() as i64 {
+                return;
+            }
+        }
+        self.refresh_all_subscriptions(true);
+    }
+
 
     pub fn probe_service_statuses(&mut self, only: Option<&'static str>) {
         if std::env::args().any(|a| a == "--ui-preview") {
@@ -3345,6 +3575,7 @@ impl Client {
         let now = Instant::now();
         let gap = now.duration_since(self.watchdog_last_tick);
         self.watchdog_last_tick = now;
+        self.check_auto_subscription_update();
         if self.lightweight || self.screen_sleep || self.health != Health::Connected {
             return;
         }

@@ -184,21 +184,12 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
             .flex_wrap()
             .items_center()
             .children(|ui| {
-                ui.text(format!(
-                    ":{} · {}",
-                    app.client.config.mixed_port,
-                    t(zh, "Mixed port", "混合端口")
-                ))
-                .text_sm()
-                .mono()
-                .muted();
                 if let Some(profile) = app.client.profile_index.profiles.iter().find(|p| {
                     Some(p.id.as_str()) == app.client.profile_index.active_profile_id.as_deref()
                 }) {
                     if let Some(info) = profile_userinfo(profile) {
                         let now = unix_now();
                         if let Some((txt, tone)) = expiry_text(info, now, zh) {
-                            ui.text("·").text_sm().muted();
                             ui.text(format!("{} {txt}", t(zh, "Expires", "到期")))
                                 .text_sm()
                                 .mono()
@@ -220,15 +211,13 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 }
                 ui.spacer();
                 if ui
-                    .button(t(zh, "Refresh", "刷新"))
+                    .button(t(zh, "Refresh info", "刷新信息"))
                     .icon(IconName::Refresh)
                     .outline()
                     .small()
                     .clicked()
                 {
-                    app.client.refresh();
-                    app.client.refresh_exit_ip();
-                    app.client.probe_service_statuses(None);
+                    app.client.refresh_home_info();
                 }
                 if is_desktop() && app.has_tray() {
                     if ui

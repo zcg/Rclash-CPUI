@@ -52,6 +52,23 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             close_all_button(app, ui, zh);
         });
     }
+    ui.row().w_fill().gap(10).flex_wrap().items_center().children(|ui| {
+        ui.text(t(zh, "Process attribution", "进程识别")).text_sm().muted();
+        let opts: Vec<(String, String)> = vec![
+            ("strict".to_string(), t(zh, "Smart (recommended, low CPU)", "智能模式（按需，低占用）").to_string()),
+            ("always".to_string(), t(zh, "Always (higher CPU/RAM)", "始终识别（占 CPU/内存较高）").to_string()),
+            ("off".to_string(), t(zh, "Off", "关闭").to_string()),
+        ];
+        let mut mode = app.client.prefs.find_process_mode.clone();
+        if ui.select(&mut mode, &opts).small().w(230).changed() {
+            app.client.set_find_process_mode(mode);
+        }
+        if app.client.prefs.find_process_mode == "always" {
+            ui.text(t(zh, "Process lookup runs on every new connection and uses extra CPU/memory.", "已开启始终识别：每个连接都会查询进程，额外占用 CPU 与内存。")).text_sm().muted();
+        }
+        ui.spacer();
+        ui.text(t(zh, "Drag column headers to resize", "拖拽表头边缘可调列宽，双击恢复")).text_sm().muted();
+    });
     let status = app.client.conn_status;
 
     let mut sort: Option<Sort> = ui.local("conn-table-sort-v2", || Some(Sort::descending(5)));
@@ -76,31 +93,37 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         narrow_list(app, ui, zh, &rows);
     } else {
         let columns = [
-            TableColumn::new(t(zh, "Host", "主机")).sortable().w_fill(),
-            TableColumn::new(t(zh, "Process", "进程")).sortable().w(120),
-            TableColumn::new(t(zh, "Rule", "规则")).w(140),
+            TableColumn::new(t(zh, "Host", "主机")).sortable().resizable().w(240),
+            TableColumn::new(t(zh, "Process", "进程")).sortable().resizable().w(160),
+            TableColumn::new(t(zh, "Rule", "规则")).resizable().w(130),
             TableColumn::new(t(zh, "↓ Total", "下载总量"))
                 .sortable()
+                .resizable()
                 .align(Align::End)
-                .w(90),
+                .w(105),
             TableColumn::new(t(zh, "↑ Total", "上传总量"))
                 .sortable()
+                .resizable()
                 .align(Align::End)
-                .w(88),
+                .w(105),
             TableColumn::new(t(zh, "↓ Speed", "下载速度"))
                 .sortable()
+                .resizable()
                 .align(Align::End)
-                .w(102),
+                .w(115),
             TableColumn::new(t(zh, "↑ Speed", "上传速度"))
                 .sortable()
+                .resizable()
                 .align(Align::End)
-                .w(102),
+                .w(115),
         ];
+        let mut col_widths: Vec<f32> = ui.local("conn-col-widths-v1", Vec::new);
         let res = ui
             .table(&columns, rows.len())
             .row_height(30)
             .h_fill()
             .scrollbar_gutter()
+            .column_widths(&mut col_widths)
             .sort(&mut sort)
             .selected(&mut sel_idx)
             .show(|row, i| {
@@ -111,7 +134,16 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 } else {
                     m.host.to_string()
                 };
-                let proc_name = m.process.to_string();
+                let proc_name = if !m.process.is_empty() {
+                    m.process.to_string()
+                } else if !m.process_path.is_empty() {
+                    std::path::Path::new(&m.process_path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_string())
+                        .unwrap_or_else(|| m.process_path.clone())
+                } else {
+                    String::new()
+                };
                 row.tooltip(host.clone());
                 if r.record.failure.is_some() {
                     row.cell(|ui| {
@@ -146,6 +178,11 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 })
                 .mono();
             });
+        ui.local_mut("conn-col-widths-v1", Vec::<f32>::new, |saved| {
+            if saved != &col_widths {
+                *saved = col_widths.clone();
+            }
+        });
         if res.sort_changed() {
             ui.local_mut(
                 "conn-table-sort-v2",

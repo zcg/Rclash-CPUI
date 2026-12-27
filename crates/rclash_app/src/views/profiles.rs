@@ -3,7 +3,7 @@ use super::{
     updated_text,
 };
 use crate::app::RclashApp;
-use crate::client::{Health, ProfilesTab};
+use crate::client::{Health, ProfilesTab, SubRefreshState};
 use cpui::{IconName, Sizing, Style, TableColumn, Ui};
 use rclash_core::models::{EndpointTransport, Profile, ProfileKind};
 
@@ -30,10 +30,35 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         (ProfilesTab::Endpoints, t(zh, "Endpoints", "端点")),
         (ProfilesTab::Editor, t(zh, "Editor", "编辑器")),
     ];
-    ui.tabs(&mut tab, &tabs);
-    app.client.profiles_tab = tab;
-    ui.container(Style::default().w_fill().h(8))
-        .children(|_| {});
+    ui.row().w_fill().gap(10).flex_wrap().items_center().children(|ui| {
+        ui.tabs(&mut tab, &tabs);
+        app.client.profiles_tab = tab;
+        ui.spacer();
+        if tab == ProfilesTab::Managed {
+            let running = app.client.batch_refresh_running;
+            if ui
+                .button(t(zh, "Refresh all subscriptions", "全部刷新"))
+                .icon(IconName::Refresh)
+                .primary()
+                .small()
+                .disabled(running)
+                .clicked()
+            {
+                app.client.refresh_all_subscriptions(false);
+            }
+            let auto_opts: Vec<(u32, String)> = vec![
+                (0, t(zh, "Auto-update: Off", "自动更新：关闭").to_string()),
+                (1, t(zh, "Auto-update: 1h", "自动更新：每 1 小时").to_string()),
+                (6, t(zh, "Auto-update: 6h", "自动更新：每 6 小时").to_string()),
+                (12, t(zh, "Auto-update: 12h", "自动更新：每 12 小时").to_string()),
+                (24, t(zh, "Auto-update: 24h", "自动更新：每天").to_string()),
+            ];
+            let mut cur = app.client.prefs.subscription_auto_update_hours;
+            if ui.select(&mut cur, &auto_opts).small().w(170).changed() {
+                app.client.set_subscription_auto_update_hours(cur);
+            }
+        }
+    });
     match tab {
         ProfilesTab::Managed => managed_tab(app, ui, zh, narrow),
         ProfilesTab::Endpoints => endpoints_tab(app, ui, zh),
@@ -97,9 +122,7 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                                 ui.column().w_fill().gap(3).children(|ui| {
                                     ui.row().gap(6).items_center().children(|ui| {
                                         ui.text(&p.name).font_medium().truncate();
-                                        if active {
-                                            ui.badge(t(zh, "Active", "使用中")).success();
-                                        }
+                                        sub_status_badge(app, &p.id, active, ui, zh);
                                     });
                                     let mut bits: Vec<String> = Vec::new();
                                     if let Some(info) = profile_userinfo(p) {
@@ -137,7 +160,7 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 if wide {
                     columns.push(TableColumn::new(t(zh, "Updated", "更新时间")).w(104));
                 }
-                columns.push(TableColumn::new(t(zh, "Status", "状态")).w(84));
+                columns.push(TableColumn::new(t(zh, "Status", "状态")).w(100));
                 let mut sel_idx: Option<usize> = app
                     .client
                     .selected_profile_id
@@ -232,9 +255,7 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         }
                         row.cell(|ui| {
                             ui.row().h_fill().items_center().children(|ui| {
-                                if active {
-                                    ui.badge(t(zh, "Active", "使用中")).success();
-                                }
+                                sub_status_badge(app, &p.id, active, ui, zh);
                             });
                         });
                     });
@@ -254,6 +275,9 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 let is_active = Some(&target.id) == active_id.as_ref();
                 let is_sub = matches!(target.kind, ProfileKind::Subscription { .. });
                 let pid = target.id.clone();
+                let cur_state = app.client.sub_refresh_states.get(&pid).copied();
+                let upd_txt = updated_text(target)
+                    .or_else(|| app.client.sub_refresh_updated_at.get(&pid).map(|ts| format_unix_hms(*ts)));
                 ui.container(Style::default().w_fill().h(4))
                     .children(|_| {});
                 ui.row()
@@ -283,9 +307,20 @@ fn managed_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         {
                             app.client.open_editor(pid.clone());
                         }
+                        if is_sub {
+                            match cur_state {
+                                Some(SubRefreshState::Updating) => { ui.badge(t(zh, "Updating…", "正在更新…")); }
+                                Some(SubRefreshState::Success) => { ui.badge(t(zh, "Updated", "更新成功")).success(); }
+                                Some(SubRefreshState::Failed) => { ui.badge(t(zh, "Update failed", "更新失败")).danger(); }
+                                _ => {}
+                            }
+                        }
+                        if let Some(txt) = &upd_txt {
+                            ui.text(format!("{}: {}", t(zh, "Updated", "更新"), txt)).text_sm().muted();
+                        }
                         if is_sub
                             && ui
-                                .button(t(zh, "Update subscription", "刷新订阅"))
+                                .button(t(zh, "Update subscription", "刷新此订阅"))
                                 .icon(IconName::Refresh)
                                 .outline()
                                 .small()
@@ -607,4 +642,34 @@ fn editor_tab(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             }
         }
     }
+}
+
+fn sub_status_badge(app: &RclashApp, id: &str, active: bool, ui: &mut Ui<'_>, zh: bool) {
+    match app.client.sub_refresh_states.get(id).copied() {
+        Some(SubRefreshState::Updating) => {
+            ui.badge(t(zh, "Updating…", "更新中…"));
+            return;
+        }
+        Some(SubRefreshState::Success) => {
+            ui.badge(t(zh, "Updated", "更新成功")).success();
+            return;
+        }
+        Some(SubRefreshState::Failed) => {
+            ui.badge(t(zh, "Update failed", "更新失败")).danger();
+            return;
+        }
+        _ => {}
+    }
+    if active {
+        ui.badge(t(zh, "Active", "使用中")).success();
+    }
+}
+
+fn format_unix_hms(ts: i64) -> String {
+    let date = super::format_unix_date(ts);
+    let secs_of_day = ts.rem_euclid(86_400);
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    format!("{date} {hh:02}:{mm:02}:{ss:02}")
 }

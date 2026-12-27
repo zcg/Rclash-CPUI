@@ -102,6 +102,7 @@ mod desktop {
             tun_enable: Some(prefs.tun_enabled),
             interface_name,
             tailscale: Some(prefs.tailscale.clone()),
+            find_process_mode: Some(prefs.find_process_mode.clone()),
             ..Default::default()
         };
         if prefs.tun_enabled {

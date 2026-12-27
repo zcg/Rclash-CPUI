@@ -402,6 +402,7 @@ fn core_config_from(v: &Value) -> CoreConfig {
         ipv6: v.get("ipv6").and_then(|x| x.as_bool()).unwrap_or(false),
         mode: parse_mode(v.get("mode").and_then(|x| x.as_str())),
         log_level: parse_log_level(v.get("logLevel").and_then(|x| x.as_str()).unwrap_or("info")),
+        find_process_mode: v.get("findProcessMode").or_else(|| v.get("find-process-mode")).and_then(|x| x.as_str()).map(str::to_owned),
         tun: v.get("tun").and_then(|t| {
             if t.is_null() {
                 return None;
@@ -1182,6 +1183,9 @@ impl CoreBackend for AndroidRpcBackend {
             }
             if let Some(mp) = patch.mixed_port {
                 p.insert("mixedPort".into(), json!(mp));
+            }
+            if let Some(fpm) = patch.find_process_mode {
+                p.insert("findProcessMode".into(), json!(fpm));
             }
             if !p.is_empty() {
                 self.rpc.call("config.patch", Value::Object(p)).await?;

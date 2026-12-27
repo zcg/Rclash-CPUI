@@ -259,6 +259,8 @@ pub struct CoreConfig {
     pub mode: RoutingMode,
     pub log_level: LogLevel,
     pub tun: Option<TunConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find_process_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -276,6 +278,8 @@ pub struct CoreConfigPatch {
     pub mixed_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tun: Option<TunConfigPatch>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub find_process_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -641,7 +645,9 @@ pub struct ConnectionMetadata {
     pub source_port: SmolStr,
     pub destination_port: SmolStr,
     pub host: SmolStr,
+    #[serde(default, alias = "process")]
     pub process: SmolStr,
+    #[serde(default, rename = "processPath", alias = "process_path")]
     pub process_path: String,
     pub remote_destination: SmolStr,
 }
