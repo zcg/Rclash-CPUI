@@ -111,3 +111,19 @@ pub(crate) fn hide_console_window(cmd: &mut tokio::process::Command) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn hide_console_window(_cmd: &mut tokio::process::Command) {}
+
+static RUNTIME_WARNINGS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> = std::sync::OnceLock::new();
+
+pub fn emit_runtime_warning(msg: String) {
+    let slot = RUNTIME_WARNINGS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut v) = slot.lock() {
+        v.push(msg);
+    }
+}
+
+pub fn take_runtime_warnings() -> Vec<String> {
+    match RUNTIME_WARNINGS.get() {
+        Some(slot) => slot.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default(),
+        None => Vec::new(),
+    }
+}

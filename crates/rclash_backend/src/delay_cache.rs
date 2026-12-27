@@ -36,7 +36,7 @@ fn now_secs() -> u64 {
 
 impl DelayCache {
     pub fn load(paths: &AppPaths) -> Self {
-        let path = paths.profiles_dir().join("delay_cache.json");
+        let path = paths.config_dir.join("delay_cache.json");
         let data = fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<DelayCacheFile>(&s).ok())

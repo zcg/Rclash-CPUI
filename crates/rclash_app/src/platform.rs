@@ -523,6 +523,64 @@ pub fn open_url(url: &str) -> bool {
 }
 
 /// Copies plain text to the system clipboard. Best-effort on mobile.
+/// Offset of local wall-clock time from UTC, in seconds (including DST).
+pub fn local_utc_offset_secs() -> i64 {
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct SystemTime {
+            w_year: u16, w_month: u16, w_dow: u16, w_day: u16,
+            w_hour: u16, w_min: u16, w_sec: u16, w_ms: u16,
+        }
+        #[repr(C)]
+        struct TzInfo {
+            bias: i32,
+            std_name: [u16; 32],
+            std_date: SystemTime,
+            std_bias: i32,
+            dst_name: [u16; 32],
+            dst_date: SystemTime,
+            dst_bias: i32,
+        }
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(info: *mut TzInfo) -> u32;
+        }
+        unsafe {
+            let mut info: TzInfo = std::mem::zeroed();
+            let res = GetTimeZoneInformation(&mut info);
+            // Time zone bias is local = UTC - bias (minutes); 2 = DST active.
+            let bias_min = match res {
+                2 => info.bias + info.dst_bias,
+                _ => info.bias + info.std_bias,
+            };
+            -(bias_min as i64) * 60
+        }
+    }
+    #[cfg(unix)]
+    {
+        unsafe {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as libc::time_t)
+                .unwrap_or(0);
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                return 0;
+            }
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            { tm.tm_gmtoff }
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            { tm.tm_gmtoff }
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios")))]
+            { 0 }
+        }
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        0
+    }
+}
+
 pub fn copy_text(text: &str) -> bool {
     #[cfg(windows)]
     {

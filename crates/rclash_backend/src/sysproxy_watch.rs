@@ -17,6 +17,17 @@ mod imp {
     };
 
     const SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    /// Millis of the last system proxy write performed by this process (so our own registry
+    /// notifications never re-trigger a write loop).
+    pub static LAST_SELF_WRITE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    pub fn note_self_write() {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        LAST_SELF_WRITE_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+    }
 
     pub struct SysproxyWatchHandle {
         stop: Arc<AtomicBool>,
@@ -123,7 +134,14 @@ mod imp {
                             break;
                         }
                     }
-                    if !stop_thread.load(Ordering::SeqCst) {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let last_self = LAST_SELF_WRITE_MS.load(Ordering::Relaxed);
+                    if !stop_thread.load(Ordering::SeqCst)
+                        && now_ms.saturating_sub(last_self) > 2500
+                    {
                         on_change();
                     }
                 }
@@ -153,10 +171,13 @@ mod imp {
 }
 
 #[cfg(target_os = "windows")]
-pub use imp::{spawn, SysproxyWatchHandle};
+pub use imp::{note_self_write, spawn, SysproxyWatchHandle};
 
 #[cfg(not(target_os = "windows"))]
 pub struct SysproxyWatchHandle;
+
+#[cfg(not(target_os = "windows"))]
+pub fn note_self_write() {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn spawn<F>(_on_change: F) -> Option<SysproxyWatchHandle>

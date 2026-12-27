@@ -106,7 +106,7 @@ impl ConfigValidator for ConcordCliValidator {
                 if let Some(err) = report.error.as_deref().filter(|e| !e.trim().is_empty()) {
                     return Err(CoreError::Validation(format!("concord -t failed: {err}")));
                 }
-                let blocking: Vec<String> = report
+                let warnings: Vec<String> = report
                     .warnings
                     .iter()
                     .filter(|w| w.level != "info")
@@ -115,14 +115,12 @@ impl ConfigValidator for ConcordCliValidator {
                         format!("[{}] {} ({})", w.code.as_deref().unwrap_or("warning"), w.message, path)
                     })
                     .collect();
-                if !blocking.is_empty() {
-                    return Err(CoreError::Validation(format!(
-                        "配置预检发现 {} 项可能影响运行行为的告警，已拒绝下发并保留当前可用配置：
-{}",
-                        blocking.len(),
-                        blocking.into_iter().take(5).collect::<Vec<_>>().join("
-")
-                    )));
+                if !warnings.is_empty() {
+                    let preview = warnings.into_iter().take(3).collect::<Vec<_>>().join("; ");
+                    eprintln!("[rclash] Concord -t warnings (non-blocking): {preview}");
+                    crate::emit_runtime_warning(format!(
+                        "配置预检提示：部分字段未在当前平台生效（不影响启动）：{preview}"
+                    ));
                 }
             }
             Ok(())

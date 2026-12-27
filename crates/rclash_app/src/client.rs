@@ -916,6 +916,14 @@ impl Client {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_managed(&mut self) {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        self.start_managed_inner(false);
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.start_managed_mobile();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn start_managed_inner(&mut self, is_auto_retry: bool) {
         if std::env::args().any(|a| a == "--ui-preview") {
             self.health = Health::Connected;
             self.prefs.managed_mode_enabled = true;
@@ -940,7 +948,7 @@ impl Client {
         self.generation += 1;
         if let Some(t) = self.core_restart_task.take() { t.abort() }
         self.core_restart_attempts = 0;
-        if !self.auto_restart_in_progress {
+        if !is_auto_retry {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 self.core_crash_times.clear();
@@ -1011,7 +1019,7 @@ impl Client {
     }
 
     #[cfg(target_os = "android")]
-    pub fn start_managed(&mut self) {
+    fn start_managed_mobile(&mut self) {
         if self.health == Health::ManagedStarting {
             return;
         }
@@ -1059,7 +1067,7 @@ impl Client {
     }
 
     #[cfg(target_os = "ios")]
-    pub fn start_managed(&mut self) {
+    fn start_managed_mobile(&mut self) {
         self.last_error =
             Some("iOS 本地内核需通过 Network Extension 宿主，当前版本请使用远程端点。".into());
     }
@@ -1114,6 +1122,21 @@ impl Client {
             self.auto_restart_in_progress = false;
         }
         self.stop_telemetry();
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            let paths = self.paths.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                    paths,
+                    std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                );
+                let _ = proxy.clear_system_proxy();
+            });
+            if self.prefs.sysproxy_enabled {
+                self.prefs.sysproxy_enabled = false;
+                self.save_prefs();
+            }
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let Some(managed) = self.managed.take() {
             self.health = Health::ManagedStopping;
@@ -1359,9 +1382,8 @@ impl Client {
         }
         self.core_healthy_since = None;
         self.controller_fail_streak = self.controller_fail_streak.saturating_add(1);
-        if self.controller_fail_streak >= 3 {
-            self.controller_fail_streak = 0;
-            self.trigger_unresponsive_restart();
+        if self.controller_fail_streak == 5 {
+            self.health_error = Some("内核控制接口连续多次响应超时，内核可能繁忙或异常。请检查日志或手动重启内核。".into());
         }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1566,7 +1588,7 @@ impl Client {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let tod = secs % 86_400;
+        let tod = (secs as i64 + crate::platform::local_utc_offset_secs()).rem_euclid(86_400) as u64;
         let time = format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60);
         let id = self.msg_next_id;
         self.msg_next_id += 1;
@@ -1585,6 +1607,9 @@ impl Client {
     }
 
     fn harvest_messages(&mut self) {
+        for w in rclash_backend::take_runtime_warnings() {
+            self.push_message(crate::client::MsgKind::Error, w);
+        }
         if let Some(n) = self.notice.take() {
             self.msg_last_notice = Some(n.clone());
             self.push_message(MsgKind::Success, n);
@@ -1686,7 +1711,7 @@ impl Client {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Event::RestartCoreAfterExit => {
                     if matches!(self.health, Health::Error) {
-                        self.start_managed();
+                        self.start_managed_inner(true);
                     }
                 }
                 Event::TunRestart { error } => {
@@ -1951,9 +1976,8 @@ impl Client {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if let Some(ep) = effective_port {
                             if ep != self.prefs.managed_mixed_port {
-                                self.prefs.managed_mixed_port = ep;
+                                // Runtime-only shift: keep user's preferred port for next start.
                                 self.config.mixed_port = ep;
-                                self.save_prefs();
                                 self.notice = Some(format!("默认端口被占用，已自动切换到端口 {ep}"));
                                 if self.prefs.sysproxy_enabled {
                                     let paths = self.paths.clone();
@@ -3547,10 +3571,10 @@ impl Client {
             self.prefs.sysproxy_enabled = !self.prefs.sysproxy_enabled;
             return;
         }
+        let turning_on = !self.prefs.sysproxy_enabled;
         if self.sysproxy_busy
             || self.tun_busy
-            || !self.capabilities.can_control_sysproxy
-            || self.backend.is_none()
+            || (turning_on && (!self.capabilities.can_control_sysproxy || self.backend.is_none()))
         {
             return;
         }
@@ -3884,28 +3908,6 @@ impl Client {
         });
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn trigger_unresponsive_restart(&mut self) {
-        if !self.prefs.managed_mode_enabled || matches!(self.health, Health::ManagedStopping) {
-            return;
-        }
-        self.generation += 1;
-        self.stop_telemetry();
-        self.backend = None;
-        if let Some(task) = self.exit_task.take() {
-            task.abort();
-        }
-        let old = self.managed.take();
-        self.health = Health::Error;
-        self.health_error = Some("内核控制接口连续无响应，正在自动重启内核".into());
-        self.last_error = self.health_error.clone();
-        self.runtime_handle.spawn(async move {
-            if let Some(m) = old {
-                let _ = tokio::time::timeout(Duration::from_secs(6), m.stop_managed()).await;
-            }
-        });
-        self.schedule_core_restart();
-    }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn repair_sysproxy_drift(&mut self, now: Instant) {
@@ -3917,6 +3919,20 @@ impl Client {
         }
         self.sysproxy_repair_last = Some(now);
         if !self.prefs.managed_mode_enabled {
+            if self.prefs.sysproxy_enabled {
+                self.prefs.sysproxy_enabled = false;
+                self.save_prefs();
+            }
+            let paths = self.paths.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                    paths,
+                    std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                );
+                if proxy.is_dirty() {
+                    let _ = proxy.clear_system_proxy();
+                }
+            });
             return;
         }
         let port = if self.config.mixed_port > 0 {
@@ -3934,18 +3950,33 @@ impl Client {
                 paths,
                 std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
             );
-            match proxy.assess_ownership() {
-                rclash_backend::ProxyOwnership::Ours { .. } => {
+            let ours_at_right_port = matches!(
+                proxy.assess_ownership(),
+                rclash_backend::ProxyOwnership::Ours { port: op, .. } if op == port
+            );
+            match (proxy.assess_ownership(), ours_at_right_port) {
+                (rclash_backend::ProxyOwnership::Ours { .. }, true) => {
+                    // Already ours and matching active port: never rewrite registry.
+                    let _ = (&bypass, port);
+                }
+                (rclash_backend::ProxyOwnership::Ours { .. }, false) => {
+                    // Still owned by us (loopback), but port drifted from active core port -> update.
                     if enabled_pref {
                         let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
                     }
                 }
-                rclash_backend::ProxyOwnership::Unmanaged => {
+                (rclash_backend::ProxyOwnership::Unmanaged, _) => {
                     if enabled_pref {
-                        let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                        let cur = proxy.current_server().ok().flatten();
+                        let other_live = cur.as_ref().is_some_and(|(h, p)| {
+                            *p != port || !(h == "127.0.0.1" || h == "localhost")
+                        });
+                        if !other_live {
+                            let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                        }
                     }
                 }
-                rclash_backend::ProxyOwnership::External { .. } => {
+                (rclash_backend::ProxyOwnership::External { .. }, _) => {
                     // Another proxy client or a manual user edit owns the OS proxy now:
                     // drop our claim silently instead of fighting to overwrite it.
                     proxy.drop_ownership_files();

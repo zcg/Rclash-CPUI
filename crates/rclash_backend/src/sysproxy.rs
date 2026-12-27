@@ -962,6 +962,7 @@ mod os_impl {
         }
 
         fn apply_proxy(&self, host: &str, port: u16, bypass: &[String]) -> Result<(), CoreError> {
+            crate::sysproxy_watch::note_self_write();
             let wsub = to_wide(SUBKEY);
             let mut hkey: HKEY = std::ptr::null_mut();
             let rc =
@@ -987,6 +988,7 @@ mod os_impl {
         }
 
         fn restore_snapshot(&self, snapshot: &[NicProxySnapshot]) -> Result<(), CoreError> {
+            crate::sysproxy_watch::note_self_write();
             let wsub = to_wide(SUBKEY);
             let mut hkey: HKEY = std::ptr::null_mut();
             let rc =
@@ -1072,6 +1074,7 @@ mod os_impl {
         }
 
         fn restore_raw_windows(&self, raw_server: Option<&str>, pac_url: Option<&str>) {
+            crate::sysproxy_watch::note_self_write();
             let wsub = to_wide(SUBKEY);
             let mut hkey: HKEY = std::ptr::null_mut();
             if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wsub.as_ptr(), 0, KEY_WRITE, &mut hkey) }
