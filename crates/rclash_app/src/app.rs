@@ -372,7 +372,6 @@ impl App for RclashApp {
         {
             if self.tray.is_some() {
                 self.client.enter_lightweight();
-                crate::platform::reclaim_memory();
                 return true;
             }
             self.client.shutdown();

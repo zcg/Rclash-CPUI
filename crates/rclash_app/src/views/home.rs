@@ -229,8 +229,6 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                     {
                         app.client.enter_lightweight();
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        crate::platform::reclaim_memory();
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         ui.close_window();
                     }
                 }

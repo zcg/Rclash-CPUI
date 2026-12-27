@@ -1158,8 +1158,11 @@ impl Client {
         self.service_probes = ServiceProbeEntry::defaults();
         self.delays.clear();
         self.seed_cached_delays();
-        self.spawn_snapshot(generation, backend.clone());
-        self.spawn_telemetry(generation, backend);
+        if !self.lightweight {
+            self.spawn_snapshot(generation, backend.clone());
+            self.spawn_telemetry(generation, backend);
+        }
+        self.spawn_watchdog(generation);
         self.watch_exit(generation);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.prefs.sysproxy_enabled && !std::env::args().any(|a| a == "--ui-preview") {
@@ -1511,7 +1514,6 @@ impl Client {
             return;
         }
         self.lightweight = false;
-        while self.rx.try_recv().is_ok() {}
         if let Some(backend) = self.backend.clone() {
             let generation = self.generation;
             self.watchdog_last_tick = Instant::now();

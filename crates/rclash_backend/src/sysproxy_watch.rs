@@ -43,12 +43,12 @@ mod imp {
         use std::os::windows::io::AsRawHandle;
         unsafe {
             let change_raw = CreateEventW(std::ptr::null(), 0, 0, std::ptr::null());
-            if change_raw.is_null() || change_raw.is_invalid() {
+            if change_raw.is_null() || (change_raw as isize == -1) {
                 return None;
             }
             let change_evt = std::os::windows::io::OwnedHandle::from_raw_handle(change_raw);
             let stop_raw = CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
-            if stop_raw.is_null() || stop_raw.is_invalid() {
+            if stop_raw.is_null() || (stop_raw as isize == -1) {
                 return None;
             }
             let stop_event = std::os::windows::io::OwnedHandle::from_raw_handle(stop_raw);

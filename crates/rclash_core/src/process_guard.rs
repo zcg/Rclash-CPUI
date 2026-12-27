@@ -14,7 +14,7 @@ fn open_process_for_policy(pid: u32, extra: u32) -> Option<HANDLE> {
     }
     unsafe {
         let h = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION | extra, 0, pid);
-        if h.is_null() || h.is_invalid() {
+        if h.is_null() || (h as isize == -1) {
             None
         } else {
             Some(h)
@@ -48,7 +48,7 @@ impl CoreProcessGuard {
             };
             unsafe {
                 let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if raw_job.is_null() || raw_job.is_invalid() {
+                if raw_job.is_null() || (raw_job as isize == -1) {
                     CloseHandle(proc_h);
                     return None;
                 }
