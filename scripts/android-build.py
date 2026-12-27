@@ -2,6 +2,7 @@
 """One-command Android build helper for `just android-release` / `just android-debug`."""
 from __future__ import annotations
 
+import json as _json
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,10 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def json_str(v: str) -> str:
+    return _json.dumps(v)
 
 
 def main() -> None:
@@ -65,6 +70,27 @@ def main() -> None:
     env["TARGET_CXX"] = str(cxx)
     env["BINDGEN_EXTRA_CLANG_ARGS"] = f"--target={triple}{api} --sysroot={llvm_prebuilt.as_posix()}/sysroot"
 
+    # Build tiny .exe wrappers so concord-tsnet's build.rs (which rejects .cmd CC paths on Windows)
+    # can cross-compile libconcord_tsnet.so with cgo for Android.
+    if os.name == "nt" and not check_only:
+        tools_dir = ROOT / "target" / "tools"
+        tools_dir.mkdir(parents=True, exist_ok=True)
+        for suffix, clang_name in (("aarch64", "aarch64-linux-android24-clang.cmd"), ("x86_64", "x86_64-linux-android24-clang.cmd")):
+            clang_exe = str((llvm_bin / "clang.exe").resolve()).replace("\\", "/")
+            go_target = "aarch64-linux-android24" if suffix == "aarch64" else "x86_64-linux-android24"
+            exe_out = tools_dir / f"cc_{suffix}.exe"
+            src_go = tools_dir / f"cc_{suffix}.go"
+            tmpl = (ROOT / "scripts" / "cc-wrapper.go.tmpl").read_text(encoding="utf-8")
+            want = tmpl.replace("__CLANG_EXE__", clang_exe).replace("__ANDROID_TARGET__", go_target)
+            need = True
+            if exe_out.is_file() and src_go.is_file():
+                need = src_go.read_text(encoding="utf-8") != want
+            if need:
+                src_go.write_text(want, encoding="utf-8")
+                subprocess.run(["go", "build", "-ldflags=-s -w", "-o", str(exe_out), str(src_go)], check=True, cwd=ROOT)
+            # Point CC_<triple> at the wrapper only when compiling release artifacts (check skips Go build via no-op flag if desired).
+            env[f"CC_{triple.replace('-', '_')}"] = str(exe_out)
+
     flag = [] if debug else ["--release"]
     verb = "check" if check_only else "build"
     if check_only:
@@ -91,6 +117,14 @@ def main() -> None:
     jni_dir = ROOT / "packaging" / "mobile" / "android" / "app" / "build" / "rust" / abi
     jni_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(built_so, jni_dir / "librclash_app.so")
+    # Bundle libconcord_tsnet.so (lazy-loaded by Concord only when mesh.tailscale.enable=true).
+    build_root = ROOT / "target" / triple / sub / "build"
+    found = sorted(build_root.glob("concord-tsnet-*/out/libconcord_tsnet.so"), key=lambda p: p.stat().st_mtime) if build_root.is_dir() else []
+    if found:
+        shutil.copy2(found[-1], jni_dir / "libconcord_tsnet.so")
+        print(f"Bundled libconcord_tsnet.so from {found[-1]}")
+    else:
+        print("WARNING: libconcord_tsnet.so not found in build output; Tailscale on Android will be disabled")
     stl = llvm_prebuilt / "sysroot" / "usr" / "lib" / triple / "libc++_shared.so"
     if stl.is_file():
         shutil.copy2(stl, jni_dir / "libc++_shared.so")

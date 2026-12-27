@@ -615,12 +615,25 @@ fn run_core_and_tun(
     {
         let mut session = Session::open()?;
         init_core_session(&mut session, home)?;
-        session.call(
-            "config.apply",
-            json!({
-                "source": {"whole": {"path": profile_path.to_string_lossy()}},
-            }),
-        )?;
+        let mut whole = json!({"path": profile_path.to_string_lossy()});
+        if let Some(inb) = doc
+            .get("mesh")
+            .and_then(|m| m.get("tailscale"))
+            .and_then(|t| t.get("inbound"))
+        {
+            let tcp = inb
+                .get("tcp")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let udp = inb
+                .get("udp")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            whole["tailscaleInbound"] = json!({"tcp": tcp, "udp": udp});
+        }
+        session.call("config.apply", json!({"source": {"whole": whole}}))?;
     }
     if let Ok(mut session) = Session::open() {
         let _ = session.call("tun.stop", json!({}));
@@ -773,4 +786,143 @@ unsafe extern "system" fn native_vpn_denied(
         .unwrap_or_else(|_| "VPN permission denied".into());
     with_app_events(|ctx| emit(ctx, Event::AndroidCoreStopped));
     report_error(text);
+}
+
+/// Re-applies the running profile with updated `mesh.tailscale` settings via `config.apply`
+/// over the embedded FFI RPC, without restarting the Android VPN or its TUN descriptor.
+pub fn apply_tailscale_settings(
+    prefs: &rclash_core::config::TailscalePreferences,
+) -> Result<(), String> {
+    if CORE_INITIALIZED
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| *g))
+        != Some(true)
+    {
+        return Err("本地内核尚未启动，请先启动 VPN 再启用 Tailscale。".into());
+    }
+    let home = core_home();
+    let base_path = home.join("profile.yaml");
+    let base_yaml =
+        std::fs::read_to_string(&base_path).map_err(|e| format!("读取当前运行配置失败: {e}"))?;
+    let mut doc: Value =
+        serde_yaml_ng::from_str(&base_yaml).map_err(|e| format!("解析当前配置失败: {e}"))?;
+    let Some(map) = doc.as_object_mut() else {
+        return Err("当前配置格式无效".into());
+    };
+    let tcp: Vec<i64> = prefs.inbound_tcp.iter().map(|&p| i64::from(p)).collect();
+    let udp: Vec<i64> = prefs.inbound_udp.iter().map(|&p| i64::from(p)).collect();
+    if prefs.enable {
+        let mut ts = serde_json::Map::new();
+        ts.insert("enable".into(), json!(true));
+        for (k, v) in [
+            ("hostname", prefs.hostname.as_str()),
+            ("auth-key", prefs.auth_key.as_str()),
+            ("control-url", prefs.control_url.as_str()),
+            ("exit-node", prefs.exit_node.as_str()),
+            ("dialer-proxy", prefs.dialer_proxy.as_str()),
+        ] {
+            if !v.trim().is_empty() {
+                ts.insert(k.into(), json!(v.trim()));
+            }
+        }
+        ts.insert("ephemeral".into(), json!(prefs.ephemeral));
+        ts.insert("accept-routes".into(), json!(prefs.accept_routes));
+        ts.insert(
+            "exit-node-allow-lan-access".into(),
+            json!(prefs.exit_node_allow_lan_access),
+        );
+        ts.insert("inbound".into(), json!({"tcp": tcp, "udp": udp}));
+        map.insert("mesh".into(), json!({"tailscale": ts}));
+    } else {
+        map.remove("mesh");
+    }
+    let clean = serde_yaml_ng::to_string(&doc).map_err(|e| e.to_string())?;
+    let ts_apply = home.join("tailscale_apply.yaml");
+    std::fs::write(&ts_apply, clean.as_bytes()).map_err(|e| e.to_string())?;
+    let mut session = Session::open()?;
+    session.call(
+        "config.apply",
+        json!({
+            "source": {
+                "whole": {
+                    "path": ts_apply.to_string_lossy(),
+                    "tailscaleInbound": {"tcp": tcp, "udp": udp},
+                }
+            }
+        }),
+    )?;
+    Ok(())
+}
+
+/// Opens a URL in Android's default browser from native code via MainActivity.openUrl.
+pub fn open_url_android(url: &str) -> bool {
+    let Ok(b) = bridge() else { return false };
+    let Ok(mut env) = b.vm.attach_current_thread() else {
+        return false;
+    };
+    let Ok(jurl) = env.new_string(url) else {
+        return false;
+    };
+    // Load MainActivity via the stored class loader using activity context's class loader.
+    let activity_obj = b
+        .current_activity
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().and_then(|w| w.upgrade_local(&mut env).ok()))
+        .and_then(|o| o);
+    let cls_obj = if let Some(act) = activity_obj {
+        env.call_method(&act, "getClass", "()Ljava/lang/Class;", &[])
+            .and_then(|v| v.l())
+            .ok()
+    } else {
+        None
+    };
+    let Some(cls) = cls_obj else { return false };
+    let cls = unsafe { jni::objects::JClass::from_raw(cls.into_raw()) };
+    let r = env.call_static_method(
+        &cls,
+        "openUrl",
+        "(Ljava/lang/String;)Z",
+        &[JValue::Object(&jurl.into())],
+    );
+    match r {
+        Ok(v) => v.z().unwrap_or(false),
+        Err(_) => {
+            let _ = env.exception_clear();
+            false
+        }
+    }
+}
+
+/// Points Concord's lazy tsnet loader at the APK's read-only native library directory, so
+/// `libconcord_tsnet.so` is found reliably on Android 14+ without staging into writable files.
+pub fn configure_tsnet_lib_path(env: &mut JNIEnv, activity: &JObject) {
+    let dir = env
+        .call_method(
+            activity,
+            "getApplicationInfo",
+            "()Landroid/content/pm/ApplicationInfo;",
+            &[],
+        )
+        .and_then(|v| v.l())
+        .ok()
+        .and_then(|info| {
+            env.get_field(&info, "nativeLibraryDir", "Ljava/lang/String;")
+                .ok()
+                .and_then(|v| v.l().ok())
+        })
+        .and_then(|s| {
+            env.get_string(&jni::objects::JString::from(s))
+                .ok()
+                .map(|s| Into::<String>::into(s))
+        });
+    if let Some(dir) = dir {
+        if !dir.is_empty() {
+            let lib = format!("{dir}/libconcord_tsnet.so");
+            if std::path::Path::new(&lib).is_file() {
+                // SAFETY: called on the UI main thread during android_main before worker threads spawn.
+                unsafe { std::env::set_var("CONCORD_TSNET_LIB", &lib) };
+            }
+        }
+    }
 }

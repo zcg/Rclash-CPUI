@@ -14,6 +14,7 @@ pub mod profiles;
 pub mod proxies;
 pub mod rules;
 pub mod settings;
+pub mod tailscale;
 
 pub fn t<'a>(zh: bool, en: &'a str, zh_s: &'a str) -> &'a str {
     if zh {
@@ -364,6 +365,70 @@ fn icon_nav_button(
     }
 }
 
+fn ts_sidebar_row(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
+    let _ = zh;
+    let theme = ui.theme();
+    let selected = app.client.tailscale_page;
+    let bg = if selected {
+        theme.muted
+    } else {
+        theme.surface.alpha(0.0)
+    };
+    let fg = if selected {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
+    let ((), resp) = ui
+        .row()
+        .w_fill()
+        .h(28)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .rounded(theme.radius)
+        .bg(bg)
+        .hover(move |s| s.bg(theme.muted))
+        .children_with_response(|ui| {
+            ui.icon(IconName::Shield).size(16).text_color(fg);
+            ui.text("Tailscale").text_sm().text_color(fg);
+        });
+    if resp.clicked() {
+        app.client.tailscale_page = !app.client.tailscale_page;
+    }
+}
+
+fn ts_icon_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
+    let theme = ui.theme();
+    let selected = app.client.tailscale_page;
+    let bg = if selected {
+        theme.muted
+    } else {
+        theme.surface.alpha(0.0)
+    };
+    let fg = if selected {
+        theme.foreground
+    } else {
+        theme.muted_foreground
+    };
+    let ((), resp) = ui
+        .row()
+        .size(40, 34)
+        .rounded(theme.radius)
+        .bg(bg)
+        .hover(move |s| s.bg(theme.muted))
+        .center()
+        .children_with_response(|ui| {
+            ui.icon(IconName::Shield).size(17).text_color(fg);
+        });
+    if resp.hovered() {
+        ui.tooltip(&resp, "Tailscale");
+    }
+    if resp.clicked() {
+        app.client.tailscale_page = !app.client.tailscale_page;
+    }
+}
+
 fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let zh = app.is_zh();
     let theme = ui.theme();
@@ -437,6 +502,10 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                 ];
                 ui.column().w_fill().gap(4).items_center().children(|ui| {
                     for (i, nav) in pages.into_iter().enumerate() {
+                        if i == 3 {
+                            ts_icon_nav(app, ui);
+                            divider(ui);
+                        }
                         if i == 3 || i == 6 {
                             divider(ui);
                         }
@@ -457,6 +526,8 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
                             .icon(nav_icon(nav));
                     }
                 });
+                ui.container(Style::default().h(4)).children(|_| {});
+                ts_sidebar_row(app, ui, zh);
                 ui.sidebar_label(t(zh, "Observe", "观测"));
                 ui.column().w_fill().gap(2).children(|ui| {
                     for nav in [NavPage::Connections, NavPage::Rules, NavPage::Logs] {
@@ -481,6 +552,7 @@ fn sidebar(app: &mut RclashApp, ui: &mut Ui<'_>) {
             }
             if page != app.client.page {
                 app.client.page = page;
+                app.client.tailscale_page = false;
             }
 
             ui.spacer();
@@ -526,6 +598,36 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
         ui.column().w_fill().bg(theme.surface).children(|ui| {
             divider(ui);
             ui.column().w_fill().px(12).py(8).gap(4).children(|ui| {
+                {
+                    let ts_active = app.client.tailscale_page;
+                    let bg = if ts_active {
+                        theme.accent.alpha(0.16)
+                    } else {
+                        theme.muted
+                    };
+                    let fg = if ts_active {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    };
+                    let ((), resp) = ui
+                        .row()
+                        .w_fill()
+                        .py(10)
+                        .gap(8)
+                        .rounded(theme.radius)
+                        .bg(bg)
+                        .center()
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Shield).size(15).text_color(fg);
+                            ui.text(t(zh, "Tailscale mesh networking", "Tailscale 组网"))
+                                .text_sm()
+                                .text_color(fg);
+                        });
+                    if resp.clicked() {
+                        app.client.tailscale_page = true;
+                    }
+                }
                 for group in [[NavPage::Connections, NavPage::Rules, NavPage::Logs]] {
                     ui.row().w_fill().gap(8).children(|ui| {
                         for nav in group {
@@ -596,6 +698,7 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
                     });
                 if resp.clicked() {
                     app.client.page = nav;
+                    app.client.tailscale_page = false;
                 }
             }
             // 5th slot: Connections/Observe switcher entry that keeps all secondary pages reachable
@@ -640,6 +743,7 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
 fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     let zh = app.is_zh();
     let page = app.client.page;
+    let ts_page = app.client.tailscale_page;
     let theme = ui.theme();
     ui.column().w_fill().bg(theme.background).children(|ui| {
         ui.row()
@@ -649,7 +753,17 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .gap(10)
             .items_center()
             .children(|ui| {
-                if narrow && !NavPage::PRIMARY.contains(&page) {
+                if ts_page {
+                    if ui
+                        .button(t(zh, "Back", "返回"))
+                        .icon(IconName::ChevronLeft)
+                        .ghost()
+                        .small()
+                        .clicked()
+                    {
+                        app.client.tailscale_page = false;
+                    }
+                } else if narrow && !NavPage::PRIMARY.contains(&page) {
                     if ui
                         .button(t(zh, "Back", "返回"))
                         .icon(IconName::ChevronLeft)
@@ -660,7 +774,11 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                         app.client.page = page.primary();
                     }
                 }
-                ui.heading(nav_label(page, zh));
+                if ts_page {
+                    ui.heading(t(zh, "Tailscale", "Tailscale 组网"));
+                } else {
+                    ui.heading(nav_label(page, zh));
+                }
                 ui.spacer();
                 match app.client.health {
                     Health::Connected => {
@@ -691,6 +809,19 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
         .children(|ui| {
             page_header(app, ui, narrow);
             notices(app, ui, narrow);
+            if app.client.tailscale_page {
+                ui.scroll().w_fill().fill().children(|ui| {
+                    let pad = if narrow { 18 } else { 28 };
+                    let gap = if narrow { 24 } else { 32 };
+                    ui.column()
+                        .w_fill()
+                        .px(pad)
+                        .py(pad)
+                        .gap(gap)
+                        .children(|ui| tailscale::view(app, ui, narrow));
+                });
+                return;
+            }
             match app.client.page {
                 NavPage::Home | NavPage::Profiles | NavPage::Settings => {
                     ui.scroll().w_fill().fill().children(|ui| {

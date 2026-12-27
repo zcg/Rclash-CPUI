@@ -96,6 +96,16 @@ pub const MAX_LOGS: usize = 2000;
 /// Applies the engine feature matrix reported by `/version` (or the engine hint).
 fn apply_engine_features_for_host(caps: &mut BackendCapabilities, kind: &str) {
     caps.apply_engine_features(kind);
+    // Tailscale management is a local-device capability: only for locally managed cores or
+    // the Android embedded host, never a remote/external HTTP endpoint.
+    #[cfg(target_os = "android")]
+    {
+        caps.can_manage_tailscale = true;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !caps.is_managed {
+        caps.can_manage_tailscale = false;
+    }
     // The Android host talks to the embedded engine over the FFI protocol, which has no
     // rule-disable method (only Concord's HTTP controller route exposes it); keep the rule
     // toggle hidden there instead of failing when it is clicked.
@@ -172,6 +182,17 @@ pub enum Event {
     Preview {
         result: rclash_backend::PipelineOutcome,
     },
+    TailscaleStatus(rclash_core::config::TailscaleStatus),
+    TailscaleAction {
+        ok: bool,
+        message: String,
+    },
+    TailscalePingDone {
+        addr: String,
+        text: String,
+    },
+    TailscaleFallbackTick,
+    TailscaleFetchStatus,
     Prefs(Box<Preferences>),
     #[cfg(target_os = "android")]
     AndroidCoreReady {
@@ -383,6 +404,10 @@ pub struct Client {
     pub editor_dirty: bool,
     pub preview: Option<rclash_backend::PipelineOutcome>,
     pub preview_open: bool,
+    pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
+    pub tailscale_busy: bool,
+    pub tailscale_pings: HashMap<String, String>,
+    pub tailscale_page: bool,
     pub sub_name: String,
     pub sub_url: String,
     pub endpoint_name: String,
@@ -410,6 +435,7 @@ pub struct Client {
     telemetry_task: Option<tokio::task::JoinHandle<()>>,
     log_task: Option<tokio::task::JoinHandle<()>>,
     log_control_tx: Option<tokio::sync::watch::Sender<Option<LogLevel>>>,
+    tailscale_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     exit_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -560,7 +586,12 @@ impl Client {
             lightweight: false,
             telemetry_task: None,
             log_task: None,
+            tailscale_status: None,
+            tailscale_busy: false,
+            tailscale_pings: HashMap::new(),
+            tailscale_page: false,
             log_control_tx: None,
+            tailscale_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             exit_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -866,7 +897,8 @@ impl Client {
             return;
         };
         let store = ProfileStore::new(self.paths.clone());
-        let yaml = match store.read_profile_yaml(&profile) {
+        let raw_yaml = store.read_profile_yaml(&profile).map_err(|e| e.to_string());
+        let yaml = match inject_tailscale_into_yaml(raw_yaml, &self.prefs.tailscale) {
             Ok(yaml) => yaml,
             Err(err) => {
                 self.last_error = Some(if zh {
@@ -1161,6 +1193,9 @@ impl Client {
         if let Some(task) = self.log_task.take() {
             task.abort();
         }
+        if let Some(task) = self.tailscale_task.take() {
+            task.abort();
+        }
     }
 
     fn spawn_telemetry(&mut self, generation: u64, backend: Arc<dyn CoreBackend>) {
@@ -1211,7 +1246,12 @@ impl Client {
                 }
             }
         }));
-        self.spawn_log_stream(generation, backend);
+        self.spawn_log_stream(generation, backend.clone());
+        if self.capabilities.can_manage_tailscale && self.prefs.tailscale.enable {
+            self.spawn_tailscale_watch(backend);
+        } else {
+            self.tailscale_status = None;
+        }
     }
 
     /// Owns the log WebSocket lifecycle independently from traffic/memory/connection streams.
@@ -1427,6 +1467,9 @@ impl Client {
                     }
                 }
                 Event::WatchdogTick { generation } => {
+                    if self.tailscale_page && self.prefs.tailscale.enable {
+                        self.spawn_tailscale_status_fetch();
+                    }
                     self.handle_watchdog_tick(generation);
                 }
                 Event::CapabilityResult {
@@ -1695,6 +1738,31 @@ impl Client {
                 Event::Preview { result } => {
                     self.preview = Some(result);
                     self.preview_open = true;
+                }
+                Event::TailscaleStatus(st) => {
+                    self.tailscale_status = Some(st);
+                }
+                Event::TailscaleFallbackTick => {
+                    self.refresh_tailscale_fallback_from_logs();
+                }
+                Event::TailscaleFetchStatus => {
+                    self.refresh_tailscale_status();
+                }
+                Event::TailscalePingDone { addr, text } => {
+                    self.tailscale_pings.insert(addr, text);
+                }
+                Event::TailscaleAction { ok, message } => {
+                    self.tailscale_busy = false;
+                    if ok {
+                        self.notice = Some(message);
+                        if let Some(backend) = self.backend.clone() {
+                            self.spawn_tailscale_watch(backend);
+                        }
+                        self.refresh();
+                    } else {
+                        self.last_error = Some(message);
+                        self.notice = None;
+                    }
                 }
             }
         }
@@ -2280,6 +2348,243 @@ impl Client {
             }
             Err(err) => self.last_error = Some(err.to_string()),
         }
+    }
+
+    fn spawn_tailscale_watch(&mut self, backend: Arc<dyn CoreBackend>) {
+        if let Some(task) = self.tailscale_task.take() {
+            task.abort();
+        }
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.tailscale_task = Some(self.runtime_handle.spawn(async move {
+            let mut stream = backend.tailscale_watch();
+            while let Some(st) = stream.next().await {
+                emit(&tx, &waker, Event::TailscaleStatus(st));
+            }
+        }));
+    }
+
+    pub fn apply_tailscale(&mut self, next: rclash_core::config::TailscalePreferences) {
+        if let Err(msg) = next.validate() {
+            self.last_error = Some(msg);
+            return;
+        }
+        self.prefs.tailscale = next.clone();
+        self.save_prefs();
+        if !next.enable {
+            self.tailscale_status = None;
+        }
+        let Some(backend) = self.backend.clone() else {
+            self.notice = Some("Tailscale 设置已保存，启动代理内核后生效".into());
+            return;
+        };
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let is_http_only = self
+            .managed
+            .as_ref()
+            .is_some_and(|m| m.concord_ipc_client().is_none());
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        let is_http_only = false;
+
+        if is_http_only {
+            // Legacy `concord run` HTTP mode: hot restart via start_managed() rebuilds
+            // runtime_config.yaml from prefs.tailscale and keeps ownership consistent.
+            self.last_error = None;
+            self.notice = Some("正在应用 Tailscale 配置…".into());
+            self.start_managed();
+            return;
+        }
+
+        self.tailscale_busy = true;
+        self.last_error = None;
+        let zh = matches!(
+            self.prefs.effective_locale(),
+            rclash_core::config::SupportedLocale::ZhCn
+        );
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            match backend.tailscale_apply_prefs(next.clone()).await {
+                Ok(()) => {
+                    let msg = if next.enable {
+                        if zh {
+                            "Tailscale 设置已应用".into()
+                        } else {
+                            "Tailscale settings applied".into()
+                        }
+                    } else {
+                        if zh {
+                            "Tailscale 已关闭".into()
+                        } else {
+                            "Tailscale disabled".into()
+                        }
+                    };
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::TailscaleAction {
+                            ok: true,
+                            message: msg,
+                        },
+                    );
+                }
+                Err(e) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: false,
+                        message: format!("Tailscale 应用失败: {e}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    pub fn set_tailscale_enabled(&mut self, enable: bool) {
+        let mut next = self.prefs.tailscale.clone();
+        next.enable = enable;
+        self.apply_tailscale(next);
+    }
+
+    fn spawn_tailscale_status_fetch(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            if let Ok(st) = backend.tailscale_status().await {
+                emit(&tx, &waker, Event::TailscaleStatus(st));
+            } else {
+                emit(&tx, &waker, Event::TailscaleFallbackTick);
+            }
+        });
+    }
+
+    fn refresh_tailscale_fallback_from_logs(&mut self) {
+        let mut st =
+            self.tailscale_status
+                .clone()
+                .unwrap_or_else(|| rclash_core::config::TailscaleStatus {
+                    state: "running".into(),
+                    ..Default::default()
+                });
+        let mut found_login = false;
+        for entry in self.logs.iter() {
+            if !entry.payload.contains("Tailscale") && !entry.payload.contains("tailscale") {
+                continue;
+            }
+            let line = &entry.payload;
+            if let Some(pos) = line.find("https://") {
+                let tail = &line[pos..];
+                let end = tail
+                    .find(|c: char| c.is_whitespace() || c == ')')
+                    .unwrap_or(tail.len());
+                let url = tail[..end].to_owned();
+                if url.contains("login.") || url.contains("/a/") {
+                    st.state = "needsLogin".into();
+                    st.login_state = "ready".into();
+                    st.login_url = Some(url);
+                    found_login = true;
+                }
+            }
+            if !found_login && line.contains("state: Running") {
+                st.state = "running".into();
+            }
+        }
+        self.tailscale_status = Some(st);
+    }
+
+    pub fn refresh_tailscale_status(&mut self) {
+        self.spawn_tailscale_status_fetch();
+    }
+
+    pub fn tailscale_login(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            self.last_error = Some("请先启动代理内核".into());
+            return;
+        };
+        self.tailscale_busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            match backend.tailscale_login().await {
+                Ok(()) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: true,
+                        message: "正在向控制服务器请求登录链接…".into(),
+                    },
+                ),
+                Err(e) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: false,
+                        message: format!("请求登录失败: {e}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    pub fn tailscale_logout(&mut self) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.tailscale_busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            match backend.tailscale_logout().await {
+                Ok(()) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: true,
+                        message: "已退出 Tailscale 登录".into(),
+                    },
+                ),
+                Err(e) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: false,
+                        message: format!("登出失败: {e}"),
+                    },
+                ),
+            }
+        });
+    }
+
+    pub fn tailscale_ping(&mut self, addr: String) {
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.tailscale_pings.insert(addr.clone(), "…".into());
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            match backend.tailscale_ping(addr.clone()).await {
+                Ok((ms, path, via)) => {
+                    let text = if via.is_empty() {
+                        format!("{ms} ms · {path}")
+                    } else {
+                        format!("{ms} ms · {path} ({via})")
+                    };
+                    emit(&tx, &waker, Event::TailscalePingDone { addr, text });
+                }
+                Err(_) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscalePingDone {
+                        addr,
+                        text: "超时 / 不可达".into(),
+                    },
+                ),
+            }
+        });
     }
 
     pub fn run_preview(&mut self) {
@@ -3282,4 +3587,60 @@ fn current_bound_interface(prefs: &Preferences) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .or_else(rclash_backend::best_egress_interface_name)
+}
+
+#[cfg(target_os = "android")]
+fn inject_tailscale_into_yaml(
+    raw: Result<String, String>,
+    ts: &rclash_core::config::TailscalePreferences,
+) -> Result<String, String> {
+    let yaml = raw?;
+    if !ts.enable {
+        return Ok(yaml);
+    }
+    let mut doc: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&yaml).map_err(|e| e.to_string())?;
+    let Some(map) = doc.as_mapping_mut() else {
+        return Ok(yaml.to_owned());
+    };
+    use serde_yaml_ng::{Mapping, Value};
+    let mut ts_map = Mapping::new();
+    let ins = |m: &mut Mapping, k: &str, v: Value| {
+        m.insert(Value::String(k.into()), v);
+    };
+    ins(&mut ts_map, "enable", Value::Bool(true));
+    for (k, v) in [
+        ("hostname", &ts.hostname),
+        ("auth-key", &ts.auth_key),
+        ("control-url", &ts.control_url),
+        ("exit-node", &ts.exit_node),
+        ("dialer-proxy", &ts.dialer_proxy),
+    ] {
+        if !v.trim().is_empty() {
+            ins(&mut ts_map, k, Value::String(v.trim().into()));
+        }
+    }
+    ins(&mut ts_map, "ephemeral", Value::Bool(ts.ephemeral));
+    ins(&mut ts_map, "accept-routes", Value::Bool(ts.accept_routes));
+    ins(
+        &mut ts_map,
+        "exit-node-allow-lan-access",
+        Value::Bool(ts.exit_node_allow_lan_access),
+    );
+    let seq = |ports: &[u16]| {
+        Value::Sequence(
+            ports
+                .iter()
+                .map(|p| Value::Number(u64::from(*p).into()))
+                .collect(),
+        )
+    };
+    let mut inb = Mapping::new();
+    ins(&mut inb, "tcp", seq(&ts.inbound_tcp));
+    ins(&mut inb, "udp", seq(&ts.inbound_udp));
+    ins(&mut ts_map, "inbound", Value::Mapping(inb));
+    let mut mesh = Mapping::new();
+    ins(&mut mesh, "tailscale", Value::Mapping(ts_map));
+    ins(map, "mesh", Value::Mapping(mesh));
+    serde_yaml_ng::to_string(&doc).map_err(|e| e.to_string())
 }

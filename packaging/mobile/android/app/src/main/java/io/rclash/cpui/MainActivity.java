@@ -1,5 +1,6 @@
 package io.rclash.cpui;
 
+import android.content.Context;
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.Bundle;
@@ -66,6 +67,30 @@ public class MainActivity extends CpuiActivity {
                 int n;
                 while ((n = in.read(buf)) != -1) os.write(buf, 0, n);
             } catch (Exception ignored) {}
+        }
+    }
+
+    public static boolean openUrl(String url) {
+        try {
+            Context ctx = appContext();
+            if (ctx == null) return false;
+            Intent i = new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(url));
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(i);
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static Context appContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            java.lang.reflect.Method m = at.getDeclaredMethod("currentApplication");
+            android.app.Application app = (android.app.Application) m.invoke(null);
+            return app == null ? null : app.getApplicationContext();
+        } catch (Exception e) {
+            return null;
         }
     }
 

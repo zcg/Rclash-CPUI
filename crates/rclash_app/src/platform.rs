@@ -530,3 +530,64 @@ mod tests {
         assert!(plist.contains("<key>RunAtLoad</key>"));
     }
 }
+
+/// Opens a URL in the system default browser (used for Tailscale login links).
+pub fn open_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn().is_ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn().is_ok()
+    }
+    #[cfg(target_os = "android")]
+    {
+        crate::android_vpn::open_url_android(url)
+    }
+}
+
+/// Copies plain text to the system clipboard. Best-effort on mobile.
+pub fn copy_text(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let Ok(mut child) = std::process::Command::new("clip")
+            .stdin(std::process::Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            // clip.exe expects UTF-16LE BOM on Windows for non-ASCII; ASCII URLs work with plain bytes too.
+            let mut utf16: Vec<u8> = vec![0xff, 0xfe];
+            for u in text.encode_utf16() {
+                utf16.extend_from_slice(&u.to_le_bytes());
+            }
+            let _ = stdin.write_all(&utf16);
+            drop(stdin);
+        }
+        return child.wait().map(|s| s.success()).unwrap_or(false);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}

@@ -52,6 +52,7 @@ fn android_main(android: cpui::AndroidApp) {
             if let Ok(vm_ref) = &vm_holder {
                 if let Ok(mut env) = vm_ref.get_env() {
                     let activity = jni::objects::JObject::from_raw(act_ptr);
+                    crate::android_vpn::configure_tsnet_lib_path(&mut env, &activity);
                     if let Err(err) =
                         crate::android_vpn::init_jni_store(&mut env, &activity, vm_ptr)
                     {

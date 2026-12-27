@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_yaml_ng.workspace = true
 rclash_core = { path = "../rclash_core" }
 rclash_state = { path = "../rclash_state" }
 rclash_backend = { path = "../rclash_backend" }
@@ -32,7 +33,6 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAppl
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 libc = "0.2"
-serde_yaml_ng.workspace = true
 concord-android = { git = "https://github.com/concord-net/concord", rev = "fcd534e14290150415c52bff02509ad330499105" }
 concord-ffi = { git = "https://github.com/concord-net/concord", rev = "fcd534e14290150415c52bff02509ad330499105" }
 

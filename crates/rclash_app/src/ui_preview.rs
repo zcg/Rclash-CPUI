@@ -296,6 +296,7 @@ impl CoreBackend for PreviewBackend {
             can_query_dns: true,
             can_inspect_connections: true,
             can_healthcheck_providers: true,
+            can_manage_tailscale: true,
         }
     }
 

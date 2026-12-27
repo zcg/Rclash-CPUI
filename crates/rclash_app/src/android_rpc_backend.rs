@@ -11,6 +11,7 @@ use crate::android_vpn::ensure_core;
 use concord_ffi::{concord_close, concord_open_callback, concord_send};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
+use futures::StreamExt;
 use rclash_core::capabilities::BackendCapabilities;
 use rclash_core::error::CoreError;
 use rclash_core::models::{
@@ -1130,6 +1131,7 @@ impl CoreBackend for AndroidRpcBackend {
         // The embedded FFI exposes Concord's DNS and provider methods; rule disable has no RPC.
         c.apply_engine_features("concord");
         c.can_disable_rules = false;
+        c.can_manage_tailscale = true;
         c
     }
 
@@ -1400,6 +1402,87 @@ impl CoreBackend for AndroidRpcBackend {
         })
     }
 
+    fn tailscale_status(
+        &self,
+    ) -> BoxFuture<'_, Result<rclash_core::config::TailscaleStatus, CoreError>> {
+        self.tailscale_status_inner()
+    }
+
+    fn tailscale_watch(&self) -> BoxStream<'static, rclash_core::config::TailscaleStatus> {
+        let rpc = Arc::clone(&self.rpc);
+        Box::pin(
+            futures::stream::once(futures::future::ready(())).flat_map(move |_| {
+                let rpc = Arc::clone(&rpc);
+                let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let Ok((_guard, mut rx)) = rpc
+                        .open_sub(
+                            "mesh.watch",
+                            json!({"network": "tailscale", "credit": 16, "maxBatchMs": 100}),
+                        )
+                        .await
+                    else {
+                        let mut itv = tokio::time::interval(Duration::from_secs(3));
+                        loop {
+                            itv.tick().await;
+                            if let Ok(v) = rpc
+                                .call("mesh.status", json!({"network": "tailscale"}))
+                                .await
+                            {
+                                if out_tx.send(ts_status_from_value(&v)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    };
+                    while let Some(v) = rx.recv().await {
+                        if let Some(snap) = v.get("__snapshot") {
+                            if out_tx.send(ts_status_from_value(snap)).is_err() {
+                                break;
+                            }
+                        } else if let Some(data) = v
+                            .get("data")
+                            .and_then(|d| d.as_array())
+                            .and_then(|a| a.last())
+                        {
+                            if out_tx.send(ts_status_from_value(data)).is_err() {
+                                break;
+                            }
+                        } else if v.get("network").is_some() {
+                            if out_tx.send(ts_status_from_value(&v)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+                futures::stream::unfold(
+                    out_rx,
+                    |mut rx| async move { rx.recv().await.map(|v| (v, rx)) },
+                )
+            }),
+        )
+    }
+
+    fn tailscale_login(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        self.tailscale_action_inner("mesh.login")
+    }
+    fn tailscale_logout(&self) -> BoxFuture<'_, Result<(), CoreError>> {
+        self.tailscale_action_inner("mesh.logout")
+    }
+    fn tailscale_ping(
+        &self,
+        addr: String,
+    ) -> BoxFuture<'_, Result<(u64, String, String), CoreError>> {
+        self.tailscale_ping_inner(addr)
+    }
+    fn tailscale_apply_prefs(
+        &self,
+        prefs: rclash_core::config::TailscalePreferences,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        self.tailscale_apply_inner(prefs)
+    }
+
     fn healthcheck_provider(&self, name: String) -> BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
             self.rpc
@@ -1547,5 +1630,169 @@ fn notify_log_gate_changed() {
     let tx = LOG_WAKE_TX.lock().ok().and_then(|slot| slot.clone());
     if let Some(tx) = tx {
         let _ = tx.send(());
+    }
+}
+
+impl AndroidRpcBackend {
+    pub(crate) fn tailscale_status_inner(
+        &self,
+    ) -> BoxFuture<'_, Result<rclash_core::config::TailscaleStatus, CoreError>> {
+        Box::pin(async move {
+            let v = self
+                .rpc
+                .call("mesh.status", json!({"network": "tailscale"}))
+                .await?;
+            Ok(crate::android_rpc_backend::ts_status_from_value(&v))
+        })
+    }
+
+    pub(crate) fn tailscale_action_inner(
+        &self,
+        method: &'static str,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            self.rpc
+                .call(method, json!({"network": "tailscale"}))
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn tailscale_ping_inner(
+        &self,
+        addr: String,
+    ) -> BoxFuture<'_, Result<(u64, String, String), CoreError>> {
+        Box::pin(async move {
+            let v = self
+                .rpc
+                .call_timeout(
+                    "mesh.ping",
+                    json!({"network": "tailscale", "addr": addr, "timeoutMs": 5000}),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            let us = v.get("latencyUs").and_then(|x| x.as_u64()).unwrap_or(0);
+            let path = match v.get("path").and_then(|x| x.as_str()).unwrap_or("direct") {
+                "relay" => "DERP",
+                "peer" => "Peer",
+                _ => "Direct",
+            }
+            .to_owned();
+            let via = v
+                .get("via")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_owned();
+            Ok((us / 1000, path, via))
+        })
+    }
+
+    pub(crate) fn tailscale_apply_inner(
+        &self,
+        prefs: rclash_core::config::TailscalePreferences,
+    ) -> BoxFuture<'_, Result<(), CoreError>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::android_vpn::apply_tailscale_settings(&prefs)
+            })
+            .await
+            .map_err(|e| rpc_err(format!("task join: {e}")))?
+            .map_err(CoreError::Transport)?;
+            Ok(())
+        })
+    }
+}
+
+pub(crate) fn ts_status_from_value(v: &Value) -> rclash_core::config::TailscaleStatus {
+    use rclash_core::config::{TailscalePeer, TailscaleStatus};
+    let login = v.get("login").cloned().unwrap_or(Value::Null);
+    let peer = |p: &Value| TailscalePeer {
+        id: p.get("id").and_then(|x| x.as_str()).unwrap_or("").into(),
+        name: p.get("name").and_then(|x| x.as_str()).unwrap_or("").into(),
+        dns_name: p
+            .get("dnsName")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .into(),
+        addrs: p
+            .get("addrs")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        os: p.get("os").and_then(|x| x.as_str()).unwrap_or("").into(),
+        online: p.get("online").and_then(|x| x.as_bool()).unwrap_or(false),
+        exit_option: p
+            .get("exitOption")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        last_seen: p.get("lastSeen").and_then(|x| x.as_i64()).unwrap_or(0),
+        routes: p
+            .get("routes")
+            .and_then(|x| x.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        rx: p.get("rx").and_then(|x| x.as_u64()).unwrap_or(0),
+        tx: p.get("tx").and_then(|x| x.as_u64()).unwrap_or(0),
+    };
+    let own = v.get("own").filter(|x| !x.is_null());
+    TailscaleStatus {
+        state: v
+            .get("state")
+            .and_then(|s| s.as_str())
+            .unwrap_or("stopped")
+            .into(),
+        login_state: login
+            .get("state")
+            .and_then(|s| s.as_str())
+            .unwrap_or("idle")
+            .into(),
+        login_url: login
+            .get("url")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        login_error: login
+            .get("error")
+            .and_then(|s| s.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        error: v.get("error").and_then(|s| s.as_str()).unwrap_or("").into(),
+        tailnet_name: v.get("name").and_then(|s| s.as_str()).unwrap_or("").into(),
+        own_ip: own
+            .and_then(|p| p.get("addrs"))
+            .and_then(|a| a.get(0))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .into(),
+        own_name: own
+            .and_then(|p| p.get("name"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .into(),
+        own_hostname: own
+            .and_then(|p| p.get("dnsName"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim_end_matches('.')
+            .into(),
+        exit_node: v
+            .get("exitNode")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .into(),
+        peers: v
+            .get("peers")
+            .and_then(|a| a.as_array())
+            .map(|arr| arr.iter().map(peer).collect())
+            .unwrap_or_default(),
     }
 }

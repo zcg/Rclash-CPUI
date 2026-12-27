@@ -430,6 +430,10 @@ fn capabilities_section(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             caps.can_healthcheck_providers,
         ),
         (
+            t(zh, "Tailscale mesh networking", "Tailscale 异地组网"),
+            caps.can_manage_tailscale,
+        ),
+        (
             t(
                 zh,
                 "Runtime config patch (mode / TUN)",
