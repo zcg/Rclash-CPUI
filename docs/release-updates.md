@@ -305,3 +305,30 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 ### 安装提示
 - **Windows**：先退出正在运行的 Rclash-CPUI（托盘 → 退出）再运行 `setup.exe` 覆盖安装。安装后在「设置 → TUN 系统服务」点一次「安装」以将系统服务升级到支持 IPC 实时控制的版本。
 - **Android**：versionCode 9，可直接覆盖安装 `arm64-v8a` APK（真机推荐）。
+
+## Rclash-CPUI v0.2.8-beta.12（正式版：Tailscale 组网收敛修复 + 全端稳定版）
+
+本版为**正式 Release**（已设为 Latest），替代之前所有 beta 测试版本，包含 Tailscale 异地组网全部能力及完整审查收敛。
+
+### 登录交互流程（一次授权、长期记住）
+- **凭证持久化**：登录成功后设备凭证保存在内核目录 `tailscale/tailscaled.state`，只要不勾「临时设备」、不点「退出登录」，重启 App / 电脑均免重新登录。
+- **顺滑授权流程**：开启 Tailscale → 界面自动展示授权链接卡片（「在浏览器打开」一键拉起浏览器授权 + 「复制链接」备用）→ 你在 Tailscale 网页授权完成后，App 在数秒内自动检测转为绿色「已连接」，显示本机 `100.x` IP 并自动拉取设备列表与 Exit Node 列表，无需再点额外按钮。
+- 授权链接过期或首次没显示时，点「重新获取登录链接」通过热重载刷新配置并在后台轮询状态与日志自动抓取新链接。
+
+### 稳定性根因修复（针对实测反馈）
+- **修复 `Tailscale 应用失败: runtime config path unknown`**：所有热重载配置统一基于 App 自有可写的 `runtime_config.yaml` 生成；IPC 模式写入 App 自有目录下的 `applied_profile.yaml` 再应用，HTTP 模式直接以 YAML 内容（`payload`）提交内核热重载，**彻底消除 SYSTEM 隔离目录权限和路径找不到问题**。
+- **修复点击「重新获取登录链接」后永远卡在「正在启动内核」**：Tailscale 相关配置和登录请求**全部改为热重载（不调用重启内核 `start_managed`）**；同时加入 40 秒启动超时保护，异常卡住会自动复位。
+- **启动失败不再擅自关闭用户的 TUN 开关**：保留你的 TUN 偏好，仅提示具体错误原因。
+- **日志级别低时也能识别已登录**：结合 `tailscale/tailscaled.state` 状态文件与内核日志双重判定登录状态。
+- **Tailscale 成为真正的顶级页面**：侧栏直接选中高亮，无多余「返回」按钮，无重复大标题；未启用时侧栏图标文字为灰色，开启后点亮并显示 `ON` 徽标；非 Concord 内核明确提示不支持且开关置灰。
+
+### Tailscale 完整功能
+- 支持 AuthKey / 浏览器授权登录、自定义设备名、临时设备、退出登录、自建控制服务器（Headscale / 自定义 Control URL）。
+- 支持 **Exit Node** 一键选择与取消、允许访问本地局域网、接收子网路由、入站 TCP/UDP 端口白名单、**拨号代理**（控制面与 DERP 中继走代理）。
+- 实时设备列表（IP、系统、在线状态、Exit Node 标识）与单设备 **Ping**（区分 Direct P2P 打洞 / DERP 中继及延迟）。
+- **默认关闭不占内存**：关闭时不加载 `concord_tsnet.dll` / `libconcord_tsnet.so`。
+- **Windows** 打包官方预编译 `concord_tsnet.dll` 与升级后的 `rclash_service.exe`；**Android** 打包源码编译的 `libconcord_tsnet.so`（arm64 真机优先，x86_64 附带）。
+
+### 安装提示
+- **Windows**：先退出 Rclash-CPUI（托盘 → 退出）再运行 `setup.exe`。如需 TUN 下的实时状态/Ping/热切换，请在「设置 → TUN 系统服务」点一次「安装」升级服务（不升级也能用 HTTP 热重载正常工作）。
+- **Android**：versionCode 10，直接覆盖安装 arm64-v8a APK。

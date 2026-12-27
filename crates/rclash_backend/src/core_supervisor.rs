@@ -1568,8 +1568,10 @@ impl ManagedCoreBackend {
         ipc: Option<Arc<crate::concord_ipc::ConcordIpcClient>>,
         runtime_config_path: Option<PathBuf>,
     ) -> Self {
-        if let Ok(mut slot) = self.concord_ipc.lock() {
-            *slot = ipc;
+        if let Some(ipc_val) = ipc {
+            if let Ok(mut slot) = self.concord_ipc.lock() {
+                *slot = Some(ipc_val);
+            }
         }
         if let Some(p) = runtime_config_path.clone() {
             if let Ok(mut slot) = self.user_runtime_config_path.lock() {
@@ -1620,7 +1622,6 @@ impl ManagedCoreBackend {
         pid: u32,
         isolated_runtime_dir: PathBuf,
     ) -> Self {
-        let apply_file = isolated_runtime_dir.join("applied_profile.yaml");
         let user_rt = isolated_runtime_dir
             .parent()
             .and_then(|p| p.parent())
@@ -1636,7 +1637,7 @@ impl ManagedCoreBackend {
             }))),
             elevated: true,
             concord_ipc: Arc::new(std::sync::Mutex::new(None)),
-            runtime_config_path: Arc::new(std::sync::Mutex::new(Some(apply_file))),
+            runtime_config_path: Arc::new(std::sync::Mutex::new(user_rt.clone())),
             core_home_dir: Arc::new(std::sync::Mutex::new(Some(isolated_runtime_dir))),
             user_runtime_config_path: Arc::new(std::sync::Mutex::new(user_rt)),
         }
@@ -1705,76 +1706,33 @@ impl ManagedCoreBackend {
 
     pub async fn reload_runtime(&self, yaml: &str) -> Result<(), CoreError> {
         if let Some(ipc) = self.concord_ipc_client() {
-            if self.elevated {
-                // Elevated core runs from a SYSTEM-owned isolated dir: let rclash_service write
-                // `runtime_config.yaml` into that dir (as SYSTEM), then apply it via IPC.
-                let mut svc = ServiceIpcClient::connect_default().await?;
-                svc.reload_config(yaml.to_owned()).await?;
-                // reload_config's service handler skips HTTP PUT in IPC mode; locate the file.
-                let dir = self.core_home_dir.lock().ok().and_then(|g| g.clone());
-                if let Some(d) = dir {
-                    let path_in_home = d.join("runtime_config.yaml");
-                    return crate::concord_ipc::apply_existing_file_via_ipc(
-                        &ipc,
-                        &path_in_home,
-                        self.client.endpoint(),
-                    )
-                    .await;
-                }
-            }
-            let p = self
+            // App-owned runtime dir is always writable by App and readable by the core.
+            let stage_dir = self
                 .user_runtime_config_path
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
-                .and_then(|p| p.parent().map(|d| d.join("applied_profile.yaml")))
-                .unwrap_or_else(|| std::env::temp_dir().join("applied_profile.yaml"));
+                .and_then(|p| p.parent().map(PathBuf::from))
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&stage_dir);
+            let apply_file = stage_dir.join("applied_profile.yaml");
             return crate::concord_ipc::apply_yaml_text_via_ipc(
                 &ipc,
-                &p,
+                &apply_file,
                 yaml,
                 self.client.endpoint(),
             )
             .await;
         }
-        let mut guard = self.runtime.lock().await;
-        match guard.as_mut() {
-            Some(ManagedRuntimeHandle::ServiceElevated { ipc, .. }) => {
-                // Service writes atomically into the isolated runtime dir and preserves controller override.
-                ipc.reload_config(yaml.to_owned()).await
-            }
-            Some(ManagedRuntimeHandle::Unprivileged(sup)) => {
-                let target = &sup.config().runtime_config_path;
-                let parent = target
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(std::env::temp_dir);
-                let tmp = parent.join(format!(".runtime_reload_{}.tmp", std::process::id()));
-                std::fs::write(&tmp, yaml)?;
-                std::fs::rename(&tmp, target)?;
-                sup.reload_config(target).await
-            }
-            None => {
-                let body = serde_json::json!({ "payload": yaml });
-                // Fallback: send raw YAML body (mihomo supports raw YAML in PUT /configs body).
-                let raw = body["payload"].as_str().unwrap_or("").as_bytes().to_vec();
-                let tmp = std::env::temp_dir().join(format!(
-                    "rclash_fallback_reload_{}.yaml",
-                    std::process::id()
-                ));
-                std::fs::write(&tmp, &raw)?;
-                let b =
-                    serde_json::to_vec(&serde_json::json!({ "path": tmp.display().to_string() }))
-                        .map_err(|e| CoreError::Serialization(e.to_string()))?;
-                let res = self
-                    .client
-                    .transport()
-                    .request(hyper::Method::PUT, "/configs?force=true", Some(b))
-                    .await;
-                let _ = std::fs::remove_file(&tmp);
-                res.map(|_| ())
-            }
-        }
+        // Non-IPC (HTTP `concord run`): send the YAML text directly as `payload` — no disk path
+        // sharing needed, works identically for user and SYSTEM-elevated cores.
+        let b = serde_json::to_vec(&serde_json::json!({ "payload": yaml }))
+            .map_err(|e| CoreError::Serialization(e.to_string()))?;
+        self.client
+            .transport()
+            .request(hyper::Method::PUT, "/configs?force=true", Some(b))
+            .await?;
+        Ok(())
     }
 
     pub async fn reload_runtime_config(&self, path: &Path) -> Result<(), CoreError> {
@@ -1883,7 +1841,7 @@ impl ManagedCoreBackend {
         prefs: rclash_core::config::TailscalePreferences,
     ) -> futures::future::BoxFuture<'_, Result<(), CoreError>> {
         Box::pin(async move {
-            // Read base YAML from App-writable runtime_config.yaml first (always fresh & writable by App).
+            // Always base on the App-owned runtime_config.yaml (App 100% writable).
             let user_rt = self
                 .user_runtime_config_path
                 .lock()
@@ -1898,20 +1856,31 @@ impl ManagedCoreBackend {
                     bases.push(p.clone());
                 }
             }
-            let base_path = bases
-                .into_iter()
-                .find(|p| p.is_file())
-                .ok_or_else(|| CoreError::Transport("runtime config path unknown".into()))?;
-            let raw = std::fs::read_to_string(&base_path)
-                .map_err(|e| CoreError::Transport(format!("read runtime config: {e}")))?;
-            let mut doc: serde_yaml_ng::Value =
-                serde_yaml_ng::from_str(&raw).map_err(|e| CoreError::Validation(e.to_string()))?;
+            let mut doc: serde_yaml_ng::Value = match bases.into_iter().find(|p| p.is_file()) {
+                Some(path) => {
+                    let raw = std::fs::read_to_string(&path)
+                        .map_err(|e| CoreError::Transport(format!("read runtime config: {e}")))?;
+                    serde_yaml_ng::from_str(&raw).map_err(|e| CoreError::Validation(e.to_string()))?
+                }
+                None => {
+                    let cfg = self.client.get_configs().await.ok();
+                    serde_yaml_ng::from_str(&format!(
+                        "mixed-port: {}
+mode: {}
+allow-lan: false
+proxies: []
+proxy-groups: []
+rules: []
+",
+                        cfg.as_ref().map(|c| c.mixed_port).unwrap_or(7890),
+                        cfg.as_ref().map(|c| c.mode.as_mihomo_str()).unwrap_or("rule")
+                    )).map_err(|e| CoreError::Validation(e.to_string()))?
+                }
+            };
             inject_ts_yaml(&mut doc, &prefs);
             let yaml = serde_yaml_ng::to_string(&doc)
                 .map_err(|e| CoreError::Serialization(e.to_string()))?;
-
-            self.reload_runtime(&yaml).await?;
-            Ok(())
+            self.reload_runtime(&yaml).await
         })
     }
 }

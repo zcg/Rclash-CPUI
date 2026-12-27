@@ -340,13 +340,16 @@ mod desktop {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        Ok(Arc::new(ManagedCoreBackend::from_service_elevated(
-            client,
-            ipc,
-            binary_path.to_path_buf(),
-            started.pid,
-            started.isolated_runtime_dir,
-        )))
+        Ok(Arc::new(
+            ManagedCoreBackend::from_service_elevated(
+                client,
+                ipc,
+                binary_path.to_path_buf(),
+                started.pid,
+                started.isolated_runtime_dir,
+            )
+            .with_concord_ipc(None, Some(paths.runtime_config_file())),
+        ))
     }
 
     fn concord_tsnet_lib_next_to(binary: &Path) -> Option<std::path::PathBuf> {
@@ -363,6 +366,7 @@ mod desktop {
     async fn finish_elevated_http(
         ep: rclash_core::models::CoreEndpoint,
         mut ipc: rclash_backend::tun_service::ServiceIpcClient,
+        paths: &AppPaths,
         binary_path: &Path,
         started: rclash_backend::tun_service::ServiceStartedSession,
     ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
@@ -389,7 +393,16 @@ mod desktop {
             }
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        Ok(Arc::new(ManagedCoreBackend::from_service_elevated(client, ipc, binary_path.to_path_buf(), started.pid, started.isolated_runtime_dir)))
+        Ok(Arc::new(
+            ManagedCoreBackend::from_service_elevated(
+                client,
+                ipc,
+                binary_path.to_path_buf(),
+                started.pid,
+                started.isolated_runtime_dir,
+            )
+            .with_concord_ipc(None, Some(paths.runtime_config_file())),
+        ))
     }
 
     async fn start_elevated_concord_ipc(
@@ -439,7 +452,7 @@ mod desktop {
             Ok(s) => s,
             Err(_) => {
                 let ep = make_ep(&ctrl_addr);
-                return finish_elevated_http(ep, svc, binary_path, started).await;
+                return finish_elevated_http(ep, svc, paths, binary_path, started).await;
             }
         };
         let ipc = rclash_backend::concord_ipc::ConcordIpcClient::connect(stream);

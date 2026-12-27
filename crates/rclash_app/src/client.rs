@@ -192,7 +192,7 @@ pub enum Event {
         text: String,
     },
     TailscaleFallbackTick,
-    TailscaleFetchStatus,
+    TailscaleStatusFetchQuiet,
     Prefs(Box<Preferences>),
     #[cfg(target_os = "android")]
     AndroidCoreReady {
@@ -406,6 +406,7 @@ pub struct Client {
     pub preview_open: bool,
     pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
     pub tailscale_busy: bool,
+    pub starting_since: Option<Instant>,
     pub tailscale_pings: HashMap<String, String>,
     pub sub_name: String,
     pub sub_url: String,
@@ -587,6 +588,7 @@ impl Client {
             log_task: None,
             tailscale_status: None,
             tailscale_busy: false,
+            starting_since: None,
             tailscale_pings: HashMap::new(),
             log_control_tx: None,
             tailscale_task: None,
@@ -821,6 +823,7 @@ impl Client {
         let generation = self.generation;
         let previous_managed = self.managed.take();
         self.health = Health::ManagedStarting;
+        self.starting_since = Some(Instant::now());
         self.health_error = None;
         self.last_error = None;
         self.capabilities = BackendCapabilities::managed();
@@ -1034,6 +1037,7 @@ impl Client {
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
+        self.starting_since = None;
         self.health_error = None;
         self.connections.clear();
         self.connection_rows.clear();
@@ -1472,9 +1476,40 @@ impl Client {
                         }
                     }
                 }
+                Event::TailscaleStatus(st) => {
+                    self.tailscale_status = Some(st);
+                }
+                Event::TailscaleFallbackTick => {
+                    self.refresh_tailscale_fallback_from_logs();
+                }
+                Event::TailscaleStatusFetchQuiet => {
+                    self.refresh_tailscale_fallback_from_logs();
+                    self.spawn_tailscale_status_fetch(false);
+                }
+                Event::TailscalePingDone { addr, text } => {
+                    self.tailscale_pings.insert(addr, text);
+                }
+                Event::TailscaleAction { ok, message } => {
+                    self.tailscale_busy = false;
+                    if ok {
+                        self.notice = Some(message);
+                        self.last_error = None;
+                        if self.prefs.tailscale.enable {
+                            if let Some(b) = self.backend.clone() {
+                                if self.tailscale_task.as_ref().is_none_or(|t| t.is_finished()) {
+                                    self.spawn_tailscale_watch(b);
+                                }
+                            }
+                            self.refresh_tailscale_fallback_from_logs();
+                        }
+                    } else {
+                        self.last_error = Some(message);
+                        self.notice = None;
+                    }
+                }
                 Event::WatchdogTick { generation } => {
                     if self.page == NavPage::Tailscale && self.prefs.tailscale.enable {
-                        self.spawn_tailscale_status_fetch();
+                        self.spawn_tailscale_status_fetch(false);
                     }
                     self.handle_watchdog_tick(generation);
                 }
@@ -1577,10 +1612,7 @@ impl Client {
                             self.health = Health::Error;
                             self.health_error = error.clone();
                             self.last_error = error;
-                            if self.prefs.tun_enabled {
-                                self.prefs.tun_enabled = false;
-                                self.save_prefs();
-                            }
+                            self.starting_since = None;
                         }
                         continue;
                     }
@@ -1747,39 +1779,6 @@ impl Client {
                 Event::Preview { result } => {
                     self.preview = Some(result);
                     self.preview_open = true;
-                }
-                Event::TailscaleStatus(st) => {
-                    self.tailscale_status = Some(st);
-                }
-                Event::TailscaleFallbackTick => {
-                    self.refresh_tailscale_fallback_from_logs();
-                }
-                Event::TailscaleFetchStatus => {
-                    self.refresh_tailscale_status();
-                }
-                Event::TailscalePingDone { addr, text } => {
-                    self.tailscale_pings.insert(addr, text);
-                }
-                Event::TailscaleAction { ok, message } => {
-                    self.tailscale_busy = false;
-                    if ok {
-                        self.notice = Some(message);
-                        if self.prefs.tailscale.enable {
-                            if let Some(b) = self.backend.clone() {
-                                self.spawn_tailscale_watch(b);
-                            }
-                            let tx = self.tx.clone();
-                            let waker = self.waker.clone();
-                            self.runtime_handle.spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(1800)).await;
-                                emit(&tx, &waker, Event::TailscaleFallbackTick);
-                            });
-                        }
-                        self.refresh();
-                    } else {
-                        self.last_error = Some(message);
-                        self.notice = None;
-                    }
                 }
             }
         }
@@ -2371,6 +2370,9 @@ impl Client {
         if let Some(task) = self.tailscale_task.take() {
             task.abort();
         }
+        if !self.prefs.tailscale.enable {
+            return;
+        }
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.tailscale_task = Some(self.runtime_handle.spawn(async move {
@@ -2388,16 +2390,24 @@ impl Client {
         }
         self.prefs.tailscale = next.clone();
         self.save_prefs();
+        self.last_error = None;
         if !next.enable {
             self.tailscale_status = None;
+            if let Some(task) = self.tailscale_task.take() {
+                task.abort();
+            }
+        } else {
+            self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
+                state: "starting".into(),
+                login_state: "fetching".into(),
+                ..Default::default()
+            });
         }
         let Some(backend) = self.backend.clone() else {
             self.notice = Some("Tailscale 设置已保存，启动代理内核后生效".into());
             return;
         };
-
         self.tailscale_busy = true;
-        self.last_error = None;
         let zh = matches!(
             self.prefs.effective_locale(),
             rclash_core::config::SupportedLocale::ZhCn
@@ -2409,9 +2419,9 @@ impl Client {
                 Ok(()) => {
                     let msg = if next.enable {
                         if zh {
-                            "Tailscale 设置已应用".into()
+                            "Tailscale 配置已应用，正在连接组网…".into()
                         } else {
-                            "Tailscale settings applied".into()
+                            "Tailscale settings applied; connecting…".into()
                         }
                     } else {
                         if zh {
@@ -2428,6 +2438,10 @@ impl Client {
                             message: msg,
                         },
                     );
+                    for _ in 0..15 {
+                        tokio::time::sleep(Duration::from_millis(2000)).await;
+                        emit(&tx, &waker, Event::TailscaleStatusFetchQuiet);
+                    }
                 }
                 Err(e) => emit(
                     &tx,
@@ -2447,7 +2461,11 @@ impl Client {
         self.apply_tailscale(next);
     }
 
-    fn spawn_tailscale_status_fetch(&mut self) {
+    pub fn refresh_tailscale_status(&mut self) {
+        self.spawn_tailscale_status_fetch(true);
+    }
+
+    fn spawn_tailscale_status_fetch(&mut self, loud: bool) {
         let Some(backend) = self.backend.clone() else {
             return;
         };
@@ -2456,27 +2474,26 @@ impl Client {
         self.runtime_handle.spawn(async move {
             if let Ok(st) = backend.tailscale_status().await {
                 emit(&tx, &waker, Event::TailscaleStatus(st));
-            } else {
+            } else if loud {
                 emit(&tx, &waker, Event::TailscaleFallbackTick);
             }
         });
     }
 
     fn ingest_tailscale_log_line(&mut self, line: &str) {
-        let mut st =
-            self.tailscale_status
-                .clone()
-                .unwrap_or_else(|| rclash_core::config::TailscaleStatus {
-                    state: "starting".into(),
-                    ..Default::default()
-                });
+        if !self.prefs.tailscale.enable {
+            return;
+        }
+        let mut st = self.tailscale_status.clone().unwrap_or_default();
         if let Some(pos) = line.find("https://") {
             let tail = &line[pos..];
             let end = tail
-                .find(|c: char| c.is_whitespace() || c == ')')
+                .find(|c: char| c.is_whitespace() || c == ')' || c == '"')
                 .unwrap_or(tail.len());
             let url = tail[..end].to_owned();
-            if url.contains("login.") || url.contains("/a/") {
+            if (url.contains("login.") || url.contains("/a/") || line.contains("authenticate"))
+                && st.state != "running"
+            {
                 st.state = "needsLogin".into();
                 st.login_state = "ready".into();
                 st.login_url = Some(url);
@@ -2486,7 +2503,8 @@ impl Client {
             st.state = "running".into();
             st.login_state = "idle".into();
             st.login_url = None;
-        } else if line.contains("state: NeedsLogin") {
+            st.error.clear();
+        } else if line.contains("state: NeedsLogin") && st.state != "running" {
             st.state = "needsLogin".into();
             if st.login_state != "ready" {
                 st.login_state = "fetching".into();
@@ -2496,69 +2514,73 @@ impl Client {
     }
 
     fn refresh_tailscale_fallback_from_logs(&mut self) {
-        let lines: Vec<String> = self.logs.iter().map(|e| e.payload.clone()).collect();
-        for p in lines {
+        if !self.prefs.tailscale.enable {
+            return;
+        }
+        // Check persisted login state file first: <runtime_dir>/tailscale/tailscaled.state
+        let state_file = self.paths.runtime_dir().join("tailscale").join("tailscaled.state");
+        let has_login_state = !self.prefs.tailscale.ephemeral
+            && std::fs::metadata(&state_file).map(|m| m.len() > 100).unwrap_or(false);
+        let lines: Vec<String> = self
+            .logs
+            .iter()
+            .rev()
+            .take(400)
+            .map(|e| e.payload.clone())
+            .collect();
+        for p in lines.into_iter().rev() {
             if p.contains("Tailscale") || p.contains("tailscale") {
                 self.ingest_tailscale_log_line(&p);
             }
         }
-    }
-
-    pub fn refresh_tailscale_status(&mut self) {
-        self.spawn_tailscale_status_fetch();
+        // If logs are silent/absent but persisted credentials exist and we haven't confirmed login URL, mark running.
+        if has_login_state {
+            let cur = self.tailscale_status.clone().unwrap_or_default();
+            if cur.state != "needsLogin" || cur.login_url.is_none() {
+                let mut st = cur;
+                if st.login_state != "ready" || st.login_url.is_none() {
+                    st.state = "running".into();
+                    st.login_state = "idle".into();
+                    st.login_url = None;
+                    self.tailscale_status = Some(st);
+                }
+            }
+        }
     }
 
     pub fn tailscale_login(&mut self) {
-        let Some(backend) = self.backend.clone() else {
-            self.last_error = Some("请先启动代理内核".into());
-            return;
-        };
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let is_http_only = self
-            .managed
-            .as_ref()
-            .is_some_and(|m| m.concord_ipc_client().is_none());
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let is_http_only = false;
-
-        if is_http_only {
-            self.last_error = None;
-            self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
-                state: "starting".into(),
-                login_state: "fetching".into(),
-                ..Default::default()
-            });
-            self.notice = Some("正在启用原生组网控制通道以获取登录链接…".into());
-            self.prefs.tailscale.enable = true;
-            self.save_prefs();
-            self.start_managed();
+        if !self.prefs.tailscale.enable {
+            self.set_tailscale_enabled(true);
             return;
         }
-        self.tailscale_busy = true;
+        let Some(backend) = self.backend.clone() else {
+            self.notice = Some("请先启动代理内核".into());
+            return;
+        };
         self.last_error = None;
+        self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
+            state: "needsLogin".into(),
+            login_state: "fetching".into(),
+            ..Default::default()
+        });
+        self.notice = Some("正在向控制服务器请求新的登录链接…".into());
+        let prefs_ts = self.prefs.tailscale.clone();
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
-            match backend.tailscale_login().await {
-                Ok(()) => emit(
-                    &tx,
-                    &waker,
-                    Event::TailscaleAction {
-                        ok: true,
-                        message: "正在向控制服务器请求登录链接…".into(),
-                    },
-                ),
-                Err(e) => {
-                    let _ = e;
+            if backend.tailscale_login().await.is_err() {
+                let _ = backend.tailscale_apply_prefs(prefs_ts).await;
+            }
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if let Ok(st) = backend.tailscale_status().await {
+                    let done = st.state == "running";
+                    emit(&tx, &waker, Event::TailscaleStatus(st));
+                    if done {
+                        break;
+                    }
+                } else {
                     emit(&tx, &waker, Event::TailscaleFallbackTick);
-                    emit(
-                        &tx,
-                        &waker,
-                        Event::TailscaleAction {
-                            ok: true,
-                            message: "登录链接正在生成中，如已登录过则会复用当前会话".into(),
-                        },
-                    );
                 }
             }
         });
@@ -2568,23 +2590,6 @@ impl Client {
         let Some(backend) = self.backend.clone() else {
             return;
         };
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        let is_http_only = self
-            .managed
-            .as_ref()
-            .is_some_and(|m| m.concord_ipc_client().is_none());
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let is_http_only = false;
-
-        if is_http_only {
-            self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
-                state: "stopped".into(),
-                ..Default::default()
-            });
-            self.notice =
-                Some("当前为 HTTP 模式：点击「保存并应用」或重启代理即可重新登录新账号。".into());
-            return;
-        }
         self.tailscale_busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -2598,12 +2603,13 @@ impl Client {
                         message: "已退出 Tailscale 登录".into(),
                     },
                 ),
-                Err(e) => emit(
+                Err(_) => emit(
                     &tx,
                     &waker,
                     Event::TailscaleAction {
                         ok: false,
-                        message: format!("登出失败: {e}"),
+                        message: "当前通道不支持直接登出，可清空设备状态目录或在管理后台移除该设备"
+                            .into(),
                     },
                 ),
             }
@@ -2620,7 +2626,10 @@ impl Client {
             .as_ref()
             .is_some_and(|m| m.concord_ipc_client().is_none())
         {
-            self.notice = Some("当前内核以 HTTP 模式运行：在「设置 → TUN 系统服务」点击「安装」升级服务后即可使用实时 Ping。".into());
+            self.notice = Some(
+                "实时 Ping 需在内核启用原生控制通道后使用（如 TUN 模式下点一次「安装」升级服务）"
+                    .into(),
+            );
             return;
         }
         self.tailscale_pings.insert(addr.clone(), "…".into());
@@ -2636,14 +2645,14 @@ impl Client {
                     };
                     emit(&tx, &waker, Event::TailscalePingDone { addr, text });
                 }
-                Err(_) => emit(
-                    &tx,
-                    &waker,
-                    Event::TailscalePingDone {
-                        addr,
-                        text: "超时 / 不可达".into(),
-                    },
-                ),
+                Err(e) => {
+                    let text = if matches!(e, rclash_core::CoreError::Unsupported(_)) {
+                        "当前通道不支持 Ping".into()
+                    } else {
+                        "超时 / 不可达".into()
+                    };
+                    emit(&tx, &waker, Event::TailscalePingDone { addr, text });
+                }
             }
         });
     }
