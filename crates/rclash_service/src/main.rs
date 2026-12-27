@@ -264,6 +264,12 @@ mod windows_scm {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 set_status(ctx.status_handle, SERVICE_STOP_PENDING, 0, 0, 3000);
                 let _ = ctx.shutdown_tx.send(true);
+                // Hard watchdog: never stay stuck in SERVICE_STOP_PENDING or leave a zombie
+                // process with no named pipe. Exit within 4s no matter what cleanup is doing.
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_secs(4));
+                    std::process::exit(0);
+                });
                 NO_ERROR
             }
             SERVICE_CONTROL_INTERROGATE => NO_ERROR,

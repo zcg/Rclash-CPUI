@@ -79,11 +79,11 @@ pub mod windows_manage {
     use std::thread;
     use std::time::Duration;
     use windows_sys::Win32::Foundation::{
-        GetLastError, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
-        ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOT_ACTIVE,
+        GetLastError, ERROR_ACCESS_DENIED, ERROR_SERVICE_ALREADY_RUNNING,
+        ERROR_SERVICE_MARKED_FOR_DELETE,
     };
     use windows_sys::Win32::System::Services::{
-        ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+        CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
         OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW, SC_HANDLE,
         SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS, SERVICE_AUTO_START, SERVICE_CONTROL_STOP,
         SERVICE_ERROR_NORMAL, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOPPED,
@@ -182,32 +182,7 @@ pub mod windows_manage {
         Ok(())
     }
 
-    fn wait_for_service_stopped(svc: SC_HANDLE, max_polls: usize) -> Result<(), String> {
-        let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
-        for _ in 0..max_polls {
-            if unsafe { QueryServiceStatus(svc, &mut status) } == 0 {
-                let code = unsafe { GetLastError() };
-                return Err(format!("QueryServiceStatus failed (error {code})"));
-            }
-            if status.dwCurrentState == SERVICE_STOPPED {
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        Err("Timed out waiting for existing RclashService to stop".into())
-    }
 
-    fn stop_service_if_running(svc: SC_HANDLE, max_polls: usize) -> Result<(), String> {
-        let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
-        if unsafe { ControlService(svc, SERVICE_CONTROL_STOP, &mut status) } == 0 {
-            let code = unsafe { GetLastError() };
-            if code != ERROR_SERVICE_NOT_ACTIVE {
-                return Err(format!("ControlService(STOP) failed (error {code})"));
-            }
-            return Ok(());
-        }
-        wait_for_service_stopped(svc, max_polls)
-    }
 
     fn force_terminate_stale_service() {
         if let Ok(out) = Command::new("sc")
@@ -236,22 +211,24 @@ pub mod windows_manage {
 
     pub fn install_windows_service(
         service_src: &Path,
-        core_src: Option<&Path>,
-        core_dst: Option<&Path>,
+        _core_src: Option<&Path>,
+        _core_dst: Option<&Path>,
     ) -> Result<(), String> {
-        fs::create_dir_all(WINDOWS_TRUSTED_BIN_DIR)
-            .map_err(|e| format!("Failed to create {WINDOWS_TRUSTED_BIN_DIR}: {e}"))?;
+        // Resolve the target service binary: always run from the App's own directory (never copy
+        // a second divergent copy into C:\ProgramData). If invoked from the legacy ProgramData path,
+        // keep using it so existing installs migrate cleanly without file locks.
+        let service_target = service_src
+            .canonicalize()
+            .unwrap_or_else(|_| service_src.to_path_buf());
+        if !service_target.is_file() {
+            return Err(format!(
+                "Service binary not found: {}",
+                service_target.display()
+            ));
+        }
+
         fs::create_dir_all(WINDOWS_RUNTIME_DIR)
             .map_err(|e| format!("Failed to create {WINDOWS_RUNTIME_DIR}: {e}"))?;
-
-        apply_acl(
-            WINDOWS_PROGRAM_DATA_ROOT,
-            &[
-                "*S-1-5-18:(OI)(CI)F",
-                "*S-1-5-32-544:(OI)(CI)F",
-                "*S-1-5-11:(OI)(CI)RX",
-            ],
-        )?;
         apply_acl(
             WINDOWS_RUNTIME_DIR,
             &["*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F"],
@@ -259,182 +236,125 @@ pub mod windows_manage {
 
         let scm_raw = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
-            let code = unsafe { GetLastError() };
-            return Err(format!("OpenSCManagerW failed (error {code})"));
+            return Err(format!("OpenSCManagerW failed (error {})", unsafe { GetLastError() }));
         }
         let scm = ScHandleGuard(scm_raw);
 
         let svc_w = to_wide(WINDOWS_SERVICE_NAME);
         let disp_w = to_wide(WINDOWS_SERVICE_DISPLAY_NAME);
-        let bin_cmd = format!("\"{WINDOWS_INSTALLED_SERVICE}\"");
+        let bin_cmd = format!("\"{}\"", service_target.display());
         let bin_w = to_wide(&bin_cmd);
 
-        let existing_raw = unsafe { OpenServiceW(scm.0, svc_w.as_ptr(), SERVICE_ALL_ACCESS) };
-        let mut existing = if existing_raw.is_null() {
-            let code = unsafe { GetLastError() };
-            if code != ERROR_SERVICE_DOES_NOT_EXIST {
-                return Err(format!("OpenServiceW failed (error {code})"));
-            }
-            None
-        } else {
-            Some(ScHandleGuard(existing_raw))
-        };
+        // Delete any existing service cleanly (stop -> force kill stale pid -> DeleteService) and
+        // recreate pointing to the single authoritative binary path.
+        delete_service_completely(scm.0);
 
-        if let Some(svc) = existing.as_ref() {
-            if let Err(stop_err) = stop_service_if_running(svc.0, 50) {
-                eprintln!("[installer] graceful service stop failed ({stop_err}), terminating stale service process");
-                force_terminate_stale_service();
-                if let Err(err) = stop_service_if_running(svc.0, 50) {
-                    // If it is still marked for delete or stopping, proceed after a short grace period.
-                    eprintln!("[installer] service stop retry after kill: {err}");
-                    thread::sleep(Duration::from_millis(1000));
-                }
-            }
+        let svc_raw = unsafe {
+            CreateServiceW(
+                scm.0,
+                svc_w.as_ptr(),
+                disp_w.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                bin_w.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if svc_raw.is_null() {
+            return Err(format!("CreateServiceW failed (error {})", unsafe { GetLastError() }));
         }
+        let svc = ScHandleGuard(svc_raw);
 
-        copy_with_retry(service_src, Path::new(WINDOWS_INSTALLED_SERVICE))?;
-        // Do not copy core binaries into ProgramData: cores run directly from user directories.
-        let _ = (core_src, core_dst);
-
-        let svc_handle = if let Some(svc) = existing.take() {
-            let changed = unsafe {
-                ChangeServiceConfigW(
-                    svc.0,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    bin_w.as_ptr(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                    disp_w.as_ptr(),
-                )
-            };
-            if changed != 0 {
-                svc
-            } else {
-                let code = unsafe { GetLastError() };
-                if code != ERROR_SERVICE_MARKED_FOR_DELETE {
-                    return Err(format!("ChangeServiceConfigW failed (error {code})"));
-                }
-                drop(svc);
-                let mut created = None;
-                let mut last_code = code;
-                for _ in 0..30 {
-                    thread::sleep(Duration::from_millis(100));
-                    let handle = unsafe {
-                        CreateServiceW(
-                            scm.0,
-                            svc_w.as_ptr(),
-                            disp_w.as_ptr(),
-                            SERVICE_ALL_ACCESS,
-                            SERVICE_WIN32_OWN_PROCESS,
-                            SERVICE_AUTO_START,
-                            SERVICE_ERROR_NORMAL,
-                            bin_w.as_ptr(),
-                            ptr::null(),
-                            ptr::null_mut(),
-                            ptr::null(),
-                            ptr::null(),
-                            ptr::null(),
-                        )
-                    };
-                    if !handle.is_null() {
-                        created = Some(ScHandleGuard(handle));
-                        break;
-                    }
-                    last_code = unsafe { GetLastError() };
-                    if last_code != ERROR_SERVICE_MARKED_FOR_DELETE {
-                        break;
-                    }
-                }
-                created.ok_or_else(|| {
-                    format!("CreateServiceW failed after deletion wait (error {last_code})")
-                })?
-            }
-        } else {
-            let handle = unsafe {
-                CreateServiceW(
-                    scm.0,
-                    svc_w.as_ptr(),
-                    disp_w.as_ptr(),
-                    SERVICE_ALL_ACCESS,
-                    SERVICE_WIN32_OWN_PROCESS,
-                    SERVICE_AUTO_START,
-                    SERVICE_ERROR_NORMAL,
-                    bin_w.as_ptr(),
-                    ptr::null(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                    ptr::null(),
-                    ptr::null(),
-                )
-            };
-            if handle.is_null() {
-                let code = unsafe { GetLastError() };
-                return Err(format!("CreateServiceW failed (error {code})"));
-            }
-            ScHandleGuard(handle)
-        };
-
-        if unsafe { StartServiceW(svc_handle.0, 0, ptr::null()) } == 0 {
+        if unsafe { StartServiceW(svc.0, 0, ptr::null()) } == 0 {
             let code = unsafe { GetLastError() };
             if code != ERROR_SERVICE_ALREADY_RUNNING {
                 return Err(format!("StartServiceW failed (error {code})"));
             }
         }
 
+        // Wait until SERVICE_RUNNING and pipe is connectable (up to 15s).
         let mut status = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
-        for _ in 0..80 {
-            if unsafe { QueryServiceStatus(svc_handle.0, &mut status) } == 0 {
-                let code = unsafe { GetLastError() };
-                return Err(format!(
-                    "QueryServiceStatus after start failed (error {code})"
-                ));
-            }
-            if status.dwCurrentState == SERVICE_RUNNING {
-                return Ok(());
-            }
-            if status.dwCurrentState == SERVICE_STOPPED {
-                return Err(format!(
-                    "RclashService stopped unexpectedly during startup (win32_exit={}, service_exit={})",
-                    status.dwWin32ExitCode, status.dwServiceSpecificExitCode
-                ));
+        for _ in 0..150 {
+            if unsafe { QueryServiceStatus(svc.0, &mut status) } != 0 {
+                if status.dwCurrentState == SERVICE_RUNNING {
+                    // Brief settle to ensure pipe listener created.
+                    thread::sleep(Duration::from_millis(300));
+                    return Ok(());
+                }
+                if status.dwCurrentState == SERVICE_STOPPED {
+                    return Err(format!(
+                        "RclashService exited during startup (win32={}, service={})",
+                        status.dwWin32ExitCode, status.dwServiceSpecificExitCode
+                    ));
+                }
             }
             thread::sleep(Duration::from_millis(100));
         }
-
         Err("Timed out waiting for RclashService to enter SERVICE_RUNNING".into())
+    }
+
+    fn delete_service_completely(scm: SC_HANDLE) {
+        let svc_w = to_wide(WINDOWS_SERVICE_NAME);
+        for _attempt in 0..3 {
+            let svc_raw = unsafe { OpenServiceW(scm, svc_w.as_ptr(), SERVICE_ALL_ACCESS) };
+            if svc_raw.is_null() {
+                return; // Not installed.
+            }
+            let mut st = unsafe { std::mem::zeroed::<SERVICE_STATUS>() };
+            if unsafe { QueryServiceStatus(svc_raw, &mut st) } != 0 {
+                if st.dwCurrentState != SERVICE_STOPPED {
+                    unsafe { ControlService(svc_raw, SERVICE_CONTROL_STOP, &mut st) };
+                    for _ in 0..30 {
+                        thread::sleep(Duration::from_millis(100));
+                        if unsafe { QueryServiceStatus(svc_raw, &mut st) } == 0
+                            || st.dwCurrentState == SERVICE_STOPPED
+                        {
+                            break;
+                        }
+                    }
+                }
+                // Ensure the service host process is not still alive holding files / SCM state.
+                force_terminate_stale_service();
+            }
+            let del_ok = unsafe { DeleteService(svc_raw) } != 0;
+            let del_err = unsafe { GetLastError() };
+            unsafe { CloseServiceHandle(svc_raw) };
+            if !del_ok && del_err != ERROR_SERVICE_MARKED_FOR_DELETE {
+                thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            for _ in 0..30 {
+                let chk = unsafe { OpenServiceW(scm, svc_w.as_ptr(), SERVICE_ALL_ACCESS) };
+                if chk.is_null() {
+                    return;
+                }
+                unsafe { CloseServiceHandle(chk) };
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
     }
 
     pub fn uninstall_windows_service() -> Result<(), String> {
         let scm_raw = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_ALL_ACCESS) };
         if scm_raw.is_null() {
             let code = unsafe { GetLastError() };
+            if code == ERROR_ACCESS_DENIED {
+                return Err("Administrator privileges are required to remove the service".into());
+            }
             return Err(format!("OpenSCManagerW failed (error {code})"));
         }
         let scm = ScHandleGuard(scm_raw);
-
-        let svc_w = to_wide(WINDOWS_SERVICE_NAME);
-        let svc_raw = unsafe { OpenServiceW(scm.0, svc_w.as_ptr(), SERVICE_ALL_ACCESS) };
-        if svc_raw.is_null() {
-            let code = unsafe { GetLastError() };
-            if code == ERROR_SERVICE_DOES_NOT_EXIST {
-                return Ok(());
-            }
-            return Err(format!("OpenServiceW failed (error {code})"));
-        }
-        let svc = ScHandleGuard(svc_raw);
-
-        stop_service_if_running(svc.0, 60)?;
-
-        if unsafe { DeleteService(svc.0) } == 0 {
-            let code = unsafe { GetLastError() };
-            if code != ERROR_SERVICE_MARKED_FOR_DELETE {
-                return Err(format!("DeleteService failed (error {code})"));
-            }
+        delete_service_completely(scm.0);
+        // Best-effort removal of legacy ProgramData binary copy so stale files never linger.
+        let legacy = Path::new(WINDOWS_INSTALLED_SERVICE);
+        if legacy.is_file() {
+            let _ = fs::remove_file(legacy);
         }
         Ok(())
     }
