@@ -98,17 +98,7 @@ pub fn is_port_available(port: u16, allow_lan: bool, allow_cross_uid_time_wait: 
     }
 
     // A closed connection in TIME_WAIT can block bind even after the listener exits.
-    if !(cfg!(target_os = "macos") || allow_cross_uid_time_wait)
-        || !tcp_connection_refused(Ipv4Addr::LOCALHOST, port)
-    {
-        return false;
-    }
-
-    #[cfg(target_os = "macos")]
-    if allow_lan {
-        return macos_lan_connections_refused(port);
-    }
-    true
+    !(!(cfg!(target_os = "macos") || allow_cross_uid_time_wait) || !tcp_connection_refused(Ipv4Addr::LOCALHOST, port))
 }
 
 fn tcp_connection_refused(ip: Ipv4Addr, port: u16) -> bool {
@@ -1232,8 +1222,7 @@ impl CoreSupervisor {
                 .chain(
                     std::env::current_exe()
                         .ok()
-                        .and_then(|e| e.parent().map(|d| d.join("sidecar").join("concord_tsnet.dll")))
-                        .into_iter(),
+                        .and_then(|e| e.parent().map(|d| d.join("sidecar").join("concord_tsnet.dll"))),
                 )
                 .find(|p| p.is_file());
             if let Some(lib) = local_lib.or(fallback_lib) {
@@ -1490,6 +1479,7 @@ impl Drop for CoreSupervisor {
 }
 
 /// Active runtime handle for `ManagedCoreBackend` (unprivileged child process or elevated `rclash_service` IPC).
+#[allow(clippy::large_enum_variant)] // Stored behind Arc<Mutex<Option<...>>>; boxing variants adds extra indirection
 pub enum ManagedRuntimeHandle {
     Unprivileged(CoreSupervisor),
     ServiceElevated {

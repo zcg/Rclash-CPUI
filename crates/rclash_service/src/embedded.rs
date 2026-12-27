@@ -211,6 +211,7 @@ mod tests {
         assert_eq!(EmbeddedEngine::from_name("unknown"), None);
     }
 
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn available_engines_matches_features() {
         let available = available_engines();

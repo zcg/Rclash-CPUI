@@ -493,44 +493,6 @@ pub fn sync_launch_at_login_if_enabled(enabled: bool) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{build_macos_launch_agent_plist, current_process_rss_bytes};
-    use std::path::Path;
-
-    #[test]
-    fn rss_bytes_nonzero_on_unix() {
-        if cfg!(any(target_os = "macos", target_os = "linux")) {
-            assert!(current_process_rss_bytes() > 0);
-        }
-    }
-
-    #[test]
-    fn windows_task_targets_only_the_current_user_and_preserves_silent_start() {
-        let xml = super::windows_logon_task("S-1-5-21-123", Path::new(r"C:\R&D App\代理.exe"));
-        assert_eq!(xml.matches("<UserId>S-1-5-21-123</UserId>").count(), 2);
-        assert!(xml.contains("<LogonTrigger>"));
-        assert!(!xml.contains("<Delay>"));
-        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
-        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
-        assert!(xml.contains(r"<Command>C:\R&amp;D App\代理.exe</Command>"));
-        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
-        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
-        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
-    }
-
-    #[test]
-    fn macos_launch_agent_plist_escapes_path_and_sets_autostart_arg() {
-        let plist = build_macos_launch_agent_plist(Path::new(
-            "/Applications/R&D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui",
-        ));
-        assert!(plist.contains("io.rclash.cpui.desktop"));
-        assert!(plist.contains("/Applications/R&amp;D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui"));
-        assert!(plist.contains("<string>--autostart</string>"));
-        assert!(plist.contains("<key>RunAtLoad</key>"));
-    }
-}
-
 /// Opens a URL in the system default browser (used for Tailscale login links).
 pub fn open_url(url: &str) -> bool {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -583,11 +545,49 @@ pub fn copy_text(text: &str) -> bool {
             let _ = stdin.write_all(&utf16);
             drop(stdin);
         }
-        return child.wait().map(|s| s.success()).unwrap_or(false);
+        child.wait().map(|s| s.success()).unwrap_or(false)
     }
     #[cfg(not(windows))]
     {
         let _ = text;
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_macos_launch_agent_plist, current_process_rss_bytes};
+    use std::path::Path;
+
+    #[test]
+    fn rss_bytes_nonzero_on_unix() {
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            assert!(current_process_rss_bytes() > 0);
+        }
+    }
+
+    #[test]
+    fn windows_task_targets_only_the_current_user_and_preserves_silent_start() {
+        let xml = super::windows_logon_task("S-1-5-21-123", Path::new(r"C:\R&D App\代理.exe"));
+        assert_eq!(xml.matches("<UserId>S-1-5-21-123</UserId>").count(), 2);
+        assert!(xml.contains("<LogonTrigger>"));
+        assert!(!xml.contains("<Delay>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains(r"<Command>C:\R&amp;D App\代理.exe</Command>"));
+        assert!(xml.contains("<Arguments>--autostart</Arguments>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+    }
+
+    #[test]
+    fn macos_launch_agent_plist_escapes_path_and_sets_autostart_arg() {
+        let plist = build_macos_launch_agent_plist(Path::new(
+            "/Applications/R&D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui",
+        ));
+        assert!(plist.contains("io.rclash.cpui.desktop"));
+        assert!(plist.contains("/Applications/R&amp;D/Rclash-CPUI.app/Contents/MacOS/rclash-cpui"));
+        assert!(plist.contains("<string>--autostart</string>"));
+        assert!(plist.contains("<key>RunAtLoad</key>"));
     }
 }

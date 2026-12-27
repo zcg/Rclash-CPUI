@@ -402,10 +402,7 @@ impl Preferences {
 
     pub fn load_or_default_with_migrated(path: &Path) -> (Self, bool) {
         match fs::read_to_string(path) {
-            Ok(raw) => match migrate_preferences_toml_with_flag(&raw) {
-                Ok(res) => res,
-                Err(_) => (Self::default(), false),
-            },
+            Ok(raw) => migrate_preferences_toml_with_flag(&raw).unwrap_or_else(|_| (Self::default(), false)),
             Err(_) => (Self::default(), false),
         }
     }
@@ -779,13 +776,15 @@ mod tests {
     fn preferences_roundtrip_and_permissions() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("preferences.toml");
-        let mut prefs = Preferences::default();
-        prefs.palette = "tokyo-night".into();
-        prefs.ui_zoom = 1.25;
-        prefs.launch_at_login = true;
-        prefs.silent_start = true;
-        prefs.routing_mode = RoutingMode::Global;
-        prefs.selected_proxy_group = Some("Proxy".into());
+        let mut prefs = Preferences {
+            palette: "tokyo-night".into(),
+            ui_zoom: 1.25,
+            launch_at_login: true,
+            silent_start: true,
+            routing_mode: RoutingMode::Global,
+            selected_proxy_group: Some("Proxy".into()),
+            ..Default::default()
+        };
         prefs
             .selected_proxies
             .insert("Proxy".into(), "HK-01".into());
@@ -887,6 +886,7 @@ active_profile_id = "p1"
 /// Tailscale mesh networking preferences (default off; zero memory/runtime cost until enabled).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct TailscalePreferences {
     pub enable: bool,
     pub hostname: String,
@@ -904,27 +904,11 @@ pub struct TailscalePreferences {
     pub inbound_udp: Vec<u16>,
 }
 
-impl Default for TailscalePreferences {
-    fn default() -> Self {
-        Self {
-            enable: false,
-            hostname: String::new(),
-            auth_key: String::new(),
-            control_url: String::new(),
-            ephemeral: false,
-            accept_routes: false,
-            exit_node: String::new(),
-            exit_node_allow_lan_access: false,
-            dialer_proxy: String::new(),
-            inbound_tcp: Vec::new(),
-            inbound_udp: Vec::new(),
-        }
-    }
-}
+
 
 impl TailscalePreferences {
     pub fn validate(&self) -> Result<(), String> {
-        if self.control_url.trim().is_empty() == false {
+        if !self.control_url.trim().is_empty() {
             let url = self.control_url.trim();
             let rest = url
                 .strip_prefix("https://")

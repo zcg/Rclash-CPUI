@@ -1104,15 +1104,17 @@ mod tests {
 
     #[test]
     fn nested_group_depth_keeps_the_last_hop_and_nearest_available_delay() {
-        let mut snapshot = ProxiesSnapshot::default();
-        snapshot.groups = (0..10)
-            .map(|i| ProxyGroup {
-                name: i.to_string(),
-                now: format!(" {} ", i + 1),
-                delay: Some(100 + i),
-                ..Default::default()
-            })
-            .collect();
+        let mut snapshot = ProxiesSnapshot {
+            groups: (0..10)
+                .map(|i| ProxyGroup {
+                    name: i.to_string(),
+                    now: format!(" {} ", i + 1),
+                    delay: Some(100 + i),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         let resolved = snapshot.resolve_proxy("0");
         assert_eq!(resolved.chain().len(), 9);
         assert_eq!(resolved.leaf(), "8");
@@ -1131,15 +1133,17 @@ mod tests {
 
     #[test]
     fn indexed_batch_matches_single_lookups_including_aliases_and_cycles() {
-        let mut snapshot = ProxiesSnapshot::default();
-        snapshot.groups = (0..16)
-            .map(|i| ProxyGroup {
-                name: i.to_string(),
-                now: ((i + 1) % 16).to_string(),
-                delay: Some(i),
-                ..Default::default()
-            })
-            .collect();
+        let mut snapshot = ProxiesSnapshot {
+            groups: (0..16)
+                .map(|i| ProxyGroup {
+                    name: i.to_string(),
+                    now: ((i + 1) % 16).to_string(),
+                    delay: Some(i),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
         snapshot.groups[4].now = "2".into();
         snapshot.groups[12].name = "3".into();
         let resolver = snapshot.batch_resolver();

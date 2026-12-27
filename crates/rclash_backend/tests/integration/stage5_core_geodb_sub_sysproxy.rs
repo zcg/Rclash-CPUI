@@ -657,7 +657,7 @@ fn resolve_core_binary_priority_order_env_custom_downloaded_bundled() {
         CoreChannel::Stable,
         None,
         None,
-        &[bundle_root.clone()],
+        std::slice::from_ref(&bundle_root),
     )
     .unwrap();
     assert_eq!(res_bundled.source, CoreBinarySource::Bundled);
@@ -671,7 +671,7 @@ fn resolve_core_binary_priority_order_env_custom_downloaded_bundled() {
         CoreChannel::Stable,
         None,
         None,
-        &[bundle_root.clone()],
+        std::slice::from_ref(&bundle_root),
     )
     .unwrap();
     assert_eq!(
@@ -688,7 +688,7 @@ fn resolve_core_binary_priority_order_env_custom_downloaded_bundled() {
         CoreChannel::Custom,
         Some(&custom),
         None,
-        &[bundle_root.clone()],
+        std::slice::from_ref(&bundle_root),
     )
     .unwrap();
     assert_eq!(res_custom.source, CoreBinarySource::Custom);
@@ -1399,8 +1399,8 @@ async fn subscription_tunnel_failure_hides_proxy_response_and_preserves_routes()
     let server = tokio::spawn(async move {
         let (mut stream, _) = proxy.accept().await.unwrap();
         let mut buf = [0; 1024];
-        stream.read(&mut buf).await.unwrap();
-        assert!(buf.starts_with(b"CONNECT "));
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(n >= 8 && buf[..n.min(8)].starts_with(b"CONNECT "));
         stream
             .write_all(b"HTTP/1.1 407 private-token\r\n\r\nprivate-token")
             .await

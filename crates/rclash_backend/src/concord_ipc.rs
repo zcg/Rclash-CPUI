@@ -226,16 +226,11 @@ impl ConcordIpcClient {
         let inner_reader = Arc::clone(&inner);
         tokio::spawn(async move {
             let mut reader = reader;
-            loop {
-                match read_frame(&mut reader).await {
-                    Ok(bytes) => {
-                        let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-                            continue;
-                        };
-                        dispatch_incoming(&inner_reader, val);
-                    }
-                    Err(_) => break,
-                }
+            while let Ok(bytes) = read_frame(&mut reader).await {
+                let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                dispatch_incoming(&inner_reader, val);
             }
             inner_reader
                 .closed
@@ -252,8 +247,8 @@ impl ConcordIpcClient {
             }
         });
 
-        let client = Arc::new(Self { inner });
-        client
+        
+        Arc::new(Self { inner })
     }
 
     /// Performs `core.hello` synchronously — Concord refuses ALL non-hello methods with
@@ -705,11 +700,10 @@ pub fn spawn_tailscale_watch(
                                 break;
                             }
                         }
-                    } else if v.get("network").is_some() {
-                        if out_tx.send(status_from_rpc(&v)).is_err() {
+                    } else if v.get("network").is_some()
+                        && out_tx.send(status_from_rpc(&v)).is_err() {
                             break;
                         }
-                    }
                 }
                 drop(ipc);
             });

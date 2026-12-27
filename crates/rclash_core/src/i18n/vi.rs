@@ -425,5 +425,5 @@ pub(super) const STRINGS: I18nStrings = I18nStrings {
     profiles_run_pipeline_tip: "Xem trước và xác thực cấu hình sau khi ghi đè YAML/JS",
     profiles_preview_diff_tip: "Hiển thị sự khác biệt thống nhất giữa cấu hình cơ sở và cấu hình thời gian chạy",
     profiles_open_external_tip: "Mở trong trình chỉnh sửa hệ thống mặc định",
-    profiles_sub_refresh_tip: "Tìm nạp các nút mới nhất từ ​​URL đăng ký",
+    profiles_sub_refresh_tip: "Tìm nạp các nút mới nhất từ URL đăng ký",
 };

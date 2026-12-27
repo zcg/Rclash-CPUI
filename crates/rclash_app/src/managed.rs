@@ -208,7 +208,7 @@ mod desktop {
                 )));
             }
             let mut picked = None;
-            for cand in configured_port.saturating_add(1)..=configured_port.saturating_add(50).min(65535) {
+            for cand in configured_port.saturating_add(1)..=configured_port.saturating_add(50) {
                 if rclash_backend::core_supervisor::is_port_available(cand, lan, true) {
                     picked = Some(cand);
                     break;

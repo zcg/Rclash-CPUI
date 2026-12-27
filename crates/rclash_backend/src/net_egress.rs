@@ -103,7 +103,7 @@ pub fn score_candidate(c: &AdapterCandidate) -> Option<u32> {
 }
 
 pub fn is_virtual_candidate(c: &AdapterCandidate) -> bool {
-    virtual_penalty(&c.name, &c.description, c.if_type).map_or(true, |p| p >= 500)
+    virtual_penalty(&c.name, &c.description, c.if_type).is_none_or(|p| p >= 500)
 }
 
 pub fn best_physical_interface(candidates: &[AdapterCandidate]) -> Option<&AdapterCandidate> {
@@ -258,7 +258,7 @@ mod imp {
                         !adapter.FirstGatewayAddress.is_null(),
                         has_private_v4,
                         metrics.get(&idx).copied().unwrap_or(500),
-                        adapter.IfType as u32,
+                        adapter.IfType,
                         first_v4,
                     ));
                 }

@@ -61,13 +61,12 @@ pub fn remove_subscription_secret(
     remaining: &ProfileIndex,
 ) -> Result<(), CoreError> {
     if let ProfileKind::Subscription { url, .. } = &removed.kind {
-        if url.starts_with(REFERENCE) {
-            if !remaining.profiles.iter().any(
+        if url.starts_with(REFERENCE)
+            && !remaining.profiles.iter().any(
                 |p| matches!(&p.kind, ProfileKind::Subscription { url: other, .. } if other == url),
             ) {
                 remove_secret_reference(secrets, url)?;
             }
-        }
     }
     Ok(())
 }

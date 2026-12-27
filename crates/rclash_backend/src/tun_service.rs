@@ -143,6 +143,7 @@ impl ServiceIpcClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_core(
         &mut self,
         binary_path: PathBuf,

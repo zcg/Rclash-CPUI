@@ -308,6 +308,7 @@ impl ProfileStore {
         Ok(index.profiles.last_mut().unwrap())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_subscription_profile(
         &self,
         index: &mut ProfileIndex,
@@ -335,6 +336,7 @@ impl ProfileStore {
         Ok(profile)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_subscription_profile<'a>(
         &self,
         index: &'a mut ProfileIndex,

@@ -852,7 +852,7 @@ mod os_impl {
             match rc {
                 ERROR_FILE_NOT_FOUND => return Ok(String::new()),
                 ERROR_MORE_DATA => buf.resize((size as usize).div_ceil(2), 0),
-                ERROR_SUCCESS if kind == REG_SZ && size % 2 == 0 => {
+                ERROR_SUCCESS if kind == REG_SZ && size.is_multiple_of(2) => {
                     let value = &buf[..size as usize / 2];
                     return String::from_utf16(value.strip_suffix(&[0]).unwrap_or(value))
                         .map_err(|e| CoreError::Serialization(format!("Invalid {name}: {e}")));
@@ -1320,6 +1320,7 @@ mod clear_safety_tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
+    #[allow(clippy::type_complexity)]
     struct MockDriver {
         state: Mutex<(bool, Option<(String, u16)>, usize)>,
     }

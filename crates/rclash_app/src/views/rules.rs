@@ -352,7 +352,7 @@ fn network_tools(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
         });
 }
 
-fn apply_sort(indices: &mut Vec<usize>, mode: i32, app: &RclashApp, hits: &[usize]) {
+fn apply_sort(indices: &mut [usize], mode: i32, app: &RclashApp, hits: &[usize]) {
     match mode {
         1 => indices.sort_by(|&a, &b| hits[b].cmp(&hits[a]).then(a.cmp(&b))),
         2 => indices.sort_by(|&a, &b| hits[a].cmp(&hits[b]).then(a.cmp(&b))),

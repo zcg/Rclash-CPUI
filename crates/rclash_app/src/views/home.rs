@@ -219,8 +219,8 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                 {
                     app.client.refresh_home_info();
                 }
-                if is_desktop() && app.has_tray() {
-                    if ui
+                if is_desktop() && app.has_tray()
+                    && ui
                         .button(t(zh, "Lightweight", "轻量模式"))
                         .outline()
                         .small()
@@ -231,7 +231,6 @@ fn hero(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         ui.close_window();
                     }
-                }
                 if can_run_local_core() {
                     let connected = app.client.health == Health::Connected;
                     let busy = matches!(

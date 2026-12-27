@@ -43,9 +43,7 @@ impl CoreProcessGuard {
                 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             };
 
-            let Some(proc_h) = open_process_for_policy(pid, 0) else {
-                return None;
-            };
+            let proc_h = open_process_for_policy(pid, 0)?;
             unsafe {
                 let raw_job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if raw_job.is_null() || (raw_job as isize == -1) {

@@ -514,7 +514,7 @@ impl CoreBackend for PreviewBackend {
                     let mut m = mock.lock().unwrap();
                     let tick = m.tick;
                     for (idx, c) in m.conns.iter_mut().enumerate() {
-                        let add = (18_000 + (idx as u64) * 9_500 + tick % 7 * 3000) as u64;
+                        let add = 18_000 + (idx as u64) * 9_500 + tick % 7 * 3000;
                         c.download += add;
                         c.upload += 1_800;
                     }
@@ -547,15 +547,17 @@ pub fn run_preview() -> Result<(), cpui::Error> {
     let root = std::env::temp_dir().join("rclash-cpui-ui-preview");
     let _ = std::fs::create_dir_all(&root);
     let paths = AppPaths::portable(root.clone());
-    let mut prefs = Preferences::default();
-    prefs.locale = Some(SupportedLocale::ZhCn);
-    prefs.theme_mode = ThemeMode::System;
-    prefs.palette = "default".to_string();
-    prefs.ui_zoom = 1.0;
-    prefs.reduce_motion = false;
-    prefs.managed_mode_enabled = false;
-    prefs.tun_enabled = true;
-    prefs.sysproxy_enabled = false;
+    let prefs = Preferences {
+        locale: Some(SupportedLocale::ZhCn),
+        theme_mode: ThemeMode::System,
+        palette: "default".to_string(),
+        ui_zoom: 1.0,
+        reduce_motion: false,
+        managed_mode_enabled: false,
+        tun_enabled: true,
+        sysproxy_enabled: false,
+        ..Default::default()
+    };
     prefs.save_atomic(&paths.preferences_file()).ok();
 
     let store = ProfileStore::new(paths.clone());

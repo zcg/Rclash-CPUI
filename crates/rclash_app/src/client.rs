@@ -560,9 +560,11 @@ impl Client {
             .or_else(|_| store.try_load_index())
             .unwrap_or_default();
         let selected = index.active_profile_or_first().map(|p| p.id.clone());
-        let mut config = CoreConfig::default();
-        config.mode = prefs.routing_mode;
-        config.mixed_port = prefs.managed_mixed_port;
+        let config = CoreConfig {
+            mode: prefs.routing_mode,
+            mixed_port: prefs.managed_mixed_port,
+            ..Default::default()
+        };
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let import_source = rclash_backend::ClashVergeImporter::detect_source_dir();
         #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -936,7 +938,7 @@ impl Client {
             return;
         };
         self.generation += 1;
-        self.core_restart_task.take().map(|t| t.abort());
+        if let Some(t) = self.core_restart_task.take() { t.abort() }
         self.core_restart_attempts = 0;
         if !self.auto_restart_in_progress {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1474,10 +1476,7 @@ impl Client {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.log_task = Some(self.runtime_handle.spawn(async move {
-            let mut current_stream = match *control_rx.borrow() {
-                Some(lvl) => Some(backend.subscribe_logs(lvl).fuse()),
-                None => None,
-            };
+            let mut current_stream = (*control_rx.borrow()).map(|lvl| backend.subscribe_logs(lvl).fuse());
             loop {
                 if current_stream.is_none() {
                     if control_rx.changed().await.is_err() {
@@ -1716,11 +1715,9 @@ impl Client {
                             });
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
                             if running && self.prefs.tun_enabled && self.prefs.managed_mode_enabled
-                            {
-                                if self.health != Health::Connected {
+                                && self.health != Health::Connected {
                                     self.start_managed();
                                 }
-                            }
                         }
                     }
                 }
@@ -3915,7 +3912,7 @@ impl Client {
     fn repair_sysproxy_drift(&mut self, now: Instant) {
         let due = self
             .sysproxy_repair_last
-            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(60));
         if !due {
             return;
         }

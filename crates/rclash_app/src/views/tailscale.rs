@@ -315,8 +315,8 @@ fn status_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                             app.client.tailscale_login();
                         }
                     }
-                    if !st.own_ip.is_empty() || st.state == "running" {
-                        if ui
+                    if (!st.own_ip.is_empty() || st.state == "running")
+                        && ui
                             .button(t(zh, "Sign out", "退出登录"))
                             .ghost()
                             .small()
@@ -325,7 +325,6 @@ fn status_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool, narrow: bool) {
                         {
                             app.client.tailscale_logout();
                         }
-                    }
                 });
             let _ = narrow;
         },

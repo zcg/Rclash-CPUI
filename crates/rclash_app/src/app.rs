@@ -9,7 +9,7 @@ use rclash_core::config::{AppPaths, Preferences, SupportedLocale, ThemeMode};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_core::models::RoutingMode;
 
-pub const APP_NAME: &'static str = "Rclash-CPUI";
+pub const APP_NAME: &str = "Rclash-CPUI";
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use cpui_desktop::{SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu};
@@ -99,15 +99,12 @@ impl RclashApp {
         if self.tray.is_some() {
             return;
         }
-        match Tray::new("io.rclash.cpui.desktop", &app_icon(64)) {
-            Ok(tray) => {
-                tray.wake_with(app.waker());
-                tray.set_tooltip(APP_NAME);
-                tray.set_menu(&self.build_tray_menu());
-                self.tray = Some(tray);
-                self.tray_signature = self.tray_signature();
-            }
-            Err(_) => {}
+        if let Ok(tray) = Tray::new("io.rclash.cpui.desktop", &app_icon(64)) {
+            tray.wake_with(app.waker());
+            tray.set_tooltip(APP_NAME);
+            tray.set_menu(&self.build_tray_menu());
+            self.tray = Some(tray);
+            self.tray_signature = self.tray_signature();
         }
     }
 

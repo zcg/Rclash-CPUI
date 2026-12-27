@@ -722,7 +722,8 @@ fn bottom_nav(app: &mut RclashApp, ui: &mut Ui<'_>) {
                         app.client.page = NavPage::Tailscale;
                     }
                 }
-                for group in [[NavPage::Connections, NavPage::Rules, NavPage::Logs]] {
+                {
+                    let group = [NavPage::Connections, NavPage::Rules, NavPage::Logs];
                     ui.row().w_fill().gap(8).children(|ui| {
                         for nav in group {
                             let active = current == nav;
@@ -845,8 +846,8 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             .gap(10)
             .items_center()
             .children(|ui| {
-                if narrow && !NavPage::PRIMARY.contains(&page) && page != NavPage::Tailscale {
-                    if ui
+                if narrow && !NavPage::PRIMARY.contains(&page) && page != NavPage::Tailscale
+                    && ui
                         .button(t(zh, "Back", "返回"))
                         .icon(IconName::ChevronLeft)
                         .ghost()
@@ -855,7 +856,6 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                     {
                         app.client.page = page.primary();
                     }
-                }
                 ui.heading(nav_label(page, zh));
                 ui.spacer();
                 match app.client.health {

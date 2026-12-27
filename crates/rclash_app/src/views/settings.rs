@@ -396,7 +396,7 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                         .changed()
                     {
                         app.client.prefs.sysproxy_bypass = bypass
-                            .split(|c| c == ',' || c == '\n' || c == ';')
+                            .split([',', '\n', ';'])
                             .map(|s| s.trim().to_owned())
                             .filter(|s| !s.is_empty())
                             .collect();
@@ -811,19 +811,16 @@ fn outbound_interface_block(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
             }
             Some(c) if rclash_backend::is_virtual_interface_candidate(c) => {
                 selected_warning = Some(format!(
-                    "{} {}",
+                    "{} {cur_setting}. {}",
                     t(
                         zh,
                         "You manually selected a virtual interface:",
                         "你手动指定的是虚拟网卡："
                     ),
-                    format!(
-                        "{cur_setting}. {}",
-                        t(
-                            zh,
-                            "Most virtual switches have no independent internet egress; binding it will likely cut off all proxy traffic.",
-                            "多数虚拟交换机没有独立公网出口，绑定它很可能导致代理完全断网。"
-                        )
+                    t(
+                        zh,
+                        "Most virtual switches have no independent internet egress; binding it will likely cut off all proxy traffic.",
+                        "多数虚拟交换机没有独立公网出口，绑定它很可能导致代理完全断网。"
                     )
                 ));
             }
@@ -1009,7 +1006,7 @@ fn collect_diag_text(app: &mut RclashApp, _with_detail: bool) -> String {
     let sp_state = app.client.prefs.sysproxy_enabled;
     checks.push(DiagCheck {
         name: "System proxy".into(),
-        status: if sp_state { CheckStatus::Pass } else { CheckStatus::Pass },
+        status: CheckStatus::Pass,
         detail: format!("pref_enabled={sp_state}"),
     });
 
