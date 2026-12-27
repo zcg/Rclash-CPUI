@@ -185,7 +185,7 @@ mod desktop {
         index: &ProfileIndex,
         profile: &Profile,
         prefs: &Preferences,
-    ) -> Result<Arc<ManagedCoreBackend>, CoreError> {
+    ) -> Result<(Arc<ManagedCoreBackend>, u16), CoreError> {
         let binary = resolve_core_binary_for_engine(
             paths,
             prefs.core_engine,
@@ -198,7 +198,31 @@ mod desktop {
                 prefs.core_engine.display_name()
             ))
         })?;
-        let endpoint = managed_controller_endpoint(paths, prefs.core_engine)?;
+        let mut effective_prefs = prefs.clone();
+        let configured_port = prefs.managed_mixed_port.max(1024);
+        let lan = prefs.managed_allow_lan;
+        if !rclash_backend::core_supervisor::is_port_available(configured_port, lan, true) {
+            if !prefs.port_fallback {
+                return Err(CoreError::Transport(format!(
+                    "混合端口 {configured_port} 已被其他程序占用。可在设置中修改端口，或开启「混合端口被占用时自动顺延」。"
+                )));
+            }
+            let mut picked = None;
+            for cand in configured_port.saturating_add(1)..=configured_port.saturating_add(50).min(65535) {
+                if rclash_backend::core_supervisor::is_port_available(cand, lan, true) {
+                    picked = Some(cand);
+                    break;
+                }
+            }
+            let Some(port) = picked else {
+                return Err(CoreError::Transport(format!(
+                    "端口 {configured_port} 被占用，且附近没有可用的空闲端口"
+                )));
+            };
+            effective_prefs.managed_mixed_port = port;
+        }
+        let chosen_port = effective_prefs.managed_mixed_port;
+        let endpoint = managed_controller_endpoint(paths, effective_prefs.core_engine)?;
         let use_elevated = if prefs.tun_enabled {
             // FlClash preflight BEFORE any core launch: ensure the service exists and is the
             // current version. An outdated, unreachable, or half-dead service is upgraded via one
@@ -215,13 +239,13 @@ mod desktop {
             false
         };
         let launch_path = binary.path.clone();
-        let injection = runtime_injection(prefs, &endpoint);
+        let injection = runtime_injection(&effective_prefs, &endpoint);
         let _ = GeoDbManager::new(paths.clone()).initialize_from_bundled(None);
         let outcome = prepare_outcome(
             paths,
             index,
             profile,
-            prefs,
+            &effective_prefs,
             &injection,
             Some(launch_path.as_path()),
         )
@@ -238,11 +262,11 @@ mod desktop {
         let update = pipeline.stage(&outcome)?;
         let result = async {
             let managed = if use_elevated {
-                start_elevated_backend(paths, prefs.core_engine, &launch_path, update.yaml())
+                start_elevated_backend(paths, effective_prefs.core_engine, &launch_path, update.yaml())
                     .await?
             } else {
                 let config = ManagedCoreConfig {
-                    engine: prefs.core_engine,
+                    engine: effective_prefs.core_engine,
                     paths: paths.clone(),
                     binary_path: launch_path,
                     runtime_config_path: paths.runtime_config_file(),
@@ -252,7 +276,7 @@ mod desktop {
                     CoreSupervisor::spawn_and_wait(config, Duration::from_secs(10)).await?;
                 Arc::new(ManagedCoreBackend::from_supervisor(supervisor))
             };
-            if let Err(err) = managed.wait_for_mixed_port(prefs.managed_mixed_port).await {
+            if let Err(err) = managed.wait_for_mixed_port(chosen_port).await {
                 let _ = managed.stop_managed().await;
                 return Err(err);
             }
@@ -262,7 +286,7 @@ mod desktop {
         match result {
             Ok(managed) => {
                 let _ = update.confirm();
-                Ok(managed)
+                Ok((managed, chosen_port))
             }
             Err(err) => {
                 let _ = update.rollback();
@@ -532,7 +556,7 @@ pub async fn start(
     _index: &ProfileIndex,
     _profile: &Profile,
     _prefs: &Preferences,
-) -> Result<(), CoreError> {
+) -> Result<(Arc<ManagedCoreBackend>, u16), CoreError> {
     Err(CoreError::Unsupported(
         "Managed core subprocesses are unavailable on mobile; use a remote endpoint or the native VPN host."
             .into(),

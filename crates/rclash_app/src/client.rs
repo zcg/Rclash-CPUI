@@ -178,6 +178,7 @@ pub enum Event {
     },
     Connect {
         generation: u64,
+        effective_port: Option<u16>,
         backend: Option<Arc<dyn CoreBackend>>,
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         managed: Option<Arc<ManagedCoreBackend>>,
@@ -849,6 +850,7 @@ impl Client {
                 &waker,
                 Event::Connect {
                     generation,
+                    effective_port: None,
                     backend,
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     managed: None,
@@ -923,13 +925,14 @@ impl Client {
                 )),
             };
             match result {
-                Ok(managed) => {
+                Ok((managed, effective_port)) => {
                     let backend = Arc::clone(&managed) as Arc<dyn CoreBackend>;
                     emit(
                         &tx,
                         &waker,
                         Event::Connect {
                             generation,
+                            effective_port: Some(effective_port),
                             backend: Some(backend),
                             managed: Some(managed),
                             error: None,
@@ -941,6 +944,7 @@ impl Client {
                     &waker,
                     Event::Connect {
                         generation,
+                        effective_port: None,
                         backend: None,
                         managed: None,
                         error: Some(err.to_string()),
@@ -1023,6 +1027,7 @@ impl Client {
                 &waker,
                 Event::Connect {
                     generation,
+                    effective_port: None,
                     backend,
                     error,
                 },
@@ -1067,6 +1072,7 @@ impl Client {
                     &waker,
                     Event::Connect {
                         generation,
+                        effective_port: None,
                         backend: None,
                         managed: None,
                         error: None,
@@ -1805,6 +1811,7 @@ impl Client {
                 }
                 Event::Connect {
                     generation,
+                    effective_port,
                     backend,
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     managed,
@@ -1832,6 +1839,26 @@ impl Client {
                         continue;
                     }
                     if let Some(backend) = backend {
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        if let Some(ep) = effective_port {
+                            if ep != self.prefs.managed_mixed_port {
+                                self.prefs.managed_mixed_port = ep;
+                                self.config.mixed_port = ep;
+                                self.save_prefs();
+                                self.notice = Some(format!("默认端口被占用，已自动切换到端口 {ep}"));
+                                if self.prefs.sysproxy_enabled {
+                                    let paths = self.paths.clone();
+                                    let bypass = self.prefs.sysproxy_bypass.clone();
+                                    self.runtime_handle.spawn_blocking(move || {
+                                        let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                                            paths,
+                                            std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                                        );
+                                        let _ = proxy.set_system_proxy("127.0.0.1", ep, &bypass);
+                                    });
+                                }
+                            }
+                        }
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if let Some(managed) = managed {
                             self.managed = Some(managed);
