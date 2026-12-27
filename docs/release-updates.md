@@ -241,3 +241,32 @@ macOS 需要可写的 `Rclash.app` 所在目录。Windows 需要安装版目录�
 ### 安装提示
 - Windows：先退出正在运行的 Rclash-CPUI（托盘 → 退出）再运行 setup.exe 覆盖安装。
 - Android：versionCode 7，可直接覆盖安装 arm64-v8a APK。
+
+## Rclash-CPUI v0.2.8-beta.10（Tailscale 异地组网完整支持）
+
+仅发布在个人 fork (`zcg/Rclash-CPUI`)。本版基于 Concord 官方 `mesh.tailscale` 与 `concord_tsnet.dll` / `libconcord_tsnet.so`（懒加载），在软件内完整支持 Tailscale 组网（NAT 打洞 / WireGuard 加密）。
+
+### 核心特性
+- **默认关闭、零内存开销**：未开启时不加载 tsnet 动态库、不启动组网节点，不占任何额外内存；开启后自动按需加载。
+- **新增独立「Tailscale 组网」页面**：
+  - Windows 左侧栏「网络」分组下新增 `Tailscale` 入口（收起侧栏时也有图标入口）；
+  - Android / 窄屏从底栏「更多」里的 `Tailscale 异地组网` 一键进入。
+- **完整配置与认证**：
+  - **登录支持**：浏览器交互登录（自动生成并展示登录链接，支持「在浏览器打开」和「复制链接」）或填写预授权密钥 **AuthKey**（支持明文查看）；
+  - 设备名称（Hostname）、临时设备（Ephemeral，断开/退出忘记状态）、退出登录（Sign out）、重试获取登录链接；
+  - 支持自定义控制服务器 **Control URL**（官方 Tailscale 或自建 **Headscale**）。
+- **网络路由与出口**：
+  - **Exit Node（出口节点）**：下拉选择网内宣告了出口功能的设备，一键让全部公网流量从该设备出口，支持一键取消；支持「使用 Exit Node 时允许访问本地局域网」；
+  - **子网路由**：支持开关「接收对端宣告的子网路由（Subnet routes）」；
+  - **入站端口**：支持配置允许网内设备访问本机的 TCP / UDP 端口列表（自动校验端口范围并拒绝保留端口 1）。
+- **拨号代理（应对网络封锁）**：可选让 Tailscale 的控制连接与 DERP 中继走指定代理分组/节点（UDP 打洞保持本地直连），解决部分网络下控制服务器连不上的问题。
+- **设备列表与打洞诊断**：实时展示组网内其他设备名称、100.x IP、在线状态、系统平台与 Exit Node 标识，并支持对单个设备 **Ping** 测试，直接显示是 **Direct（P2P 直连打洞成功）** 还是 **DERP（中继转发）** 及延迟。
+
+### 平台实现说明
+- **Windows 桌面**：直接打包官方预编译 `concord_tsnet.dll`（与 `concord.exe` 同放 `sidecar`）；普通模式与升级后的 TUN 服务模式均通过 Concord 原生内嵌 IPC 连接实现实时状态与热更新（不重启代理）。
+  - 若本机 TUN 服务仍是旧版 `rclash_service`（不支持 IPC 模式），会自动回退为 HTTP + 配置热重启模式，Tailscale 依然可用；如需实时 Ping/热切换/实时状态推送，可在「设置 → TUN 系统服务」点击一次「安装」升级服务。
+- **Android**：APK 内打包源码编译的 `libconcord_tsnet.so` 并自动注入 `CONCORD_TSNET_LIB` 路径，支持实时状态推送、热切换配置（不中断 VPN）、Ping、登录与登出。
+
+### 安装提示
+- Windows：先退出正在运行的 Rclash-CPUI（托盘 → 退出）再运行 setup.exe 覆盖安装。
+- Android：versionCode 8，可直接覆盖安装 arm64-v8a APK。
