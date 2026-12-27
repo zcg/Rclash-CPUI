@@ -916,10 +916,7 @@ impl Client {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_managed(&mut self) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         self.start_managed_inner(false);
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        self.start_managed_mobile();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1019,7 +1016,7 @@ impl Client {
     }
 
     #[cfg(target_os = "android")]
-    fn start_managed_mobile(&mut self) {
+    pub fn start_managed(&mut self) {
         if self.health == Health::ManagedStarting {
             return;
         }
@@ -1067,7 +1064,7 @@ impl Client {
     }
 
     #[cfg(target_os = "ios")]
-    fn start_managed_mobile(&mut self) {
+    pub fn start_managed(&mut self) {
         self.last_error =
             Some("iOS 本地内核需通过 Network Extension 宿主，当前版本请使用远程端点。".into());
     }
