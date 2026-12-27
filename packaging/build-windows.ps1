@@ -57,7 +57,7 @@ function Assert-ConcordBuildToolchain {
 
 Write-Host "[Rclash Windows] Root: $RootDir (profile: $ProfileName)"
 if (-not $DryRun) {
-    cargo build --locked --profile $ProfileName --manifest-path (Join-Path $RootDir "Cargo.toml") -p rclash-app-cpui -p rclash_script_runner -p rclash_service
+    cargo build --offline --locked --profile $ProfileName --manifest-path (Join-Path $RootDir "Cargo.toml") -p rclash-app-cpui -p rclash_script_runner -p rclash_service
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed" }
 }
 

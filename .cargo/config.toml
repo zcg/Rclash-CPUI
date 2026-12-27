@@ -1,7 +1,13 @@
 # Android cross-linker configuration (only used when --target is Android).
 # ANDROID_NDK_HOME may be overridden in your environment.
 
-# Prevent Cargo 1.100 automatic garbage collection from purging build fingerprints
-# (global D:/Rust/cargo/config.toml sets [unstable] gc = true, which causes full rebuilds).
+# Disable Cargo 1.100's automatic cache garbage collection and index network refreshes during
+# release builds so local incremental artifacts are never purged and builds never stall on network.
 [unstable]
 gc = false
+
+[cache]
+auto-clean-frequency = "never"
+
+[net]
+offline = true

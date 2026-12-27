@@ -198,40 +198,21 @@ mod desktop {
             ))
         })?;
         let endpoint = managed_controller_endpoint(paths, prefs.core_engine)?;
-        let mut effective_tun = prefs.tun_enabled;
         let use_elevated = if prefs.tun_enabled {
+            // FlClash preflight BEFORE any core launch: ensure the service exists and is the
+            // current version. An outdated, unreachable, or half-dead service is upgraded via one
+            // UAC prompt right here, BEFORE we ever try to start a core through it.
+            ensure_service_ready_preflight().await?;
             let status = DualTrackTunManager::default()
                 .detect_available_track()
                 .await;
             if !status.service_reachable {
-                if prefs.tailscale.enable && prefs.core_engine == CoreEngine::Concord {
-                    // TUN service pipe unreachable: fall back to non-TUN managed core so Tailscale
-                    // mesh (which works via proxy/rules regardless of TUN) can still start and log in.
-                    effective_tun = false;
-                } else {
-                    return Err(CoreError::Privilege(status.guidance));
-                }
+                return Err(CoreError::Privilege(status.guidance));
             }
-            if !effective_tun {
-                false
-            } else {
-                if !status.supports_engine(prefs.core_engine) {
-                    return Err(CoreError::Privilege(format!(
-                        "OUTDATED_SERVICE: service protocol {:?} < required {}",
-                        status.protocol_version,
-                        rclash_core::config::CONCORD_TUN_SERVICE_PROTOCOL
-                    )));
-                }
-                true
-            }
+            true
         } else {
             false
         };
-        // Core binary always stays in the user's directory (AppData / install folder).
-        // The service only elevates the process spawn; it never copies cores into ProgramData.
-        if use_elevated {
-            ensure_service_ready_preflight().await?;
-        }
         let launch_path = binary.path.clone();
         let injection = runtime_injection(prefs, &endpoint);
         let _ = GeoDbManager::new(paths.clone()).initialize_from_bundled(None);

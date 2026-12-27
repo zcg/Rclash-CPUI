@@ -628,28 +628,21 @@ pub enum ServiceReadiness {
 pub async fn service_readiness() -> ServiceReadiness {
     if let Ok(mut client) = ServiceIpcClient::connect_default().await {
         match client.ping().await {
-            Ok((_, protocol_version)) => {
+            Ok((version, protocol_version)) => {
+                // Same protocol AND same binary build version => service is current, never reinstall
+                // merely because of compiler build-id differences.
                 if protocol_version != rclash_core::config::CONCORD_TUN_SERVICE_PROTOCOL {
                     return ServiceReadiness::NotReady;
                 }
+                if version != env!("CARGO_PKG_VERSION") {
+                    return ServiceReadiness::NotReady;
+                }
+                return ServiceReadiness::Ready;
             }
             Err(_) => return ServiceReadiness::NotReady,
         }
-    } else {
-        return ServiceReadiness::NotReady;
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        let Some(packaged) = packaged_service_binary_path() else {
-            return ServiceReadiness::NotReady;
-        };
-        let installed = PathBuf::from(r"C:\ProgramData\Rclash\bin\rclash_service.exe");
-        if !installed_copy_is_current(&installed, &packaged) {
-            return ServiceReadiness::NotReady;
-        }
-    }
-    ServiceReadiness::Ready
+    ServiceReadiness::NotReady
 }
 
 /// Path to `rclash_service.exe` shipped beside the running desktop app executable.
@@ -662,12 +655,4 @@ pub fn packaged_service_binary_path() -> Option<PathBuf> {
         "rclash_service"
     });
     p.is_file().then_some(p)
-}
-
-#[cfg(target_os = "windows")]
-fn installed_copy_is_current(installed: &std::path::Path, packaged: &std::path::Path) -> bool {
-    match (std::fs::read(installed), std::fs::read(packaged)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
 }
