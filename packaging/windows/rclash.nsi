@@ -33,11 +33,10 @@ FunctionEnd
 Section "Rclash-CPUI"
   ClearErrors
   SetOutPath "$INSTDIR"
-  File /r "${STAGE_DIR}\*"
+  File /r /REBOOTOK "${STAGE_DIR}\*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
-  IfErrors 0 +3
-    SetErrorLevel 1
-    Abort
+  IfErrors 0 +2
+    MessageBox MB_OK|MB_ICONEXCLAMATION "部分文件被正在运行的进程占用。已安排重启后替换；若使用 TUN 服务，请在「设置 → TUN 系统服务」点击「安装」以升级服务。"
   ; Updater stages on the same volume. Keep live shortcuts and registry untouched.
   ${GetParameters} $0
   ClearErrors
