@@ -376,12 +376,32 @@ fn parse_exit_ip(body: &[u8]) -> Option<ExitIpInfo> {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MsgKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct MessageItem {
+    pub id: u64,
+    pub time: String,
+    pub kind: MsgKind,
+    pub text: String,
+}
+
 pub struct Client {
     pub runtime_handle: tokio::runtime::Handle,
     _runtime: Arc<Runtime>,
     tx: Sender<Event>,
     pub rx: Receiver<Event>,
     pub waker: Option<Waker>,
+    pub messages: Vec<MessageItem>,
+    pub pending_toasts: Vec<(String, MsgKind)>,
+    msg_next_id: u64,
+    msg_last_notice: Option<String>,
+    msg_last_error_seen: Option<String>,
     #[cfg(target_os = "android")]
     pub waker_shared: Arc<Mutex<Option<Waker>>>,
     pub paths: AppPaths,
@@ -559,6 +579,16 @@ impl Client {
             tx,
             rx,
             waker: None,
+
+            messages: Vec::new(),
+
+            pending_toasts: Vec::new(),
+
+            msg_next_id: 1,
+
+            msg_last_notice: None,
+
+            msg_last_error_seen: None,
             #[cfg(target_os = "android")]
             waker_shared: Arc::new(Mutex::new(None)),
             paths,
@@ -1525,6 +1555,51 @@ impl Client {
         }
     }
 
+    pub fn push_message(&mut self, kind: MsgKind, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        if self.messages.first().is_some_and(|m| m.kind == kind && m.text == text) {
+            return;
+        }
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let tod = secs % 86_400;
+        let time = format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60);
+        let id = self.msg_next_id;
+        self.msg_next_id += 1;
+        self.pending_toasts.push((text.clone(), kind));
+        self.messages.insert(0, MessageItem { id, time, kind, text });
+        self.messages.truncate(100);
+    }
+
+    pub fn remove_message(&mut self, id: u64) {
+        self.messages.retain(|m| m.id != id);
+    }
+
+    pub fn clear_messages(&mut self) {
+        self.messages.clear();
+        self.pending_toasts.clear();
+    }
+
+    fn harvest_messages(&mut self) {
+        if let Some(n) = self.notice.take() {
+            self.msg_last_notice = Some(n.clone());
+            self.push_message(MsgKind::Success, n);
+        }
+        if let Some(e) = self.last_error.clone() {
+            if self.msg_last_error_seen.as_deref() != Some(e.as_str()) {
+                self.msg_last_error_seen = Some(e.clone());
+                self.push_message(MsgKind::Error, e);
+            }
+        } else {
+            self.msg_last_error_seen = None;
+        }
+    }
+
     pub fn drain_events(&mut self) {
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -2064,8 +2139,9 @@ impl Client {
                     self.preview_open = true;
                 }
             }
-        }
-    }
+                self.harvest_messages();
+}
+}
 
     fn apply_snapshot(&mut self, data: SnapshotData) {
         if let Some(version) = data.version {

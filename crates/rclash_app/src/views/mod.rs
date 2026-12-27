@@ -283,44 +283,162 @@ pub fn nav_icon(page: NavPage) -> IconName {
     }
 }
 
+fn emit_message_toasts(app: &mut RclashApp, ui: &mut Ui<'_>) {
+    use crate::client::MsgKind;
+    ui.set_toast_position(cpui::ToastPosition::TopCenter);
+    let pending: Vec<_> = std::mem::take(&mut app.client.pending_toasts);
+    for (text, kind) in pending {
+        match kind {
+            MsgKind::Success => {
+                ui.toast(text).success().duration(std::time::Duration::from_secs(4));
+            }
+            MsgKind::Info => {
+                ui.toast(text).primary().duration(std::time::Duration::from_secs(4));
+            }
+            MsgKind::Error => {
+                let hint = t(app.is_zh(), "Saved in Messages (top right)", "已保存到右上角「消息」中，可随时查看");
+                ui.toast(text)
+                    .danger()
+                    .description(hint)
+                    .duration(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+}
+
 fn notices(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
-    let zh = app.is_zh();
-    let has_any = app.client.last_error.is_some()
-        || app.client.notice.is_some()
-        || (app.client.health == Health::Error && app.client.health_error.is_some());
-    if !has_any {
+    // Persistent core-health failure still keeps a banner; transient notices/errors go to Toast + Message Center.
+    if app.client.health != Health::Error {
         return;
     }
+    let Some(err) = app.client.health_error.clone() else {
+        return;
+    };
+    if app.client.messages.iter().all(|m| m.text != err) {
+        app.client.push_message(crate::client::MsgKind::Error, err.clone());
+    }
+    let zh = app.is_zh();
     ui.column()
         .w_fill()
         .px(if narrow { 16 } else { 28 })
         .pt(12)
         .gap(8)
         .children(|ui| {
-            if let Some(err) = app.client.last_error.clone() {
+            if ui
+                .alert(format!("{err}（{}）", t(zh, "Saved in Messages (top right)", "已同步保存到右上角消息中")))
+                .title(t(zh, "Connection error", "连接错误"))
+                .danger()
+                .closable()
+                .closed()
+            {
+                app.client.health_error = None;
+            }
+        });
+}
+
+fn message_center_sheet(app: &mut RclashApp, ui: &mut Ui<'_>) {
+    use crate::client::MsgKind;
+    let zh = app.is_zh();
+    let open = ui.is_dialog_open("message-center-sheet");
+    if !open {
+        return;
+    }
+    ui.sheet("message-center-sheet")
+        .title(t(zh, "Messages", "消息中心"))
+        .side(cpui::Side::Right)
+        .children(|ui| {
+            let count = app.client.messages.len();
+            ui.row().w_fill().gap(8).items_center().flex_wrap().children(|ui| {
+                ui.text(format!("{} ({count})", t(zh, "History", "历史记录"))).text_sm().muted();
+                ui.spacer();
                 if ui
-                    .alert(err)
-                    .title(t(zh, "Operation failed", "操作失败"))
-                    .danger()
-                    .closable()
-                    .closed()
+                    .button(t(zh, "Copy all", "复制全部"))
+                    .outline()
+                    .small()
+                    .icon(IconName::Copy)
+                    .clicked()
+                    && count > 0
                 {
-                    app.client.last_error = None;
-                }
-            }
-            if let Some(notice) = app.client.notice.clone() {
-                if ui.alert(notice).primary().closable().closed() {
-                    app.client.notice = None;
-                }
-            }
-            if app.client.health == Health::Error {
-                if let Some(err) = app.client.health_error.clone() {
-                    if app.client.last_error.as_deref() != Some(err.as_str()) {
-                        ui.alert(err)
-                            .title(t(zh, "Connection error", "连接错误"))
-                            .danger();
+                    let mut all = String::new();
+                    for m in app.client.messages.iter().rev() {
+                        let tag = match m.kind {
+                            MsgKind::Info => "INFO",
+                            MsgKind::Success => "OK",
+                            MsgKind::Error => "ERR",
+                        };
+                        all.push_str(&format!("[{}] [{}] {}
+", m.time, tag, m.text));
                     }
+                    crate::platform::copy_text(&all);
+                    app.client.push_message(MsgKind::Info, "Copied all messages to clipboard".into());
                 }
+                if ui
+                    .button(t(zh, "Clear", "清空"))
+                    .danger()
+                    .outline()
+                    .small()
+                    .icon(IconName::Trash)
+                    .clicked()
+                {
+                    app.client.clear_messages();
+                }
+            });
+            divider(ui);
+            if count == 0 {
+                ui.empty(t(zh, "No messages yet", "暂无消息"))
+                    .icon(IconName::Bell)
+                    .description(t(zh, "Notifications and errors will be saved here.", "所有操作通知和报错都会自动归档在这里。"));
+                return;
+            }
+            let items: Vec<(u64, String, String, u8)> = app
+                .client
+                .messages
+                .iter()
+                .map(|m| {
+                    let tone = match m.kind {
+                        MsgKind::Info => 0u8,
+                        MsgKind::Success => 1,
+                        MsgKind::Error => 2,
+                    };
+                    (m.id, m.time.clone(), m.text.clone(), tone)
+                })
+                .collect();
+            let mut to_remove: Option<u64> = None;
+            ui.scroll().w_fill().fill().children(|ui| {
+                ui.column().w_fill().gap(10).py(8).children(|ui| {
+                    for (id, time, text, tone) in items {
+                        ui.container(
+                            Style::column()
+                                .w_fill()
+                                .p(10)
+                                .gap(6)
+                                .rounded(8)
+                                .bg(ui.theme().muted)
+                                .border(1, ui.theme().border),
+                        )
+                        .children(|ui| {
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.text(&time).text_sm().mono().muted();
+                                match tone {
+                                    1 => { ui.badge("OK").success(); }
+                                    2 => { ui.badge("ERR").danger(); }
+                                    _ => { ui.badge("INFO"); }
+                                }
+                                ui.spacer();
+                                if ui.button(t(zh, "Copy", "复制")).ghost().small().clicked() {
+                                    crate::platform::copy_text(&text);
+                                }
+                                if ui.button(t(zh, "Delete", "删除")).ghost().small().clicked() {
+                                    to_remove = Some(id);
+                                }
+                            });
+                            ui.text(&text).text_sm().selectable().w_fill();
+                        });
+                    }
+                });
+            });
+            if let Some(rid) = to_remove {
+                app.client.remove_message(rid);
             }
         });
 }
@@ -755,6 +873,23 @@ fn page_header(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                     }
                     _ => health_badge(ui, app.client.health, zh),
                 }
+                {
+                    let count = app.client.messages.len();
+                    let label = if count > 0 {
+                        format!("消息 ({count})")
+                    } else {
+                        t(zh, "Messages", "消息").to_string()
+                    };
+                    if ui
+                        .button(label)
+                        .icon(IconName::Bell)
+                        .outline()
+                        .small()
+                        .clicked()
+                    {
+                        ui.open_dialog("message-center-sheet");
+                    }
+                }
             });
         divider(ui);
     });
@@ -811,6 +946,8 @@ fn content(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
 pub fn shell(app: &mut RclashApp, ui: &mut Ui<'_>) {
     let (width, _) = ui.window_size();
     let narrow = width < 920.0 || cfg!(any(target_os = "android", target_os = "ios"));
+    emit_message_toasts(app, ui);
+    message_center_sheet(app, ui);
     let bg = ui.theme().background;
     ui.column().w_fill().h_fill().bg(bg).children(|ui| {
         if narrow {
