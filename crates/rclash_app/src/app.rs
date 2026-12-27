@@ -50,6 +50,8 @@ pub struct RclashApp {
     theme_key: String,
     locale_key: String,
     waker_ready: bool,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    minimized_paused: bool,
 }
 
 impl RclashApp {
@@ -69,6 +71,8 @@ impl RclashApp {
             theme_key: String::new(),
             locale_key: String::new(),
             waker_ready: false,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            minimized_paused: false,
         }
     }
 
@@ -308,6 +312,22 @@ impl App for RclashApp {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             self.handle_tray(app);
+            let main_present = app.windows().contains(&Window::MAIN);
+            let hidden_or_minimized = !main_present
+                || !app.is_window_visible(Window::MAIN)
+                || app.is_window_minimized(Window::MAIN);
+            if hidden_or_minimized && !self.minimized_paused {
+                self.minimized_paused = true;
+                if main_present {
+                    self.client.pause_telemetry_for_minimize();
+                } else {
+                    self.client.enter_lightweight();
+                }
+                crate::platform::reclaim_memory();
+            } else if !hidden_or_minimized && self.minimized_paused {
+                self.minimized_paused = false;
+                self.client.exit_lightweight();
+            }
             let activations: Vec<_> = self
                 .instance
                 .as_ref()

@@ -1492,6 +1492,16 @@ impl Client {
         self.conn_selected = None;
     }
 
+    /// Pause telemetry & background streams (e.g. window minimized) WITHOUT discarding
+    /// in-memory logs, connections or traffic history, so restoring the window is seamless.
+    pub fn pause_telemetry_for_minimize(&mut self) {
+        self.lightweight = true;
+        self.stop_telemetry();
+        if let Some(task) = self.exit_task.take() {
+            task.abort();
+        }
+    }
+
     pub fn exit_lightweight(&mut self) {
         if !self.lightweight {
             return;
