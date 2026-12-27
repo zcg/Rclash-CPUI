@@ -217,9 +217,22 @@ pub mod windows_manage {
         // Resolve the target service binary: always run from the App's own directory (never copy
         // a second divergent copy into C:\ProgramData). If invoked from the legacy ProgramData path,
         // keep using it so existing installs migrate cleanly without file locks.
-        let service_target = service_src
-            .canonicalize()
-            .unwrap_or_else(|_| service_src.to_path_buf());
+        let service_target = {
+            let canon = service_src.canonicalize().unwrap_or_else(|_| service_src.to_path_buf());
+            #[cfg(windows)]
+            {
+                let s = canon.to_string_lossy();
+                if let Some(rest) = s.strip_prefix(r"\?\") {
+                    PathBuf::from(rest)
+                } else {
+                    canon
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                canon
+            }
+        };
         if !service_target.is_file() {
             return Err(format!(
                 "Service binary not found: {}",

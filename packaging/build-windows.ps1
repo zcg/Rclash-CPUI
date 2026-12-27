@@ -138,7 +138,11 @@ if (-not $DryRun) {
         if (-not $Version) { throw "Cannot read rclash-app-cpui version" }
         $SetupPath = Join-Path $DistDir "Rclash-CPUI-windows-x86_64-setup.exe"
         Push-Location (Join-Path $RootDir "packaging\windows")
-        & $MakeNSIS.Source "/DVERSION=$Version" "/DSTAGE_DIR=$StageDir" "/DOUT_PATH=$SetupPath" `
+        $PreScript = Join-Path $RootDir "packaging\windows
+clash-service-pre.ps1"
+          $PostScript = Join-Path $RootDir "packaging\windows
+clash-service-post.ps1"
+          & $MakeNSIS.Source "/DVERSION=$Version" "/DSTAGE_DIR=$StageDir" "/DOUT_PATH=$SetupPath" `
             (Join-Path $RootDir "packaging\windows\rclash.nsi")
         Pop-Location
         if ($LASTEXITCODE -ne 0) { throw "NSIS installer build failed" }

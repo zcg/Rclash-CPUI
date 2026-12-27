@@ -2,7 +2,8 @@ Unicode true
 Name "Rclash-CPUI"
 OutFile "${OUT_PATH}"
 InstallDir "$LOCALAPPDATA\Programs\Rclash-CPUI"
-RequestExecutionLevel user
+; Administrator rights: setup stops service & app before writing and restarts service after.
+RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Rclash-CPUI"
@@ -12,16 +13,22 @@ InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN "$INSTDIR\rclash-cpui.exe"
-!define MUI_FINISHPAGE_RUN_NOTCHECKED
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAppAsUser
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+Function LaunchAppAsUser
+  ; explorer.exe runs at Medium IL (desktop user) so the GUI is not launched elevated.
+  ExecShell "open" "explorer.exe" "$INSTDIR\rclash-cpui.exe"
+FunctionEnd
 
 Function .onInit
   ${IfNot} ${RunningX64}
@@ -31,6 +38,22 @@ Function .onInit
 FunctionEnd
 
 Section "Rclash-CPUI"
+  DetailPrint "Stopping RclashService and closing running app..."
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\rclash_pre.cmd" w
+  FileWrite $0 "@echo off$\r$\n"
+  FileWrite $0 "sc.exe stop RclashService >nul 2>nul$\r$\n"
+  FileWrite $0 "ping -n 2 -w 500 127.0.0.1 >nul 2>nul$\r$\n"
+  FileWrite $0 "taskkill /F /IM rclash_service.exe >nul 2>nul$\r$\n"
+  FileWrite $0 "taskkill /F /IM rclash-cpui.exe >nul 2>nul$\r$\n"
+  FileWrite $0 "ping -n 2 -w 500 127.0.0.1 >nul 2>nul$\r$\n"
+  FileWrite $0 "exit /b 0$\r$\n"
+  FileClose $0
+  nsExec::ExecToStack 'cmd.exe /C "$PLUGINSDIR\rclash_pre.cmd"'
+  Pop $0
+  Delete "$PLUGINSDIR\rclash_pre.cmd"
+
+  DetailPrint "Installing files..."
   ClearErrors
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*"
@@ -38,12 +61,13 @@ Section "Rclash-CPUI"
   IfErrors 0 +3
     SetErrorLevel 1
     Abort
-  ; Updater stages on the same volume. Keep live shortcuts and registry untouched.
+
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/RCLASHSTAGE" $1
   IfErrors +2
-    Return
+  Goto rclash_section_end
+
   CreateShortcut "$SMPROGRAMS\Rclash-CPUI.lnk" "$INSTDIR\rclash-cpui.exe"
   CreateShortcut "$DESKTOP\Rclash-CPUI.lnk" "$INSTDIR\rclash-cpui.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Rclash-CPUI"
@@ -54,20 +78,50 @@ Section "Rclash-CPUI"
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
+  rclash_section_end:
+  DetailPrint "Starting RclashService if installed..."
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\rclash_post.cmd" w
+  FileWrite $0 "@echo off$\r$\n"
+  FileWrite $0 "sc.exe query RclashService >nul 2>nul$\r$\n"
+  FileWrite $0 "if errorlevel 1 exit /b 0$\r$\n"
+  FileWrite $0 "sc.exe query RclashService 2>nul | findstr RUNNING >nul 2>nul$\r$\n"
+  FileWrite $0 "if not errorlevel 1 exit /b 0$\r$\n"
+  FileWrite $0 "sc.exe start RclashService >nul 2>nul$\r$\n"
+  FileWrite $0 "for /L %%i in (1,1,30) do ($\r$\n"
+  FileWrite $0 "  ping -n 1 -w 300 127.0.0.1 >nul 2>nul$\r$\n"
+  FileWrite $0 "  sc.exe query RclashService 2>nul | findstr RUNNING >nul 2>nul$\r$\n"
+  FileWrite $0 "  if not errorlevel 1 goto done$\r$\n"
+  FileWrite $0 ")$\r$\n"
+  FileWrite $0 ":done$\r$\n"
+  FileWrite $0 "exit /b 0$\r$\n"
+  FileClose $0
+  nsExec::ExecToStack 'cmd.exe /C "$PLUGINSDIR\rclash_post.cmd"'
+  Pop $0
+  Delete "$PLUGINSDIR\rclash_post.cmd"
 SectionEnd
 
 Section "Uninstall"
-  IfFileExists "$INSTDIR\rclash-cpui.exe" 0 +2
-    ExecWait '"$INSTDIR\rclash-cpui.exe" --remove-autostart'
+  InitPluginsDir
+  FileOpen $0 "$PLUGINSDIR\rclash_un.cmd" w
+  FileWrite $0 "@echo off$\r$\n"
+  FileWrite $0 "taskkill /F /IM rclash-cpui.exe >nul 2>nul$\r$\n"
+  FileWrite $0 "taskkill /F /IM concord.exe >nul 2>nul$\r$\n"
+  FileWrite $0 "sc.exe stop RclashService >nul 2>nul$\r$\n"
+  FileWrite $0 "taskkill /F /IM rclash_service.exe >nul 2>nul$\r$\n"
+  FileWrite $0 "ping -n 2 -w 500 127.0.0.1 >nul 2>nul$\r$\n"
+  FileWrite $0 "sc.exe delete RclashService >nul 2>nul$\r$\n"
+  FileWrite $0 "exit /b 0$\r$\n"
+  FileClose $0
+  nsExec::ExecToStack 'cmd.exe /C "$PLUGINSDIR\rclash_un.cmd"'
+  Pop $0
+  Delete "$PLUGINSDIR\rclash_un.cmd"
   ClearErrors
   Delete "$INSTDIR\rclash-cpui.exe"
   Delete "$INSTDIR\rclash_script_runner.exe"
   Delete "$INSTDIR\rclash_service.exe"
   Delete "$INSTDIR\sidecar\concord.exe"
   Delete "$INSTDIR\sidecar\concord_tsnet.dll"
-  IfErrors 0 +3
-    MessageBox MB_OK|MB_ICONSTOP "Close Rclash-CPUI from the system tray and retry uninstalling."
-    Abort
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Rclash-CPUI"
   Delete "$SMPROGRAMS\Rclash-CPUI.lnk"
   Delete "$DESKTOP\Rclash-CPUI.lnk"
@@ -81,6 +135,6 @@ Section "Uninstall"
   Delete "$INSTDIR\Concord-LICENSE"
   Delete "$INSTDIR\Concord-THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\Uninstall.exe"
-  RMDir "$INSTDIR"
+  RMDir /REBOOTOK "$INSTDIR"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
 SectionEnd
