@@ -881,8 +881,8 @@ impl AndroidRpcBackend {
                         cum_down = item.get("totalDown").and_then(|x| x.as_i64()).unwrap_or(0);
                     }
                     if !items.is_empty() {
-                        let _ = total_up_c.store(cum_up.max(0) as u64, Ordering::Relaxed);
-                        let _ = total_down_c.store(cum_down.max(0) as u64, Ordering::Relaxed);
+                        total_up_c.store(cum_up.max(0) as u64, Ordering::Relaxed);
+                        total_down_c.store(cum_down.max(0) as u64, Ordering::Relaxed);
                         traf_fan.emit(TrafficSample {
                             up: last_up.max(0) as u64,
                             down: last_down.max(0) as u64,
@@ -1116,10 +1116,7 @@ fn fanout_stream<T: Send + 'static>(
     rx: tokio::sync::mpsc::Receiver<T>,
 ) -> BoxStream<'static, Result<T, CoreError>> {
     Box::pin(futures::stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Some(item) => Some((Ok(item), rx)),
-            None => None,
-        }
+        rx.recv().await.map(|item| (Ok(item), rx))
     }))
 }
 
@@ -1453,11 +1450,10 @@ impl CoreBackend for AndroidRpcBackend {
                             if out_tx.send(ts_status_from_value(data)).is_err() {
                                 break;
                             }
-                        } else if v.get("network").is_some() {
-                            if out_tx.send(ts_status_from_value(&v)).is_err() {
+                        } else if v.get("network").is_some()
+                            && out_tx.send(ts_status_from_value(&v)).is_err() {
                                 break;
                             }
-                        }
                     }
                 });
                 futures::stream::unfold(

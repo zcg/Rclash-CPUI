@@ -52,6 +52,7 @@ fn bridge() -> Result<&'static JavaBridge, String> {
         .ok_or_else(|| "JNI bridge not initialized".to_owned())
 }
 
+#[allow(clippy::not_unsafe_ptr_arg_deref)] // Called from JNI bridge which supplies the live JavaVM pointer
 pub fn init_jni_store(
     env: &mut JNIEnv,
     activity: &JObject,
@@ -205,7 +206,7 @@ unsafe extern "C" fn on_protect(_ctx: *mut c_void, fd: i32) -> bool {
     };
     match env.call_static_method_unchecked(
         &b.vpn_service_cls,
-        &b.protect_method,
+        b.protect_method,
         jni::signature::ReturnType::Primitive(jni::signature::Primitive::Boolean),
         &[jni::sys::jvalue { i: fd }],
     ) {
@@ -504,7 +505,7 @@ pub fn request_vpn_start(yaml: String, mtu: u32, log_level: &str) {
         .ok()
         .and_then(|slot| {
             slot.as_ref()
-                .and_then(|weak| weak.upgrade_local(&mut env).ok())
+                .and_then(|weak| weak.upgrade_local(&env).ok())
         })
         .and_then(|opt| opt);
     let Some(act_obj) = activity_obj else {
@@ -553,7 +554,7 @@ pub fn request_vpn_stop() {
     };
     if let Ok(mut slot) = b.current_activity.lock() {
         if let Some(weak) = slot.take() {
-            if let Ok(Some(act_obj)) = weak.upgrade_local(&mut env) {
+            if let Ok(Some(act_obj)) = weak.upgrade_local(&env) {
                 let _ = env.call_method(act_obj, "stopLocalVpn", "()V", &[]);
             }
             *slot = Some(weak);
@@ -588,7 +589,7 @@ fn launch_core_and_tun(fd: i32, yaml: &str, mtu: u32, home_str: &str, log_level:
 
 fn run_core_and_tun(
     fd: i32,
-    home: &PathBuf,
+    home: &std::path::Path,
     yaml: &str,
     mtu: u32,
     log_level: &str,
@@ -868,7 +869,7 @@ pub fn open_url_android(url: &str) -> bool {
         .current_activity
         .lock()
         .ok()
-        .and_then(|slot| slot.as_ref().and_then(|w| w.upgrade_local(&mut env).ok()))
+        .and_then(|slot| slot.as_ref().and_then(|w| w.upgrade_local(&env).ok()))
         .and_then(|o| o);
     let cls_obj = if let Some(act) = activity_obj {
         env.call_method(&act, "getClass", "()Ljava/lang/Class;", &[])
@@ -914,7 +915,7 @@ pub fn configure_tsnet_lib_path(env: &mut JNIEnv, activity: &JObject) {
         .and_then(|s| {
             env.get_string(&jni::objects::JString::from(s))
                 .ok()
-                .map(|s| Into::<String>::into(s))
+                .map(Into::<String>::into)
         });
     if let Some(dir) = dir {
         if !dir.is_empty() {

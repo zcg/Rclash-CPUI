@@ -8,6 +8,7 @@
 use rclash_core::config::CoreEngine;
 use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::Profile;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use rclash_core::CoreError;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -550,18 +551,6 @@ pub async fn preview(
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub async fn start(
-    _paths: &AppPaths,
-    _index: &ProfileIndex,
-    _profile: &Profile,
-    _prefs: &Preferences,
-) -> Result<(Arc<ManagedCoreBackend>, u16), CoreError> {
-    Err(CoreError::Unsupported(
-        "Managed core subprocesses are unavailable on mobile; use a remote endpoint or the native VPN host."
-            .into(),
-    ))
-}
 
 pub async fn fetch_core(
     backend: std::sync::Arc<dyn rclash_core::traits::CoreBackend>,

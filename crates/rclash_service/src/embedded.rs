@@ -211,7 +211,6 @@ mod tests {
         assert_eq!(EmbeddedEngine::from_name("unknown"), None);
     }
 
-    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn available_engines_matches_features() {
         let available = available_engines();
@@ -234,10 +233,10 @@ mod tests {
         let result = launch(sample(EmbeddedEngine::Meow)).await;
         match result {
             Err(EmbeddedError::FeatureDisabled("meow-rs")) => {
-                assert!(!cfg!(feature = "embedded-meow"));
+                if cfg!(feature = "embedded-meow") { panic!("expected meow feature disabled"); }
             }
             Err(EmbeddedError::UpstreamEntryMissing("meow-rs", _)) => {
-                assert!(cfg!(feature = "embedded-meow"));
+                if !cfg!(feature = "embedded-meow") { panic!("expected meow feature enabled"); }
             }
             Ok(_) => panic!("no embedded meow entry exists at the pinned revision"),
             Err(other) => panic!("unexpected error: {other}"),

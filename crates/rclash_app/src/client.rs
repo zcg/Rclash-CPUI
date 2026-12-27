@@ -756,7 +756,7 @@ impl Client {
     pub fn waker_shared(&self) -> std::sync::Arc<Mutex<Option<Waker>>> {
         #[cfg(target_os = "android")]
         {
-            return self.waker_shared.clone();
+            self.waker_shared.clone()
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -1919,6 +1919,7 @@ impl Client {
                 }
                 Event::Connect {
                     generation,
+                    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_variables))]
                     effective_port,
                     backend,
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2758,7 +2759,7 @@ impl Client {
     fn has_concord_ipc_backend(&self) -> bool {
         #[cfg(target_os = "android")]
         {
-            return self.backend.is_some();
+            self.backend.is_some()
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -2775,7 +2776,6 @@ impl Client {
             self.prefs.tailscale.enable = true;
             self.save_prefs();
             self.start_managed();
-            return;
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -3599,7 +3599,6 @@ impl Client {
             } else {
                 self.start_managed();
             }
-            return;
         }
         #[cfg(not(target_os = "android"))]
         self.toggle_tun_desktop_body();
@@ -4186,7 +4185,6 @@ impl Client {
             } else {
                 "已设为自动选择（由系统 VPN 保护出站）".into()
             });
-            return;
         }
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
