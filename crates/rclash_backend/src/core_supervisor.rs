@@ -1223,9 +1223,20 @@ impl CoreSupervisor {
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(dir) = config.binary_path.parent() {
-            let lib = dir.join("concord_tsnet.dll");
-            if lib.is_file() {
+        if config.engine == CoreEngine::Concord {
+            let local_lib = config.binary_path.parent().map(|dir| dir.join("concord_tsnet.dll")).filter(|p| p.is_file());
+            let fallback_lib = config
+                .binary_path
+                .ancestors()
+                .filter_map(|a| a.parent().map(|p| p.join("sidecar").join("concord_tsnet.dll")))
+                .chain(
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|e| e.parent().map(|d| d.join("sidecar").join("concord_tsnet.dll")))
+                        .into_iter(),
+                )
+                .find(|p| p.is_file());
+            if let Some(lib) = local_lib.or(fallback_lib) {
                 cmd.env("CONCORD_TSNET_LIB", &lib);
             }
         }
