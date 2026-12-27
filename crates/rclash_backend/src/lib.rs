@@ -87,7 +87,7 @@ pub use sysproxy::{
     shell_proxy_export_snippet, CrashSafeSystemProxy, DirtyLockRecord, LinuxDesktopProxyKind,
     NicProxySnapshot, OsSystemProxyDriver, ProxyEnvConflict, ProxyEnvSource, RecoveryOutcome,
     SystemProxyBackup, SystemProxyDriver,
-};
+, ProxyOwnership };
 pub use transport::MihomoTransport;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub use tun_service::{

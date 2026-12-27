@@ -47,6 +47,51 @@ pub enum RecoveryOutcome {
     RestoredFromCrash { interfaces_restored: usize },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxyOwnership {
+    Ours { host: String, port: u16 },
+    External { reason: &'static str },
+    Unmanaged,
+}
+
+pub fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h == "127.0.0.1" || h.starts_with("127.")
+}
+
+pub fn decide_proxy_ownership(
+    lock_owner: Option<(&str, u16)>,
+    live_enabled: bool,
+    live_server: Option<&str>,
+    live_pac: Option<&str>,
+) -> ProxyOwnership {
+    let Some((owner_host, owner_port)) = lock_owner else {
+        return ProxyOwnership::Unmanaged;
+    };
+    if !live_enabled {
+        return ProxyOwnership::External { reason: "disabled externally" };
+    }
+    if live_pac.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return ProxyOwnership::External { reason: "PAC script configured externally" };
+    }
+    let Some(server) = live_server.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ProxyOwnership::External { reason: "proxy server missing" };
+    };
+    let (cur_host, cur_port) = match server.rsplit_once(':') {
+        Some((h, p)) => (
+            h.trim().trim_start_matches('[').trim_end_matches(']'),
+            p.trim().parse::<u16>().unwrap_or(0),
+        ),
+        None => (server, 0),
+    };
+    let same_host = cur_host.eq_ignore_ascii_case(owner_host)
+        || (is_loopback_host(cur_host) && is_loopback_host(owner_host));
+    if same_host && cur_port == owner_port {
+        return ProxyOwnership::Ours { host: cur_host.to_string(), port: cur_port };
+    }
+    ProxyOwnership::External { reason: "proxy points to a different endpoint" }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinuxDesktopProxyKind {
     Gnome,
@@ -67,6 +112,9 @@ pub trait SystemProxyDriver: Send + Sync {
         (None, None)
     }
     fn restore_raw_windows(&self, _raw_server: Option<&str>, _pac_url: Option<&str>) {}
+    fn current_pac_url(&self) -> Option<String> {
+        None
+    }
     fn needs_shell_export_fallback(&self) -> bool {
         false
     }
@@ -287,9 +335,42 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
     }
 
     /// Checks for `sysproxy_dirty.lock` on startup and restores `sysproxy_backup.json` if found.
+    pub fn owned_endpoint(&self) -> Option<(String, u16)> {
+        let raw = fs::read_to_string(self.paths.sysproxy_dirty_lock_file()).ok()?;
+        let rec: DirtyLockRecord = serde_json::from_str(&raw).ok()?;
+        Some((rec.host, rec.port))
+    }
+
+    pub fn drop_ownership_files(&self) {
+        let _ = fs::remove_file(self.paths.sysproxy_dirty_lock_file());
+        let _ = fs::remove_file(self.paths.sysproxy_backup_file());
+    }
+
+    pub fn assess_ownership(&self) -> ProxyOwnership {
+        let owner = self.owned_endpoint();
+        let enabled = self.driver.is_enabled().unwrap_or(false);
+        let server = self
+            .driver
+            .current_server()
+            .ok()
+            .flatten()
+            .map(|(h, p)| format!("{h}:{p}"));
+        let pac = self.driver.current_pac_url();
+        decide_proxy_ownership(
+            owner.as_ref().map(|(h, p)| (h.as_str(), *p)),
+            enabled,
+            server.as_deref(),
+            pac.as_deref(),
+        )
+    }
+
     pub fn recover_if_dirty(&self) -> Result<RecoveryOutcome, CoreError> {
         let lock_path = self.paths.sysproxy_dirty_lock_file();
         if !lock_path.exists() {
+            return Ok(RecoveryOutcome::Clean);
+        }
+        if !matches!(self.assess_ownership(), ProxyOwnership::Ours { .. }) {
+            self.drop_ownership_files();
             return Ok(RecoveryOutcome::Clean);
         }
 
@@ -404,6 +485,10 @@ impl<D: SystemProxyDriver> CrashSafeSystemProxy<D> {
 
     pub fn clear_system_proxy(&self) -> Result<(), CoreError> {
         let lock_path = self.paths.sysproxy_dirty_lock_file();
+        if lock_path.exists() && matches!(self.assess_ownership(), ProxyOwnership::External { .. }) {
+            self.drop_ownership_files();
+            return Ok(());
+        }
         let backup_path = self.paths.sysproxy_backup_file();
 
         if let Ok(raw) = fs::read_to_string(&backup_path) {
@@ -966,6 +1051,10 @@ mod os_impl {
             Ok(Some((h.to_owned(), p.parse::<u16>().unwrap_or(0))))
         }
 
+        fn current_pac_url(&self) -> Option<String> {
+            self.capture_raw_windows().1
+        }
+
         fn capture_raw_windows(&self) -> (Option<String>, Option<String>) {
             let wsub = to_wide(SUBKEY);
             let mut hkey: HKEY = std::ptr::null_mut();
@@ -1192,5 +1281,34 @@ mod os_impl {
                 .first()
                 .is_some_and(|n| n.http_enabled))
         }
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn ownership_keeps_only_matching_loopback_owner() {
+        assert_eq!(
+            decide_proxy_ownership(Some(("127.0.0.1", 7890)), true, Some("127.0.0.1:7890"), None),
+            ProxyOwnership::Ours { host: "127.0.0.1".into(), port: 7890 }
+        );
+        assert!(matches!(
+            decide_proxy_ownership(Some(("127.0.0.1", 7890)), true, Some("127.0.0.1:7897"), None),
+            ProxyOwnership::External { .. }
+        ));
+        assert!(matches!(
+            decide_proxy_ownership(Some(("127.0.0.1", 7890)), true, Some("192.168.1.5:8080"), None),
+            ProxyOwnership::External { .. }
+        ));
+        assert!(matches!(
+            decide_proxy_ownership(Some(("127.0.0.1", 7890)), false, Some("127.0.0.1:7890"), None),
+            ProxyOwnership::External { .. }
+        ));
+        assert_eq!(
+            decide_proxy_ownership(None, true, Some("127.0.0.1:7890"), None),
+            ProxyOwnership::Unmanaged
+        );
     }
 }

@@ -3601,7 +3601,14 @@ impl Client {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn repair_sysproxy_drift(&mut self, now: Instant) {
-        if !(self.prefs.sysproxy_enabled && self.prefs.managed_mode_enabled) {
+        let due = self
+            .sysproxy_repair_last
+            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
+        if !due {
+            return;
+        }
+        self.sysproxy_repair_last = Some(now);
+        if !self.prefs.managed_mode_enabled {
             return;
         }
         let port = if self.config.mixed_port > 0 {
@@ -3609,27 +3616,43 @@ impl Client {
         } else {
             self.prefs.managed_mixed_port
         };
-        let proxy = rclash_backend::CrashSafeSystemProxy::new(
-            self.paths.clone(),
-            std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
-        );
-        let mismatch = proxy
-            .current_server()
-            .ok()
-            .flatten()
-            .map_or(true, |(h, p)| {
-                p != port || !(h == "127.0.0.1" || h == "localhost")
-            });
-        let due = self
-            .sysproxy_repair_last
-            .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(60));
-        if mismatch && due {
-            self.sysproxy_repair_last = Some(now);
-            let bypass = self.prefs.sysproxy_bypass.clone();
-            self.runtime_handle.spawn_blocking(move || {
-                let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
-            });
-        }
+        let paths = self.paths.clone();
+        let enabled_pref = self.prefs.sysproxy_enabled;
+        let bypass = self.prefs.sysproxy_bypass.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn_blocking(move || {
+            let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                paths,
+                std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+            );
+            match proxy.assess_ownership() {
+                rclash_backend::ProxyOwnership::Ours { .. } => {
+                    if enabled_pref {
+                        let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                    }
+                }
+                rclash_backend::ProxyOwnership::Unmanaged => {
+                    if enabled_pref {
+                        let _ = proxy.set_system_proxy("127.0.0.1", port, &bypass);
+                    }
+                }
+                rclash_backend::ProxyOwnership::External { .. } => {
+                    // Another proxy client or a manual user edit owns the OS proxy now:
+                    // drop our claim silently instead of fighting to overwrite it.
+                    proxy.drop_ownership_files();
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::SysProxy {
+                            enabled: false,
+                            error: None,
+                            silent: true,
+                        },
+                    );
+                }
+            }
+        });
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
