@@ -1248,6 +1248,10 @@ impl CoreSupervisor {
             ))
         })?;
 
+        let job_guard = child.id().and_then(rclash_core::process_guard::CoreProcessGuard::attach_pid);
+        if let Some(child_pid) = child.id() {
+            rclash_core::process_guard::disable_power_throttling_pid(child_pid);
+        }
         let stderr_tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
             STDERR_TAIL_LIMIT,
         )));
@@ -1383,6 +1387,7 @@ impl CoreSupervisor {
         let (done_tx, done_rx) = oneshot::channel::<()>();
 
         tokio::spawn(async move {
+            let _job_guard = job_guard;
             tokio::select! {
                 res = child.wait() => {
                     running_clone.store(false, Ordering::SeqCst);

@@ -7,6 +7,7 @@ pub mod i18n;
 pub mod layout;
 pub mod models;
 pub mod navigation;
+pub mod process_guard;
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub mod service_ipc;
 pub mod theme;

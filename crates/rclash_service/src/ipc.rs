@@ -155,6 +155,7 @@ struct ActiveSession {
     session_id: u64,
     owner: PeerIdentity,
     child: Child,
+    _process_guard: Option<rclash_core::process_guard::CoreProcessGuard>,
     engine: CoreEngine,
     #[cfg_attr(not(windows), allow(dead_code))]
     tun_enabled: bool,
@@ -635,6 +636,9 @@ impl ServiceDaemon {
                     }
                 };
 
+                let child_pid = child.id().unwrap_or(0);
+                let process_guard = rclash_core::process_guard::CoreProcessGuard::attach_pid(child_pid);
+                rclash_core::process_guard::disable_power_throttling_pid(child_pid);
                 let stderr_tail: StderrTail = Arc::new(std::sync::Mutex::new(
                     VecDeque::with_capacity(STDERR_TAIL_LIMIT),
                 ));
@@ -685,6 +689,7 @@ impl ServiceDaemon {
                     session_id: sid,
                     owner: peer.clone(),
                     child,
+                    _process_guard: process_guard,
                     engine: effective_engine,
                     tun_enabled,
                     isolated_runtime_dir: isolated_dir.clone(),
