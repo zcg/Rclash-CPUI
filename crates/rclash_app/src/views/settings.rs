@@ -361,6 +361,24 @@ fn extra_runtime_fields(app: &mut RclashApp, ui: &mut Ui<'_>, zh: bool) {
                 }
             });
         if is_desktop() {
+            let mut fail_closed = app.client.prefs.fail_closed;
+            if ui
+                .switch(&mut fail_closed)
+                .label(t(zh, "Fail-closed on crash", "断网保护（防真实 IP 泄露）"))
+            {
+                app.client.prefs.fail_closed = fail_closed;
+                app.client.save_prefs();
+            }
+            ui.text(t(zh, "While auto-restarting after a core crash, keep system proxy pointing at the local port so traffic never bypasses the proxy directly. Dead proxy is still cleared after all retries fail or on manual stop.", "内核崩溃自动重启期间保持系统代理指向本地端口，避免重启瞬间流量绕过代理直连泄露真实 IP；全部重试失败或手动停止内核时仍会自动恢复。")).text_sm().muted();
+            let mut port_fb = app.client.prefs.port_fallback;
+            if ui
+                .switch(&mut port_fb)
+                .label(t(zh, "Auto-shift occupied port", "混合端口被占用时自动顺延"))
+            {
+                app.client.prefs.port_fallback = port_fb;
+                app.client.save_prefs();
+            }
+            ui.text(t(zh, "If the configured mixed port is used by another app, pick the next available port automatically instead of failing to start.", "当配置的混合端口被其他程序占用时，自动顺延选择下一个空闲端口启动，并同步更新系统代理。")).text_sm().muted();
             ui.field(t(zh, "Proxy bypass", "代理绕过列表"))
                 .children(|ui| {
                     let mut bypass = app.client.prefs.sysproxy_bypass.join(", ");

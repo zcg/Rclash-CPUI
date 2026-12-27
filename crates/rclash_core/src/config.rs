@@ -266,6 +266,11 @@ pub struct Preferences {
     pub custom_theme: CustomThemePreferences,
     pub ui_zoom: f32,
     pub reduce_motion: bool,
+    /// Fail-closed privacy protection: keep local system proxy during core crash auto-restart
+    /// so traffic cannot bypass the proxy directly while the core restarts.
+    pub fail_closed: bool,
+    /// When the mixed port is occupied by another process, auto-pick the next free port.
+    pub port_fallback: bool,
     pub locale: Option<SupportedLocale>,
     pub sidebar_collapsed: bool,
     pub sidebar_width: f32,
@@ -333,6 +338,8 @@ impl Default for Preferences {
             custom_theme: CustomThemePreferences::default(),
             ui_zoom: 1.0,
             reduce_motion: false,
+            fail_closed: true,
+            port_fallback: false,
             locale: None,
             sidebar_collapsed: false,
             sidebar_width: 200.0,

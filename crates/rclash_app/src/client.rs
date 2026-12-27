@@ -244,6 +244,10 @@ pub enum Event {
         silent: bool,
     },
     SysproxyRegistryChanged,
+    ControllerPing {
+        generation: u64,
+        ok: bool,
+    },
     WatchdogTick {
         generation: u64,
     },
@@ -473,6 +477,14 @@ pub struct Client {
     core_restart_task: Option<tokio::task::JoinHandle<()>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     core_restart_attempts: u32,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    core_crash_times: Vec<Instant>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    core_healthy_since: Option<Instant>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    controller_fail_streak: u8,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    controller_probe_busy: bool,
     watchdog_task: Option<tokio::task::JoinHandle<()>>,
     watchdog_last_tick: std::time::Instant,
     applied_interface: Option<String>,
@@ -639,6 +651,14 @@ impl Client {
             core_restart_task: None,
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             core_restart_attempts: 0,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            core_crash_times: Vec::new(),
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            core_healthy_since: None,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            controller_fail_streak: 0,
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            controller_probe_busy: false,
             watchdog_task: None,
             watchdog_last_tick: Instant::now(),
             applied_interface: None,
@@ -864,6 +884,12 @@ impl Client {
         self.generation += 1;
         self.core_restart_task.take().map(|t| t.abort());
         self.core_restart_attempts = 0;
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            self.core_crash_times.clear();
+            self.core_healthy_since = None;
+            self.controller_fail_streak = 0;
+        }
         let generation = self.generation;
         let previous_managed = self.managed.take();
         self.health = Health::ManagedStarting;
@@ -1021,6 +1047,9 @@ impl Client {
                 task.abort();
             }
             self.core_restart_attempts = 0;
+            self.core_crash_times.clear();
+            self.core_healthy_since = None;
+            self.controller_fail_streak = 0;
         }
         self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1184,31 +1213,82 @@ impl Client {
         if let Some(task) = self.core_restart_task.take() {
             task.abort();
         }
-        const MAX_ATTEMPTS: u32 = 4;
-        if self.core_restart_attempts >= MAX_ATTEMPTS {
-            self.health_error = Some("内核多次意外退出，已停止自动重启，请检查日志或网络。".into());
-            return;
-        }
-        let attempt = self.core_restart_attempts;
-        self.core_restart_attempts += 1;
-        let delay = Duration::from_millis(500 << attempt.min(3));
-        let paths = self.paths.clone();
-        let was_sysproxy_enabled = self.prefs.sysproxy_enabled;
-        let tx = self.tx.clone();
-        let waker = self.waker.clone();
-        self.core_restart_task = Some(self.runtime_handle.spawn(async move {
-            tokio::time::sleep(delay).await;
-            if was_sysproxy_enabled {
+        const WINDOW_SECS: u64 = 300;
+        const BACKOFFS_MS: [u64; 3] = [1_000, 5_000, 15_000];
+        let now = Instant::now();
+        self.core_crash_times
+            .retain(|t| now.duration_since(*t) < Duration::from_secs(WINDOW_SECS));
+        let idx = self.core_crash_times.len();
+        if idx >= BACKOFFS_MS.len() {
+            self.health_error = Some(
+                "内核多次异常退出，已停止自动重启，请检查日志后手动启动。".into(),
+            );
+            self.last_error = self.health_error.clone();
+            let paths = self.paths.clone();
+            self.runtime_handle.spawn_blocking(move || {
                 let proxy = rclash_backend::CrashSafeSystemProxy::new(
                     paths,
                     std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
                 );
                 let _ = proxy.clear_system_proxy();
+            });
+            if self.prefs.sysproxy_enabled {
+                self.prefs.sysproxy_enabled = false;
+                self.save_prefs();
             }
+            return;
+        }
+        self.core_crash_times.push(now);
+        let delay_ms = BACKOFFS_MS[idx];
+        if !self.prefs.fail_closed && self.prefs.sysproxy_enabled {
+            let paths = self.paths.clone();
+            self.runtime_handle.spawn_blocking(move || {
+                let proxy = rclash_backend::CrashSafeSystemProxy::new(
+                    paths,
+                    std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                );
+                let _ = proxy.clear_system_proxy();
+            });
+        }
+        self.last_error = Some(format!(
+            "内核异常中断，{} 秒后自动重启（第 {}/3 次）…",
+            delay_ms / 1000,
+            idx + 1
+        ));
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.core_restart_task = Some(self.runtime_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             emit(&tx, &waker, Event::RestartCoreAfterExit);
         }));
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn on_controller_ping(&mut self, generation: u64, ok: bool) {
+        self.controller_probe_busy = false;
+        if generation != self.generation || !matches!(self.health, Health::Connected) {
+            return;
+        }
+        if ok {
+            self.controller_fail_streak = 0;
+            if self.core_healthy_since.is_none() {
+                self.core_healthy_since = Some(Instant::now());
+            } else if self
+                .core_healthy_since
+                .is_some_and(|t| Instant::now().duration_since(t) >= Duration::from_secs(60))
+            {
+                self.core_crash_times.clear();
+                self.core_restart_attempts = 0;
+            }
+            return;
+        }
+        self.core_healthy_since = None;
+        self.controller_fail_streak = self.controller_fail_streak.saturating_add(1);
+        if self.controller_fail_streak >= 3 {
+            self.controller_fail_streak = 0;
+            self.trigger_unresponsive_restart();
+        }
+    }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn watch_exit(&mut self, _generation: u64) {}
 
@@ -1624,6 +1704,12 @@ impl Client {
                 Event::SysproxyRegistryChanged => {
                     self.sysproxy_dirty_now = true;
                 }
+                Event::ControllerPing { generation, ok } => {
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    self.on_controller_ping(generation, ok);
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    let _ = (generation, ok);
+                }
                 Event::WatchdogTick { generation } => {
                     if self.page == NavPage::Tailscale && self.prefs.tailscale.enable {
                         self.spawn_tailscale_status_fetch();
@@ -1733,6 +1819,9 @@ impl Client {
                             #[cfg(target_os = "windows")]
                             {
                                 self.cleanup_dead_sysproxy();
+                                if self.prefs.managed_mode_enabled && !self.core_crash_times.is_empty() {
+                                    self.schedule_core_restart();
+                                }
                                 if let Some(err) = &self.last_error {
                                     if err.contains("Administrator authorization was cancelled") {
                                         self.last_error = Some("TUN 启动需要管理员授权以更新系统服务，本次授权被取消。请在「设置 → 虚拟网卡」中重试或关闭虚拟网卡使用系统代理。".into());
@@ -3423,6 +3512,9 @@ impl Client {
 
     #[cfg(target_os = "windows")]
     fn cleanup_dead_sysproxy(&mut self) {
+        if self.prefs.fail_closed && self.core_restart_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
         let proxy = rclash_backend::CrashSafeSystemProxy::new(
             self.paths.clone(),
             std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
@@ -3612,6 +3704,7 @@ impl Client {
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            self.spawn_controller_ping(generation);
             self.check_iface_change(generation);
             self.repair_sysproxy_drift(now);
             if self.sysproxy_dirty_now {
@@ -3620,6 +3713,53 @@ impl Client {
                 self.repair_sysproxy_drift(now);
             }
         }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn spawn_controller_ping(&mut self, generation: u64) {
+        if self.controller_probe_busy {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        self.controller_probe_busy = true;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.runtime_handle.spawn(async move {
+            let res = tokio::time::timeout(Duration::from_secs(5), backend.get_version()).await;
+            emit(
+                &tx,
+                &waker,
+                Event::ControllerPing {
+                    generation,
+                    ok: matches!(res, Ok(Ok(_))),
+                },
+            );
+        });
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn trigger_unresponsive_restart(&mut self) {
+        if !self.prefs.managed_mode_enabled || matches!(self.health, Health::ManagedStopping) {
+            return;
+        }
+        self.generation += 1;
+        self.stop_telemetry();
+        self.backend = None;
+        if let Some(task) = self.exit_task.take() {
+            task.abort();
+        }
+        let old = self.managed.take();
+        self.health = Health::Error;
+        self.health_error = Some("内核控制接口连续无响应，正在自动重启内核".into());
+        self.last_error = self.health_error.clone();
+        self.runtime_handle.spawn(async move {
+            if let Some(m) = old {
+                let _ = tokio::time::timeout(Duration::from_secs(6), m.stop_managed()).await;
+            }
+        });
+        self.schedule_core_restart();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
