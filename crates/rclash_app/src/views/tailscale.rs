@@ -188,6 +188,26 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
             ))
             .text_sm()
             .muted();
+            if app.client.ts_runtime_touched && app.client.prefs.managed_mode_enabled {
+                ui.column().w_fill().gap(6).pt(8).children(|ui| {
+                    ui.text(t(
+                        zh,
+                        "Tunnels are closed. The tailscale runtime library stays in this core process until the core restarts.",
+                        "组网隧道已停止释放；本次运行加载过的组网运行库会驻留到下次重启内核才彻底卸载。",
+                    ))
+                    .text_sm()
+                    .muted();
+                    if ui
+                        .button(t(zh, "Unload mesh runtime (restart core)", "彻底卸载组网组件并释放内存（重启内核）"))
+                        .outline()
+                        .small()
+                        .icon(IconName::RotateCcw)
+                        .clicked()
+                    {
+                        app.client.unload_tailscale_runtime();
+                    }
+                });
+            }
         }
         return;
     }

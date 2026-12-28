@@ -463,6 +463,7 @@ pub struct Client {
     pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
     pub tailscale_busy: bool,
     pub tailscale_disabling: bool,
+    pub ts_runtime_touched: bool,
     tailscale_prev_enable: bool,
     tailscale_op_id: u64,
     pending_ts_desired: Option<bool>,
@@ -686,6 +687,7 @@ impl Client {
             tailscale_status: None,
             tailscale_busy: false,
             tailscale_disabling: false,
+            ts_runtime_touched: false,
             tailscale_prev_enable: false,
             tailscale_op_id: 0,
             pending_ts_desired: None,
@@ -1234,6 +1236,7 @@ impl Client {
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
+        self.ts_runtime_touched = false;
         self.selection_manually_touched.clear();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.auto_restart_in_progress {
@@ -2100,7 +2103,9 @@ impl Client {
                                 }
                                 if let Some(err) = &self.last_error {
                                     if err.contains("Administrator authorization was cancelled") {
-                                        self.last_error = Some("TUN 启动需要管理员授权以更新系统服务，本次授权被取消。请在「设置 → 虚拟网卡」中重试或关闭虚拟网卡使用系统代理。".into());
+                                        self.prefs.tun_enabled = false;
+                                    self.save_prefs();
+                                    self.last_error = Some("已取消管理员授权，无法安装/更新 TUN 系统服务，已为你回退到非 TUN 模式。如需开启请重新拨动「虚拟网卡」开关并在弹窗中点击「是」。".into());
                                     }
                                 }
                             }
@@ -3091,6 +3096,9 @@ impl Client {
         }
         self.tailscale_busy = true;
         self.tailscale_disabling = !enable;
+        if enable {
+            self.ts_runtime_touched = true;
+        }
         self.run_tailscale_apply(next, true);
     }
 
@@ -3169,6 +3177,39 @@ impl Client {
         });
     }
 
+    /// Restarts the local core with Tailscale disabled so the tsnet DLL runtime base is
+    /// completely unloaded from memory. Explicit user action only (never automatic).
+    pub fn unload_tailscale_runtime(&mut self) {
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        {
+            let mut next = self.prefs.tailscale.clone();
+            next.enable = false;
+            self.apply_tailscale(next);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if !self.prefs.managed_mode_enabled || matches!(self.health, Health::ManagedStarting | Health::ManagedStopping) {
+                self.prefs.tailscale.enable = false;
+                self.save_prefs();
+                self.ts_runtime_touched = false;
+                self.tailscale_status = None;
+                self.notice = Some("Tailscale 已保持关闭，内核重启后完全释放组网内存".into());
+                return;
+            }
+            self.prefs.tailscale.enable = false;
+            self.save_prefs();
+            self.tailscale_status = None;
+            self.pending_ts_desired = None;
+            self.pending_tailscale_login = false;
+            self.tailscale_busy = false;
+            self.tailscale_disabling = false;
+            self.notice = Some("正在重启内核以完全卸载组网组件并释放内存（几秒后自动恢复）…".into());
+            // Clean restart so concord_tsnet.dll is never loaded in the new core process.
+            self.start_managed();
+            // Once restarted cleanly, ts_runtime_touched resets in attach_backend.
+        }
+    }
+
     pub fn set_tailscale_enabled(&mut self, enable: bool) {
         let mut next = self.prefs.tailscale.clone();
         next.enable = enable;
@@ -3193,6 +3234,7 @@ impl Client {
     }
 
     pub fn tailscale_login(&mut self) {
+        self.ts_runtime_touched = true;
         self.last_error = None;
         self.prefs.tailscale.enable = true;
         let next = self.prefs.tailscale.clone();
@@ -4064,55 +4106,40 @@ impl Client {
 
     #[cfg(not(target_os = "android"))]
     fn toggle_tun_desktop_body(&mut self) {
-        if self.tun_busy
-            || self.sysproxy_busy
-            || !self.capabilities.can_control_tun
-            || self.backend.is_none()
-        {
+        if self.tun_busy || self.sysproxy_busy {
+            return;
+        }
+        if std::env::args().any(|a| a == "--ui-preview") {
+            self.prefs.tun_enabled = !self.prefs.tun_enabled;
             return;
         }
         let enabled = !self.prefs.tun_enabled;
-        if enabled && !self.service_running {
-            self.last_error = Some(
-                "TUN service is not installed. Install it in Settings → TUN service first.".into(),
-            );
-            return;
-        }
         self.prefs.tun_enabled = enabled;
+        if enabled {
+            // Allow switching into TUN to bring up local managed mode if currently disconnected.
+            self.prefs.managed_mode_enabled = true;
+        }
         self.save_prefs();
         self.notice = Some(if enabled {
-            "TUN enabled; restarting core...".into()
+            "正在开启 TUN 虚拟网卡（若系统服务未安装或版本过旧，将弹出一次管理员授权自动安装）…".into()
         } else {
-            "TUN disabled; restarting core...".into()
+            "正在关闭 TUN 虚拟网卡并切换回系统代理模式…".into()
         });
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            if matches!(self.health, Health::ManagedStarting) {
-                self.prefs.tun_enabled = !enabled;
-                self.save_prefs();
-                self.last_error = Some("Core is still starting; try again once connected.".into());
-                return;
-            }
-            if let Some(managed) = self.managed.take() {
-                self.health = Health::ManagedStopping;
-                self.generation += 1;
-                self.backend = None;
-                self.tun_busy = true;
-                let tx = self.tx.clone();
-                let waker = self.waker.clone();
-                self.runtime_handle.spawn(async move {
-                    managed::stop(&managed).await;
-                    emit(&tx, &waker, Event::TunRestart { error: None });
-                });
-            } else {
-                self.prefs.tun_enabled = !enabled;
-                self.save_prefs();
-                self.last_error =
-                    Some("TUN requires the managed core. Start the managed core first.".into());
-            }
-        }
-    }
 
+        if matches!(self.health, Health::ManagedStarting) {
+            self.notice = Some("内核正在启动中，已记录 TUN 偏好，完成后生效".into());
+            return;
+        }
+        if matches!(self.health, Health::ManagedStopping) {
+            self.last_error = Some("内核正在停止中，请稍候一秒再切换 TUN".into());
+            return;
+        }
+        // Clean managed restart: start_managed_inner runs ensure_service_ready_preflight when TUN is on,
+        // which installs/upgrades the service via a single UAC prompt before launching the elevated core.
+        self.tun_busy = true;
+        self.start_managed_inner(false);
+        self.tun_busy = false;
+    }
     #[cfg(target_os = "windows")]
     fn cleanup_dead_sysproxy(&mut self) {
         if self.prefs.fail_closed
