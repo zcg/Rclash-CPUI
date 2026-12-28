@@ -19,9 +19,9 @@ use rclash_backend::{ExternalCoreBackend, ProfileStore};
 use rclash_backend::{GeoDbFileStatus, GeoDbManager};
 use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::{
-    ConnectionKey, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
-    CoreConfigPatch, CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot,
-    ProxyProvider, RoutingMode, RuleProvider, TrafficSample,
+    ConnectionKey, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig, CoreConfigPatch,
+    CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot, ProxyProvider,
+    RoutingMode, RuleProvider, TrafficSample,
 };
 use rclash_core::navigation::NavPage;
 use rclash_core::traits::CoreBackend;
@@ -87,6 +87,59 @@ impl ServiceProbeEntry {
             status: ServiceProbeStatus::Idle,
         })
         .collect()
+    }
+}
+
+/// Bounded coalescing slots for high-frequency state snapshots (latest-value-wins).
+/// Unlike an unbounded event queue, each slot holds at most ONE pending payload,
+/// so a stalled UI thread can never accumulate dozens of large connection snapshots.
+#[derive(Default)]
+pub struct SnapshotCoalescer {
+    pub memory: std::sync::Mutex<Option<(u64, MemorySample)>>,
+    pub connections: std::sync::Mutex<Option<(u64, ConnectionSnapshot)>>,
+    pub memory_dirty: std::sync::atomic::AtomicBool,
+    pub connections_dirty: std::sync::atomic::AtomicBool,
+}
+
+impl SnapshotCoalescer {
+    pub fn push_memory(&self, generation: u64, sample: MemorySample) -> bool {
+        if let Ok(mut slot) = self.memory.lock() {
+            *slot = Some((generation, sample));
+            if !self
+                .memory_dirty
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return true; // caller should notify UI
+            }
+        }
+        false
+    }
+
+    pub fn push_connections(&self, generation: u64, snapshot: ConnectionSnapshot) -> bool {
+        if let Ok(mut slot) = self.connections.lock() {
+            *slot = Some((generation, snapshot));
+            if !self
+                .connections_dirty
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return true; // caller should notify UI
+            }
+        }
+        false
+    }
+
+    pub fn take_memory(&self) -> Option<(u64, MemorySample)> {
+        let val = self.memory.lock().ok().and_then(|mut s| s.take());
+        self.memory_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        val
+    }
+
+    pub fn take_connections(&self) -> Option<(u64, ConnectionSnapshot)> {
+        let val = self.connections.lock().ok().and_then(|mut s| s.take());
+        self.connections_dirty
+            .store(false, std::sync::atomic::Ordering::Release);
+        val
     }
 }
 
@@ -164,6 +217,7 @@ pub enum Event {
         generation: u64,
         sample: TrafficSample,
     },
+    TelemetryCoalesced,
     Memory {
         generation: u64,
         sample: MemorySample,
@@ -431,6 +485,7 @@ pub struct Client {
     pub traffic: VecDeque<(u64, u64)>,
     pub latest_traffic: TrafficSample,
     pub latest_memory: MemorySample,
+    coalescer: std::sync::Arc<SnapshotCoalescer>,
     pub health_error: Option<String>,
     pub last_error: Option<String>,
     pub notice: Option<String>,
@@ -628,6 +683,7 @@ impl Client {
             traffic: VecDeque::new(),
             latest_traffic: TrafficSample::default(),
             latest_memory: MemorySample::default(),
+            coalescer: std::sync::Arc::new(SnapshotCoalescer::default()),
             health_error: None,
             last_error: None,
             notice: None,
@@ -1469,6 +1525,7 @@ impl Client {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         let tel_backend = backend.clone();
+        let coalescer = self.coalescer.clone();
         self.telemetry_task = Some(self.runtime_handle.spawn(async move {
             let backend = tel_backend;
             let mut traffic = backend.subscribe_traffic().fuse();
@@ -1500,12 +1557,20 @@ impl Client {
                         None => to = false,
                     },
                     item = memory.next(), if mo => match item {
-                        Some(Ok(sample)) => emit(&tx, &waker, Event::Memory { generation, sample }),
+                        Some(Ok(sample)) => {
+                            if coalescer.push_memory(generation, sample) {
+                                emit(&tx, &waker, Event::TelemetryCoalesced);
+                            }
+                        }
                         Some(Err(_)) => {}
                         None => mo = false,
                     },
                     item = connections.next(), if co => match item {
-                        Some(Ok(snapshot)) => emit(&tx, &waker, Event::Connections { generation, snapshot }),
+                        Some(Ok(snapshot)) => {
+                            if coalescer.push_connections(generation, snapshot) {
+                                emit(&tx, &waker, Event::TelemetryCoalesced);
+                            }
+                        }
                         Some(Err(_)) => {}
                         None => co = false,
                     },
@@ -1709,7 +1774,7 @@ impl Client {
                     self.backend = None;
                     self.health = Health::Disconnected;
                     self.connections.clear();
-                                self.logs.clear();
+                    self.logs.clear();
                     self.traffic.clear();
                     self.latest_traffic = TrafficSample::default();
                     self.latest_memory = MemorySample::default();
@@ -2104,8 +2169,8 @@ impl Client {
                                 if let Some(err) = &self.last_error {
                                     if err.contains("Administrator authorization was cancelled") {
                                         self.prefs.tun_enabled = false;
-                                    self.save_prefs();
-                                    self.last_error = Some("已取消管理员授权，无法安装/更新 TUN 系统服务，已为你回退到非 TUN 模式。如需开启请重新拨动「虚拟网卡」开关并在弹窗中点击「是」。".into());
+                                        self.save_prefs();
+                                        self.last_error = Some("已取消管理员授权，无法安装/更新 TUN 系统服务，已为你回退到非 TUN 模式。如需开启请重新拨动「虚拟网卡」开关并在弹窗中点击「是」。".into());
                                     }
                                 }
                             }
@@ -2245,6 +2310,22 @@ impl Client {
                             .push_back((sample.up / 1024, sample.down / 1024));
                         while self.traffic.len() > TRAFFIC_HISTORY {
                             self.traffic.pop_front();
+                        }
+                    }
+                }
+                Event::TelemetryCoalesced => {
+                    if let Some((gen, sample)) = self.coalescer.take_memory() {
+                        if gen == self.generation {
+                            self.latest_memory = sample;
+                        }
+                    }
+                    if let Some((gen, snapshot)) = self.coalescer.take_connections() {
+                        if gen == self.generation {
+                            let now = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            self.connections.ingest(snapshot, now);
                         }
                     }
                 }
@@ -3188,7 +3269,12 @@ impl Client {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            if !self.prefs.managed_mode_enabled || matches!(self.health, Health::ManagedStarting | Health::ManagedStopping) {
+            if !self.prefs.managed_mode_enabled
+                || matches!(
+                    self.health,
+                    Health::ManagedStarting | Health::ManagedStopping
+                )
+            {
                 self.prefs.tailscale.enable = false;
                 self.save_prefs();
                 self.ts_runtime_touched = false;
@@ -3203,7 +3289,8 @@ impl Client {
             self.pending_tailscale_login = false;
             self.tailscale_busy = false;
             self.tailscale_disabling = false;
-            self.notice = Some("正在重启内核以完全卸载组网组件并释放内存（几秒后自动恢复）…".into());
+            self.notice =
+                Some("正在重启内核以完全卸载组网组件并释放内存（几秒后自动恢复）…".into());
             // Clean restart so concord_tsnet.dll is never loaded in the new core process.
             self.start_managed();
             // Once restarted cleanly, ts_runtime_touched resets in attach_backend.
@@ -4121,7 +4208,8 @@ impl Client {
         }
         self.save_prefs();
         self.notice = Some(if enabled {
-            "正在开启 TUN 虚拟网卡（若系统服务未安装或版本过旧，将弹出一次管理员授权自动安装）…".into()
+            "正在开启 TUN 虚拟网卡（若系统服务未安装或版本过旧，将弹出一次管理员授权自动安装）…"
+                .into()
         } else {
             "正在关闭 TUN 虚拟网卡并切换回系统代理模式…".into()
         });
@@ -4873,5 +4961,37 @@ mod saved_selection_tests {
         let mut t2 = std::collections::BTreeSet::new();
         t2.insert("G1".to_string());
         assert!(plan_saved_selections(&proxies, &saved, &t2).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod coalescer_tests {
+    use super::*;
+
+    #[test]
+    fn coalescer_keeps_only_latest_snapshot_and_bounds_memory() {
+        let c = SnapshotCoalescer::default();
+        for i in 0..10_000u32 {
+            let snap = ConnectionSnapshot {
+                upload_total: i as u64,
+                download_total: i as u64,
+                connections: Vec::new(),
+            };
+            let notify = c.push_connections(1, snap);
+            if i == 0 {
+                assert!(notify, "first push should notify UI");
+            } else {
+                assert!(
+                    !notify,
+                    "subsequent pushes before drain should NOT spam queue"
+                );
+            }
+        }
+        let (gen, latest) = c.take_connections().expect("one pending snapshot");
+        assert_eq!(gen, 1);
+        assert_eq!(latest.upload_total, 9_999);
+        assert!(c.take_connections().is_none());
+        // Next push notifies again
+        assert!(c.push_connections(1, ConnectionSnapshot::default()));
     }
 }
