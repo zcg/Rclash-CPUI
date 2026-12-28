@@ -195,6 +195,7 @@ pub enum Event {
         id: String,
         state: SubRefreshState,
         error: Option<String>,
+        quiet: bool,
     },
     SubBatchRefreshDone {
         updated: usize,
@@ -287,6 +288,7 @@ pub enum Event {
     },
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     RestartCoreAfterExit,
+    AutoSubRetryNow,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     GeoDb {
         result: Result<(), String>,
@@ -470,6 +472,8 @@ pub struct Client {
     pub last_home_refresh_at: Option<Instant>,
     pub last_auto_sub_update_at: Option<Instant>,
     pub batch_refresh_running: bool,
+    last_batch_silent: bool,
+    auto_sub_retry_pending: bool,
     pending_tailscale_login: bool,
     auto_opened_ts_url: Option<String>,
     pub starting_since: Option<Instant>,
@@ -690,6 +694,8 @@ impl Client {
             last_home_refresh_at: None,
             last_auto_sub_update_at: None,
             batch_refresh_running: false,
+            last_batch_silent: false,
+            auto_sub_retry_pending: false,
             pending_tailscale_login: false,
             auto_opened_ts_url: None,
             starting_since: None,
@@ -739,12 +745,11 @@ impl Client {
     }
 
     pub fn seed_cached_delays(&mut self) {
-        let Some(pid) = self
-            .profile_index
-            .active_profile_id
-            .clone()
-            .or_else(|| self.profile_index.active_profile_or_first().map(|p| p.id.clone()))
-        else {
+        let Some(pid) = self.profile_index.active_profile_id.clone().or_else(|| {
+            self.profile_index
+                .active_profile_or_first()
+                .map(|p| p.id.clone())
+        }) else {
             return;
         };
         let cached = self.delay_cache.get_profile(&pid);
@@ -964,7 +969,9 @@ impl Client {
             return;
         };
         self.generation += 1;
-        if let Some(t) = self.core_restart_task.take() { t.abort() }
+        if let Some(t) = self.core_restart_task.take() {
+            t.abort()
+        }
         self.core_restart_attempts = 0;
         if !is_auto_retry {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1339,9 +1346,8 @@ impl Client {
         let idx = self.core_crash_times.len();
         if idx >= BACKOFFS_MS.len() {
             self.auto_restart_in_progress = false;
-            self.health_error = Some(
-                "内核多次异常退出，已停止自动重启，请检查日志后手动启动。".into(),
-            );
+            self.health_error =
+                Some("内核多次异常退出，已停止自动重启，请检查日志后手动启动。".into());
             self.last_error = self.health_error.clone();
             let paths = self.paths.clone();
             self.runtime_handle.spawn_blocking(move || {
@@ -1406,7 +1412,10 @@ impl Client {
         self.core_healthy_since = None;
         self.controller_fail_streak = self.controller_fail_streak.saturating_add(1);
         if self.controller_fail_streak == 5 {
-            self.health_error = Some("内核控制接口连续多次响应超时，内核可能繁忙或异常。请检查日志或手动重启内核。".into());
+            self.health_error = Some(
+                "内核控制接口连续多次响应超时，内核可能繁忙或异常。请检查日志或手动重启内核。"
+                    .into(),
+            );
         }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -1493,7 +1502,9 @@ impl Client {
             }
         }));
         self.spawn_log_stream(generation, backend.clone());
-        if self.capabilities.can_manage_tailscale && (self.prefs.tailscale.enable || self.pending_tailscale_login) {
+        if self.capabilities.can_manage_tailscale
+            && (self.prefs.tailscale.enable || self.pending_tailscale_login)
+        {
             self.spawn_tailscale_watch(backend);
         } else {
             self.tailscale_status = None;
@@ -1524,7 +1535,8 @@ impl Client {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.log_task = Some(self.runtime_handle.spawn(async move {
-            let mut current_stream = (*control_rx.borrow()).map(|lvl| backend.subscribe_logs(lvl).fuse());
+            let mut current_stream =
+                (*control_rx.borrow()).map(|lvl| backend.subscribe_logs(lvl).fuse());
             loop {
                 if current_stream.is_none() {
                     if control_rx.changed().await.is_err() {
@@ -1607,19 +1619,32 @@ impl Client {
         if text.is_empty() {
             return;
         }
-        if self.messages.first().is_some_and(|m| m.kind == kind && m.text == text) {
+        if self
+            .messages
+            .first()
+            .is_some_and(|m| m.kind == kind && m.text == text)
+        {
             return;
         }
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let tod = (secs as i64 + crate::platform::local_utc_offset_secs()).rem_euclid(86_400) as u64;
+        let tod =
+            (secs as i64 + crate::platform::local_utc_offset_secs()).rem_euclid(86_400) as u64;
         let time = format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60);
         let id = self.msg_next_id;
         self.msg_next_id += 1;
         self.pending_toasts.push((text.clone(), kind));
-        self.messages.insert(0, MessageItem { id, time, kind, text });
+        self.messages.insert(
+            0,
+            MessageItem {
+                id,
+                time,
+                kind,
+                text,
+            },
+        );
         self.messages.truncate(100);
     }
 
@@ -1734,6 +1759,12 @@ impl Client {
                         self.schedule_core_restart();
                     }
                 }
+                Event::AutoSubRetryNow => {
+                    if self.auto_sub_retry_pending && !self.batch_refresh_running {
+                        self.auto_sub_retry_pending = false;
+                        self.refresh_all_subscriptions(false);
+                    }
+                }
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 Event::RestartCoreAfterExit => {
                     if matches!(self.health, Health::Error) {
@@ -1765,14 +1796,22 @@ impl Client {
                                 "TUN service removed".into()
                             });
                             #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                            if running && self.prefs.tun_enabled && self.prefs.managed_mode_enabled
-                                && self.health != Health::Connected {
-                                    self.start_managed();
-                                }
+                            if running
+                                && self.prefs.tun_enabled
+                                && self.prefs.managed_mode_enabled
+                                && self.health != Health::Connected
+                            {
+                                self.start_managed();
+                            }
                         }
                     }
                 }
-                Event::SubRefreshStatus { id, state, error } => {
+                Event::SubRefreshStatus {
+                    id,
+                    state,
+                    error,
+                    quiet,
+                } => {
                     self.sub_refresh_states.insert(id.clone(), state);
                     if state == SubRefreshState::Success {
                         self.sub_refresh_updated_at.insert(
@@ -1784,10 +1823,21 @@ impl Client {
                         );
                         self.last_error = None;
                     } else if let Some(err) = error {
-                        self.last_error = Some(format!("订阅更新失败：{err}"));
+                        if quiet {
+                            self.push_message(
+                                crate::client::MsgKind::Error,
+                                format!("订阅更新失败：{err}"),
+                            );
+                        } else {
+                            self.last_error = Some(format!("订阅更新失败：{err}"));
+                        }
                     }
                 }
-                Event::SubBatchRefreshDone { updated, failed, index } => {
+                Event::SubBatchRefreshDone {
+                    updated,
+                    failed,
+                    index,
+                } => {
                     self.batch_refresh_running = false;
                     if let Some(index) = index {
                         self.profile_index = index;
@@ -1795,19 +1845,33 @@ impl Client {
                     self.refresh();
                     self.refresh_exit_ip();
                     if failed == 0 {
-                        self.notice = Some(if updated > 0 {
-                            format!("已更新 {updated} 个订阅")
-                        } else {
-                            "没有可刷新的订阅".into()
-                        });
-                    } else {
-                        if self.last_error.is_none() {
-                            self.last_error = Some(format!("{failed} 个订阅更新失败（详见列表红色标记）"));
+                        self.auto_sub_retry_pending = false;
+                        if !self.last_batch_silent || updated > 0 {
+                            self.notice = Some(if updated > 0 {
+                                format!("已更新 {updated} 个订阅")
+                            } else {
+                                "没有可刷新的订阅".into()
+                            });
                         }
+                    } else if self.last_batch_silent && !self.auto_sub_retry_pending {
+                        self.auto_sub_retry_pending = true;
+                        let tx = self.tx.clone();
+                        let waker = self.waker.clone();
+                        self.runtime_handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(8)).await;
+                            emit(&tx, &waker, Event::AutoSubRetryNow);
+                        });
+                    } else if !self.last_batch_silent && self.last_error.is_none() {
+                        self.last_error =
+                            Some(format!("{failed} 个订阅更新失败（详见列表红色标记）"));
                     }
                 }
                 Event::TailscaleStatus(st) => {
-                    if st.state == "running" || st.state == "stopped" || st.login_url.is_some() || st.login_state == "failed" {
+                    if st.state == "running"
+                        || st.state == "stopped"
+                        || st.login_url.is_some()
+                        || st.login_state == "failed"
+                    {
                         self.tailscale_busy = false;
                     }
                     if let Some(url) = &st.login_url {
@@ -1815,7 +1879,9 @@ impl Client {
                             && (url.starts_with("https://") || url.starts_with("http://"))
                         {
                             if crate::platform::open_url(url) {
-                                self.notice = Some("已获取登录链接并尝试在浏览器打开，请在网页完成授权".into());
+                                self.notice = Some(
+                                    "已获取登录链接并尝试在浏览器打开，请在网页完成授权".into(),
+                                );
                             }
                             self.auto_opened_ts_url = Some(url.clone());
                         }
@@ -1825,7 +1891,9 @@ impl Client {
                     self.tailscale_status = Some(st);
                 }
                 Event::TailscaleRepairIpc { enable, op } => {
-                    if op != self.tailscale_op_id { continue; }
+                    if op != self.tailscale_op_id {
+                        continue;
+                    }
                     self.tailscale_busy = true;
                     self.tailscale_disabling = !enable;
                     self.pending_ts_desired = Some(enable);
@@ -1844,8 +1912,14 @@ impl Client {
                     #[cfg(any(target_os = "android", target_os = "ios"))]
                     self.start_managed();
                 }
-                Event::TailscaleApplyFailed { enable: _, message, op } => {
-                    if op != self.tailscale_op_id { continue; }
+                Event::TailscaleApplyFailed {
+                    enable: _,
+                    message,
+                    op,
+                } => {
+                    if op != self.tailscale_op_id {
+                        continue;
+                    }
                     self.tailscale_busy = false;
                     self.tailscale_disabling = false;
                     self.pending_ts_desired = None;
@@ -1985,7 +2059,10 @@ impl Client {
                 }
                 Event::Connect {
                     generation,
-                    #[cfg_attr(any(target_os = "android", target_os = "ios"), allow(unused_variables))]
+                    #[cfg_attr(
+                        any(target_os = "android", target_os = "ios"),
+                        allow(unused_variables)
+                    )]
                     effective_port,
                     backend,
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2011,7 +2088,9 @@ impl Client {
                             #[cfg(target_os = "windows")]
                             {
                                 self.cleanup_dead_sysproxy();
-                                if self.prefs.managed_mode_enabled && !self.core_crash_times.is_empty() {
+                                if self.prefs.managed_mode_enabled
+                                    && !self.core_crash_times.is_empty()
+                                {
                                     self.schedule_core_restart();
                                 }
                                 if let Some(err) = &self.last_error {
@@ -2029,14 +2108,17 @@ impl Client {
                             if ep != self.prefs.managed_mixed_port {
                                 // Runtime-only shift: keep user's preferred port for next start.
                                 self.config.mixed_port = ep;
-                                self.notice = Some(format!("默认端口被占用，已自动切换到端口 {ep}"));
+                                self.notice =
+                                    Some(format!("默认端口被占用，已自动切换到端口 {ep}"));
                                 if self.prefs.sysproxy_enabled {
                                     let paths = self.paths.clone();
                                     let bypass = self.prefs.sysproxy_bypass.clone();
                                     self.runtime_handle.spawn_blocking(move || {
                                         let proxy = rclash_backend::CrashSafeSystemProxy::new(
                                             paths,
-                                            std::sync::Arc::new(rclash_backend::OsSystemProxyDriver),
+                                            std::sync::Arc::new(
+                                                rclash_backend::OsSystemProxyDriver,
+                                            ),
                                         );
                                         let _ = proxy.set_system_proxy("127.0.0.1", ep, &bypass);
                                     });
@@ -2219,9 +2301,9 @@ impl Client {
                     self.preview_open = true;
                 }
             }
-                self.harvest_messages();
-}
-}
+            self.harvest_messages();
+        }
+    }
 
     fn apply_snapshot(&mut self, data: SnapshotData) {
         if let Some(version) = data.version {
@@ -2693,7 +2775,8 @@ impl Client {
             self.last_error = Some("Subscription URL is required".into());
             return;
         }
-        let request = SubscriptionRequest::add(name, &url, &self.prefs);
+        let request =
+            SubscriptionRequest::add(name, &url, &self.prefs).with_proxy(self.local_proxy_addr());
         let store = ProfileStore::new(self.paths.clone());
         let secrets = self.secrets.clone();
         let tx = self.tx.clone();
@@ -2725,12 +2808,16 @@ impl Client {
     }
 
     pub fn refresh_subscription(&mut self, id: String) {
-        let Some(request) = SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs)
+        let proxy = self.local_proxy_addr();
+        let Some(request) =
+            SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs)
+                .map(|r| r.with_proxy(proxy))
         else {
             self.last_error = Some("Profile is not a subscription".into());
             return;
         };
-        self.sub_refresh_states.insert(id.clone(), SubRefreshState::Updating);
+        self.sub_refresh_states
+            .insert(id.clone(), SubRefreshState::Updating);
         let store = ProfileStore::new(self.paths.clone());
         let secrets = self.secrets.clone();
         let index = self.profile_index.clone();
@@ -2747,20 +2834,47 @@ impl Client {
             .await;
             match result {
                 Ok(index) => {
-                    emit(&tx, &waker, Event::SubRefreshStatus {
-                        id: id.clone(),
-                        state: SubRefreshState::Success,
-                        error: None,
-                    });
-                    emit(&tx, &waker, Event::SubBatchRefreshDone { updated: 1, failed: 0, index: Some(index) });
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::SubRefreshStatus {
+                            id: id.clone(),
+                            state: SubRefreshState::Success,
+                            error: None,
+                            quiet: false,
+                        },
+                    );
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::SubBatchRefreshDone {
+                            updated: 1,
+                            failed: 0,
+                            index: Some(index),
+                        },
+                    );
                 }
                 Err(err) => {
-                    emit(&tx, &waker, Event::SubRefreshStatus {
-                        id: id.clone(),
-                        state: SubRefreshState::Failed,
-                        error: Some(err.to_string()),
-                    });
-                    emit(&tx, &waker, Event::SubBatchRefreshDone { updated: 0, failed: 1, index: None });
+                    let err_str = err.to_string();
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::SubRefreshStatus {
+                            id: id.clone(),
+                            state: SubRefreshState::Failed,
+                            error: Some(err_str),
+                            quiet: false,
+                        },
+                    );
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::SubBatchRefreshDone {
+                            updated: 0,
+                            failed: 1,
+                            index: None,
+                        },
+                    );
                 }
             }
         });
@@ -2845,7 +2959,9 @@ impl Client {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
-            self.managed.as_ref().is_some_and(|m| m.concord_ipc_client().is_some())
+            self.managed
+                .as_ref()
+                .is_some_and(|m| m.concord_ipc_client().is_some())
         }
     }
 
@@ -2904,7 +3020,10 @@ impl Client {
                 self.pending_ts_desired = Some(enable);
                 self.tailscale_busy = true;
                 self.tailscale_disabling = !enable;
-                if !matches!(self.health, Health::ManagedStarting | Health::ManagedStopping) {
+                if !matches!(
+                    self.health,
+                    Health::ManagedStarting | Health::ManagedStopping
+                ) {
                     self.start_managed();
                 }
                 self.notice = Some(if enable {
@@ -2925,7 +3044,11 @@ impl Client {
         self.run_tailscale_apply(next, true);
     }
 
-    fn run_tailscale_apply(&mut self, next: rclash_core::config::TailscalePreferences, allow_ipc_repair: bool) {
+    fn run_tailscale_apply(
+        &mut self,
+        next: rclash_core::config::TailscalePreferences,
+        allow_ipc_repair: bool,
+    ) {
         let op = self.tailscale_op_id;
         let Some(backend) = self.backend.clone() else {
             self.tailscale_busy = false;
@@ -2934,33 +3057,62 @@ impl Client {
         };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
-        let zh = matches!(self.prefs.effective_locale(), rclash_core::config::SupportedLocale::ZhCn);
+        let zh = matches!(
+            self.prefs.effective_locale(),
+            rclash_core::config::SupportedLocale::ZhCn
+        );
         self.runtime_handle.spawn(async move {
             match backend.tailscale_apply_prefs(next.clone()).await {
                 Ok(()) => {
                     let msg = if next.enable {
-                        if zh { "Tailscale 已开启".into() } else { "Tailscale enabled".into() }
+                        if zh {
+                            "Tailscale 已开启".into()
+                        } else {
+                            "Tailscale enabled".into()
+                        }
                     } else {
-                        if zh { "Tailscale 已关闭".into() } else { "Tailscale disabled".into() }
+                        if zh {
+                            "Tailscale 已关闭".into()
+                        } else {
+                            "Tailscale disabled".into()
+                        }
                     };
                     if next.enable {
                         if let Ok(st) = backend.tailscale_status().await {
                             emit(&tx, &waker, Event::TailscaleStatus(st));
                         }
                     }
-                    emit(&tx, &waker, Event::TailscaleAction { ok: true, message: msg });
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::TailscaleAction {
+                            ok: true,
+                            message: msg,
+                        },
+                    );
                 }
                 Err(e) => {
                     let msg_str = e.to_string();
                     let ipc_lost = msg_str.contains("IPC") || msg_str.contains("disconnected");
                     if allow_ipc_repair && ipc_lost {
-                        emit(&tx, &waker, Event::TailscaleRepairIpc { enable: next.enable, op });
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::TailscaleRepairIpc {
+                                enable: next.enable,
+                                op,
+                            },
+                        );
                     } else {
-                        emit(&tx, &waker, Event::TailscaleApplyFailed {
-                            enable: next.enable,
-                            message: format!("Tailscale 应用失败: {msg_str}"),
-                            op,
-                        });
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::TailscaleApplyFailed {
+                                enable: next.enable,
+                                message: format!("Tailscale 应用失败: {msg_str}"),
+                                op,
+                            },
+                        );
                     }
                 }
             }
@@ -2978,7 +3130,9 @@ impl Client {
     }
 
     fn spawn_tailscale_status_fetch(&mut self) {
-        let Some(backend) = self.backend.clone() else { return };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
@@ -3008,7 +3162,10 @@ impl Client {
             });
             self.pending_ts_desired = Some(true);
             // If a core is already starting, do NOT interrupt it — just let it finish and auto-login.
-            if matches!(self.health, crate::client::Health::ManagedStarting | crate::client::Health::ManagedStopping) {
+            if matches!(
+                self.health,
+                crate::client::Health::ManagedStarting | crate::client::Health::ManagedStopping
+            ) {
                 self.pending_tailscale_login = true;
                 self.notice = Some("内核正在启动中，就绪后将自动获取 Tailscale 登录链接…".into());
                 return;
@@ -3018,7 +3175,9 @@ impl Client {
             return;
         }
 
-        let Some(backend) = self.backend.clone() else { return };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         self.tailscale_busy = true;
         self.tailscale_status = Some(rclash_core::config::TailscaleStatus {
             state: "starting".into(),
@@ -3030,10 +3189,14 @@ impl Client {
         let waker = self.waker.clone();
         self.runtime_handle.spawn(async move {
             if let Err(e) = backend.tailscale_apply_prefs(next).await {
-                emit(&tx, &waker, Event::TailscaleAction {
-                    ok: false,
-                    message: format!("启用 Tailscale 失败: {e}"),
-                });
+                emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: false,
+                        message: format!("启用 Tailscale 失败: {e}"),
+                    },
+                );
                 return;
             }
             for _ in 0..20 {
@@ -3052,11 +3215,18 @@ impl Client {
             let login_res = backend.tailscale_login().await;
             if let Err(e) = login_res {
                 if let Ok(st) = backend.tailscale_status().await {
-                    if st.state != "running" && st.login_url.is_none() && st.login_state != "fetching" {
-                        emit(&tx, &waker, Event::TailscaleAction {
-                            ok: false,
-                            message: format!("登录请求失败: {e}"),
-                        });
+                    if st.state != "running"
+                        && st.login_url.is_none()
+                        && st.login_state != "fetching"
+                    {
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::TailscaleAction {
+                                ok: false,
+                                message: format!("登录请求失败: {e}"),
+                            },
+                        );
                         return;
                     }
                 }
@@ -3072,8 +3242,17 @@ impl Client {
                         emit(&tx, &waker, Event::TailscaleStatus(st));
                         if done {
                             if clone_st.login_state == "failed" {
-                                let msg = clone_st.login_error.unwrap_or_else(|| "登录链接获取失败".into());
-                                emit(&tx, &waker, Event::TailscaleAction { ok: false, message: msg });
+                                let msg = clone_st
+                                    .login_error
+                                    .unwrap_or_else(|| "登录链接获取失败".into());
+                                emit(
+                                    &tx,
+                                    &waker,
+                                    Event::TailscaleAction {
+                                        ok: false,
+                                        message: msg,
+                                    },
+                                );
                             }
                             emit(&tx, &waker, Event::TailscaleFetchFinished);
                             return;
@@ -3090,7 +3269,9 @@ impl Client {
     }
 
     pub fn tailscale_logout(&mut self) {
-        let Some(backend) = self.backend.clone() else { return };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         self.tailscale_busy = true;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -3100,15 +3281,31 @@ impl Client {
                     if let Ok(st) = backend.tailscale_status().await {
                         emit(&tx, &waker, Event::TailscaleStatus(st));
                     }
-                    emit(&tx, &waker, Event::TailscaleAction { ok: true, message: "已退出 Tailscale 登录".into() });
+                    emit(
+                        &tx,
+                        &waker,
+                        Event::TailscaleAction {
+                            ok: true,
+                            message: "已退出 Tailscale 登录".into(),
+                        },
+                    );
                 }
-                Err(e) => emit(&tx, &waker, Event::TailscaleAction { ok: false, message: format!("登出失败: {e}") }),
+                Err(e) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscaleAction {
+                        ok: false,
+                        message: format!("登出失败: {e}"),
+                    },
+                ),
             }
         });
     }
 
     pub fn tailscale_ping(&mut self, addr: String) {
-        let Some(backend) = self.backend.clone() else { return };
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
         if !self.has_concord_ipc_backend() {
             #[cfg(target_os = "android")]
             let ok = true;
@@ -3126,10 +3323,21 @@ impl Client {
         self.runtime_handle.spawn(async move {
             match backend.tailscale_ping(addr.clone()).await {
                 Ok((ms, path, via)) => {
-                    let text = if via.is_empty() { format!("{ms} ms · {path}") } else { format!("{ms} ms · {path} ({via})") };
+                    let text = if via.is_empty() {
+                        format!("{ms} ms · {path}")
+                    } else {
+                        format!("{ms} ms · {path} ({via})")
+                    };
                     emit(&tx, &waker, Event::TailscalePingDone { addr, text });
                 }
-                Err(_) => emit(&tx, &waker, Event::TailscalePingDone { addr, text: "超时 / 不可达".into() }),
+                Err(_) => emit(
+                    &tx,
+                    &waker,
+                    Event::TailscalePingDone {
+                        addr,
+                        text: "超时 / 不可达".into(),
+                    },
+                ),
             }
         });
     }
@@ -3381,12 +3589,24 @@ impl Client {
     }
 
     pub fn local_proxy_addr(&self) -> Option<String> {
-        if self.backend.is_some() && self.health == Health::Connected {
-            let port = if self.config.mixed_port > 0 {
-                self.config.mixed_port
-            } else {
-                self.prefs.managed_mixed_port
-            };
+        let port = if self.config.mixed_port > 0 {
+            self.config.mixed_port
+        } else {
+            self.prefs.managed_mixed_port
+        };
+        if port == 0 {
+            return None;
+        }
+        // Return local mixed port when core is connected OR already bound/listening on loopback,
+        // so subscription AutoFallback can hand traffic to the core even during warm-up.
+        let core_ready =
+            self.backend.is_some() && matches!(self.health, Health::Connected | Health::Connecting);
+        let listening = std::net::TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            std::time::Duration::from_millis(120),
+        )
+        .is_ok();
+        if core_ready || listening {
             Some(format!("127.0.0.1:{port}"))
         } else {
             None
@@ -3466,7 +3686,11 @@ impl Client {
         self.probe_service_statuses(None);
         if let Some(id) = self.profile_index.active_profile_id.clone() {
             if matches!(
-                self.profile_index.profiles.iter().find(|p| p.id == id).map(|p| &p.kind),
+                self.profile_index
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| &p.kind),
                 Some(rclash_core::models::ProfileKind::Subscription { .. })
             ) {
                 self.refresh_subscription(id);
@@ -3508,7 +3732,12 @@ impl Client {
             .profile_index
             .profiles
             .iter()
-            .filter(|p| matches!(p.kind, rclash_core::models::ProfileKind::Subscription { .. }))
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    rclash_core::models::ProfileKind::Subscription { .. }
+                )
+            })
             .map(|p| p.id.clone())
             .collect();
         if ids.is_empty() {
@@ -3518,17 +3747,24 @@ impl Client {
             return;
         }
         self.batch_refresh_running = true;
+        self.last_batch_silent = silent;
         self.last_auto_sub_update_at = Some(Instant::now());
         for id in &ids {
-            self.sub_refresh_states.insert(id.clone(), SubRefreshState::Updating);
+            self.sub_refresh_states
+                .insert(id.clone(), SubRefreshState::Updating);
         }
         if !silent {
             self.notice = Some(format!("正在刷新 {} 个订阅…", ids.len()));
         }
+        let proxy = self.local_proxy_addr();
         let requests: Vec<(String, SubscriptionRequest)> = ids
             .iter()
-            .filter_map(|id| SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs).map(|r| (id.clone(), r)))
+            .filter_map(|id| {
+                SubscriptionRequest::refresh(&self.profile_index, id.clone(), &self.prefs)
+                    .map(|r| (id.clone(), r.with_proxy(proxy.clone())))
+            })
             .collect();
+        let quiet_status = silent;
         let store = ProfileStore::new(self.paths.clone());
         let secrets = self.secrets.clone();
         let tx = self.tx.clone();
@@ -3538,11 +3774,15 @@ impl Client {
             let mut iter = requests.into_iter();
             loop {
                 let batch: Vec<_> = iter.by_ref().take(4).collect();
-                if batch.is_empty() { break; }
+                if batch.is_empty() {
+                    break;
+                }
                 let mut futs = Vec::new();
                 for (id, req) in batch {
                     let sec = secrets.clone();
-                    futs.push(async move { (id, req.download(Some(sec)).await.map_err(|e| e.to_string())) });
+                    futs.push(async move {
+                        (id, req.download(Some(sec)).await.map_err(|e| e.to_string()))
+                    });
                 }
                 downloaded.extend(futures::future::join_all(futs).await);
             }
@@ -3554,26 +3794,70 @@ impl Client {
                     Ok(dl) => match dl.publish(&store, &mut latest_index) {
                         Ok(_) => {
                             updated += 1;
-                            emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Success, error: None });
+                            emit(
+                                &tx,
+                                &waker,
+                                Event::SubRefreshStatus {
+                                    id,
+                                    state: SubRefreshState::Success,
+                                    error: None,
+                                    quiet: quiet_status,
+                                },
+                            );
                         }
                         Err(e) => {
                             failed += 1;
-                            emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Failed, error: Some(e.to_string()) });
+                            emit(
+                                &tx,
+                                &waker,
+                                Event::SubRefreshStatus {
+                                    id,
+                                    state: SubRefreshState::Failed,
+                                    error: Some(e.to_string()),
+                                    quiet: quiet_status,
+                                },
+                            );
                         }
                     },
                     Err(e) => {
                         failed += 1;
-                        emit(&tx, &waker, Event::SubRefreshStatus { id, state: SubRefreshState::Failed, error: Some(e) });
+                        emit(
+                            &tx,
+                            &waker,
+                            Event::SubRefreshStatus {
+                                id,
+                                state: SubRefreshState::Failed,
+                                error: Some(e),
+                                quiet: quiet_status,
+                            },
+                        );
                     }
                 }
             }
-            emit(&tx, &waker, Event::SubBatchRefreshDone { updated, failed, index: Some(latest_index) });
+            emit(
+                &tx,
+                &waker,
+                Event::SubBatchRefreshDone {
+                    updated,
+                    failed,
+                    index: Some(latest_index),
+                },
+            );
         });
     }
 
     fn check_auto_subscription_update(&mut self) {
         let hours = self.prefs.subscription_auto_update_hours;
-        if hours == 0 || self.batch_refresh_running {
+        if hours == 0 || self.batch_refresh_running || self.auto_sub_retry_pending {
+            return;
+        }
+        if self.prefs.managed_mode_enabled
+            && matches!(
+                self.health,
+                Health::ManagedStarting | Health::ManagedStopping
+            )
+            && self.local_proxy_addr().is_none()
+        {
             return;
         }
         let interval = Duration::from_secs(hours as u64 * 3600);
@@ -3599,7 +3883,6 @@ impl Client {
         }
         self.refresh_all_subscriptions(true);
     }
-
 
     pub fn probe_service_statuses(&mut self, only: Option<&'static str>) {
         if std::env::args().any(|a| a == "--ui-preview") {
@@ -3782,7 +4065,12 @@ impl Client {
 
     #[cfg(target_os = "windows")]
     fn cleanup_dead_sysproxy(&mut self) {
-        if self.prefs.fail_closed && self.core_restart_task.as_ref().is_some_and(|t| !t.is_finished()) {
+        if self.prefs.fail_closed
+            && self
+                .core_restart_task
+                .as_ref()
+                .is_some_and(|t| !t.is_finished())
+        {
             return;
         }
         let proxy = rclash_backend::CrashSafeSystemProxy::new(
@@ -3802,11 +4090,7 @@ impl Client {
         self.runtime_handle.spawn(async move {
             let ready = rclash_backend::service_readiness().await
                 == rclash_backend::ServiceReadiness::Ready;
-            emit(
-                &tx,
-                &waker,
-                Event::ServiceStatus { running: ready },
-            );
+            emit(&tx, &waker, Event::ServiceStatus { running: ready });
         });
     }
 
@@ -4008,7 +4292,6 @@ impl Client {
             );
         });
     }
-
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn repair_sysproxy_drift(&mut self, now: Instant) {
