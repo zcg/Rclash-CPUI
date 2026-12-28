@@ -39,8 +39,8 @@ android {
         applicationId = "io.rclash.cpui"
         minSdk = minimumSdk
         targetSdk = 36
-        versionCode = 17
-        versionName = "0.2.8-beta.19"
+        versionCode = 18
+        versionName = "2.8.0"
         ndk {
             abiFilters += abis
         }
