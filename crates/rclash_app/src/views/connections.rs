@@ -62,33 +62,27 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 .text_sm()
                 .muted();
             let opts: Vec<(String, String)> = vec![
+                ("off".to_string(), t(zh, "Off (lowest RAM/CPU)", "关闭（默认，最省内存）").to_string()),
                 (
                     "strict".to_string(),
-                    t(
-                        zh,
-                        "Smart (recommended, low CPU)",
-                        "智能模式（按需，低占用）",
-                    )
-                    .to_string(),
+                    t(zh, "On-demand (some overhead)", "按需识别（有一定开销）").to_string(),
                 ),
                 (
                     "always".to_string(),
-                    t(zh, "Always (higher CPU/RAM)", "始终识别（占 CPU/内存较高）").to_string(),
+                    t(zh, "Always (highest overhead)", "始终识别（开销最高）").to_string(),
                 ),
-                ("off".to_string(), t(zh, "Off", "关闭").to_string()),
             ];
             let mut mode = app.client.prefs.find_process_mode.clone();
             if ui.select(&mut mode, &opts).small().w(230).changed() {
                 app.client.set_find_process_mode(mode);
             }
-            if app.client.prefs.find_process_mode == "always" {
-                ui.text(t(
-                    zh,
-                    "Process lookup runs on every new connection and uses extra CPU/memory.",
-                    "已开启始终识别：每个连接都会查询进程，额外占用 CPU 与内存。",
-                ))
-                .text_sm()
-                .muted();
+            if app.client.prefs.find_process_mode != "off" {
+                let (en, cn) = if app.client.prefs.find_process_mode == "always" {
+                    ("Process lookup runs on every new connection (highest overhead).", "已开启始终识别：每个新连接都强制查询进程，开销最高。")
+                } else {
+                    ("On-demand process lookup enabled (uses extra memory in core).", "已开启按需识别：内核会缓存进程路径映射，额外占用内存。")
+                };
+                ui.text(t(zh, en, cn)).text_sm().muted();
             }
             ui.spacer();
             ui.text(t(

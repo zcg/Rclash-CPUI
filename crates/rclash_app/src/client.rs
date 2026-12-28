@@ -813,6 +813,12 @@ impl Client {
         if std::env::args().any(|a| a == "--ui-preview") {
             return;
         }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if self.prefs.find_process_mode == "strict" {
+            // Default process lookup is now off; legacy implicit default is migrated to off.
+            // Users can still re-enable On-demand or Always from Connections at any time.
+            self.set_find_process_mode("off".to_owned());
+        }
         if self.silent_autostart {
             // Autostart keeps running in the tray without showing the window.
         }

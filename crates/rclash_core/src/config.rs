@@ -324,7 +324,7 @@ pub struct Preferences {
 }
 
 fn default_find_process_mode() -> String {
-    "strict".to_string()
+    "off".to_string()
 }
 fn default_sub_auto_update_hours() -> u32 {
     6
