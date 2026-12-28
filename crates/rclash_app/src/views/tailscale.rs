@@ -125,21 +125,33 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
                 } else {
                     t(zh, "Enable Tailscale", "启用 Tailscale")
                 };
-                let switched = ui.switch(&mut enabled, label).disabled(!can_ts).changed();
+                let busy = app.client.tailscale_busy || matches!(
+                    app.client.health,
+                    crate::client::Health::ManagedStarting | crate::client::Health::ManagedStopping
+                );
+                let switched = ui.switch(&mut enabled, label).disabled(!is_concord || busy).changed();
                 if switched {
                     app.client.set_tailscale_enabled(enabled);
                 }
-                if app.client.tailscale_busy {
-                    ui.text(t(zh, "Applying…", "正在应用…")).text_sm().muted();
-                }
-                ui.spacer();
-                if app.client.prefs.tailscale.enable {
+                if app.client.tailscale_disabling {
+                    ui.badge(t(zh, "Turning off", "关闭中")).warning();
+                } else if app.client.tailscale_busy || (matches!(app.client.health, crate::client::Health::ManagedStarting) && app.client.prefs.tailscale.enable) {
+                    let text = if app.client.tailscale_disabling {
+                        t(zh, "Turning off…", "正在关闭 Tailscale…")
+                    } else if matches!(app.client.health, crate::client::Health::ManagedStarting) {
+                        t(zh, "Core starting, will apply automatically…", "内核启动中，完成后自动应用…")
+                    } else {
+                        t(zh, "Applying…", "正在开启并应用…")
+                    };
+                    ui.text(text).text_sm().muted();
+                } else if app.client.prefs.tailscale.enable {
                     let st = app.client.tailscale_status.as_ref();
                     let state = st.map(|s| s.state.as_str()).unwrap_or("starting");
                     state_badge(ui, state, zh);
                 }
+                ui.spacer();
             });
-        if !can_ts {
+        if !can_ts && !is_concord {
             let warning = theme.warning;
             ui.text(t(
                 zh,

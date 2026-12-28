@@ -104,7 +104,7 @@ pub async fn accept_and_handshake(
     listener: &TcpListener,
     token_hex: &str,
 ) -> std::io::Result<TcpStream> {
-    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(15), listener.accept())
         .await
         .map_err(|_| {
             std::io::Error::new(std::io::ErrorKind::TimedOut, "core did not dial IPC")

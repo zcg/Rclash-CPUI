@@ -212,9 +212,14 @@ pub enum Event {
     },
     TailscaleStatusFetchQuiet,
     TailscaleFetchFinished,
+    TailscaleRepairIpc {
+        enable: bool,
+        op: u64,
+    },
     TailscaleApplyFailed {
         enable: bool,
         message: String,
+        op: u64,
     },
     RefreshExitIpAfterSwitch,
     Prefs(Box<Preferences>),
@@ -456,6 +461,10 @@ pub struct Client {
     pub preview_open: bool,
     pub tailscale_status: Option<rclash_core::config::TailscaleStatus>,
     pub tailscale_busy: bool,
+    pub tailscale_disabling: bool,
+    tailscale_prev_enable: bool,
+    tailscale_op_id: u64,
+    pending_ts_desired: Option<bool>,
     pub sub_refresh_states: HashMap<String, SubRefreshState>,
     pub sub_refresh_updated_at: HashMap<String, i64>,
     pub last_home_refresh_at: Option<Instant>,
@@ -672,6 +681,10 @@ impl Client {
             log_task: None,
             tailscale_status: None,
             tailscale_busy: false,
+            tailscale_disabling: false,
+            tailscale_prev_enable: false,
+            tailscale_op_id: 0,
+            pending_ts_desired: None,
             sub_refresh_states: HashMap::new(),
             sub_refresh_updated_at: HashMap::new(),
             last_home_refresh_at: None,
@@ -914,6 +927,14 @@ impl Client {
         });
     }
 
+    pub fn caps_for_engine_hint(&self) -> BackendCapabilities {
+        let mut caps = BackendCapabilities::managed();
+        let hint = self.prefs.core_engine.display_name();
+        let kind = rclash_core::capabilities::BackendCapabilities::detect_engine_kind(hint, "");
+        apply_engine_features_for_host(&mut caps, kind);
+        caps
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     pub fn start_managed(&mut self) {
         self.start_managed_inner(false);
@@ -955,11 +976,13 @@ impl Client {
         }
         let generation = self.generation;
         let previous_managed = self.managed.take();
+        self.backend = None;
         self.health = Health::ManagedStarting;
         self.starting_since = Some(Instant::now());
         self.health_error = None;
         self.last_error = None;
-        self.capabilities = BackendCapabilities::managed();
+        self.tailscale_disabling = false;
+        self.capabilities = self.caps_for_engine_hint();
         self.prefs.managed_mode_enabled = true;
         self.save_prefs();
         let paths = self.paths.clone();
@@ -1118,6 +1141,9 @@ impl Client {
             self.controller_fail_streak = 0;
             self.auto_restart_in_progress = false;
         }
+        self.pending_ts_desired = None;
+        self.tailscale_disabling = false;
+        self.tailscale_busy = false;
         self.stop_telemetry();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -1474,6 +1500,9 @@ impl Client {
         }
         if self.pending_tailscale_login {
             self.pending_tailscale_login = false;
+            if self.pending_ts_desired == Some(true) {
+                self.pending_ts_desired = None;
+            }
             self.tailscale_login();
         }
     }
@@ -1778,7 +1807,7 @@ impl Client {
                     }
                 }
                 Event::TailscaleStatus(st) => {
-                    if st.state == "running" || st.login_url.is_some() || st.login_state == "failed" {
+                    if st.state == "running" || st.state == "stopped" || st.login_url.is_some() || st.login_state == "failed" {
                         self.tailscale_busy = false;
                     }
                     if let Some(url) = &st.login_url {
@@ -1795,21 +1824,35 @@ impl Client {
                     }
                     self.tailscale_status = Some(st);
                 }
-                Event::TailscaleApplyFailed { enable, message } => {
-                    self.tailscale_busy = false;
-                    // Turning Tailscale OFF must never leave a stuck toggle or scary error banner
-                    // when the control session merely dropped: cleanly restart managed core to apply off state.
-                    if !enable {
-                        self.tailscale_status = None;
-                        self.last_error = None;
-                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                        if self.health == Health::Connected {
-                            self.health = Health::Disconnected;
-                            self.start_managed();
+                Event::TailscaleRepairIpc { enable, op } => {
+                    if op != self.tailscale_op_id { continue; }
+                    self.tailscale_busy = true;
+                    self.tailscale_disabling = !enable;
+                    self.pending_ts_desired = Some(enable);
+                    self.tailscale_status = None;
+                    self.notice = Some("正在重新建立内核原生会话以应用 Tailscale…".into());
+                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                    {
+                        if let Some(task) = self.exit_task.take() {
+                            task.abort();
                         }
-                    } else {
-                        self.last_error = Some(message);
+                        self.stop_telemetry();
+                        self.backend = None;
+                        self.health = Health::Disconnected;
+                        self.start_managed_inner(true);
                     }
+                    #[cfg(any(target_os = "android", target_os = "ios"))]
+                    self.start_managed();
+                }
+                Event::TailscaleApplyFailed { enable: _, message, op } => {
+                    if op != self.tailscale_op_id { continue; }
+                    self.tailscale_busy = false;
+                    self.tailscale_disabling = false;
+                    self.pending_ts_desired = None;
+                    // Revert switch to the state before the failed operation so UI matches core.
+                    self.prefs.tailscale.enable = self.tailscale_prev_enable;
+                    self.save_prefs();
+                    self.last_error = Some(message);
                 }
                 Event::TailscaleFetchFinished => {
                     self.tailscale_busy = false;
@@ -1822,6 +1865,7 @@ impl Client {
                 }
                 Event::TailscaleAction { ok, message } => {
                     self.tailscale_busy = false;
+                    self.tailscale_disabling = false;
                     if ok {
                         self.notice = Some(message);
                         self.last_error = None;
@@ -1948,6 +1992,16 @@ impl Client {
                     managed,
                     error,
                 } => {
+                    // CRITICAL: ignore late results from superseded launches so self.managed and
+                    // self.backend never point to different core instances.
+                    if generation != self.generation {
+                        // Drop the superseded wrapper without touching the shared elevated service session:
+                        // its unprivileged child (if any) is owned by CoreSupervisor::Drop / Job Object.
+                        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                        drop(managed);
+                        drop(backend);
+                        continue;
+                    }
                     if error.is_some() {
                         if generation == self.generation {
                             self.health = Health::Error;
@@ -1994,6 +2048,13 @@ impl Client {
                             self.managed = Some(managed);
                         }
                         self.attach_backend(generation, backend);
+                        if let Some(want) = self.pending_ts_desired.take() {
+                            self.tailscale_busy = true;
+                            self.tailscale_disabling = !want;
+                            let mut next = self.prefs.tailscale.clone();
+                            next.enable = want;
+                            self.run_tailscale_apply(next, false);
+                        }
                     } else if generation == self.generation && self.backend.is_none() {
                         self.health = Health::Disconnected;
                     }
@@ -2803,11 +2864,15 @@ impl Client {
             self.prefs.tailscale.enable = true;
             self.save_prefs();
             self.pending_tailscale_login = auto_login;
-            // Clear stuck starting state so start_managed() is allowed to run; it stops previous
-            // managed core cleanly via managed::stop() before spawning a fresh IPC-mode core.
-            if matches!(self.health, Health::ManagedStarting | Health::ManagedStopping) {
-                self.health = Health::Disconnected;
-                self.stop_telemetry();
+            if matches!(self.health, Health::ManagedStarting) {
+                self.tailscale_busy = true;
+                if auto_login {
+                    self.pending_tailscale_login = true;
+                } else {
+                    self.pending_ts_desired = Some(true);
+                }
+                self.notice = Some("内核正在启动中，就绪后将自动完成 Tailscale 配置…".into());
+                return;
             }
             self.start_managed();
         }
@@ -2818,38 +2883,63 @@ impl Client {
             self.last_error = Some(msg);
             return;
         }
+        let enable = next.enable;
+        self.tailscale_prev_enable = !enable;
+        self.tailscale_op_id = self.tailscale_op_id.wrapping_add(1);
+        self.pending_tailscale_login = false;
         self.prefs.tailscale = next.clone();
         self.save_prefs();
         self.last_error = None;
-        if !next.enable {
+        if !enable {
             self.tailscale_status = None;
-            self.tailscale_busy = false;
-            self.pending_tailscale_login = false;
             if let Some(task) = self.tailscale_task.take() {
                 task.abort();
             }
+            self.pending_tailscale_login = false;
         }
-        let Some(backend) = self.backend.clone() else {
-            if next.enable {
-                #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                if self.prefs.core_engine == rclash_core::config::CoreEngine::Concord {
-                    self.ensure_native_core_for_tailscale(false);
-                    self.notice = Some("正在启动 Concord 内核并启用 Tailscale…".into());
-                    return;
+        let core_ready = matches!(self.health, Health::Connected) && self.backend.is_some();
+        if !core_ready {
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            if self.prefs.core_engine == rclash_core::config::CoreEngine::Concord {
+                self.pending_ts_desired = Some(enable);
+                self.tailscale_busy = true;
+                self.tailscale_disabling = !enable;
+                if !matches!(self.health, Health::ManagedStarting | Health::ManagedStopping) {
+                    self.start_managed();
                 }
+                self.notice = Some(if enable {
+                    "正在启动内核并应用 Tailscale…".into()
+                } else {
+                    "正在应用关闭 Tailscale…".into()
+                });
+                return;
             }
-            self.notice = Some("Tailscale 设置已保存，启动 Concord 内核后生效".into());
+            self.pending_ts_desired = None;
+            self.tailscale_busy = false;
+            self.tailscale_disabling = false;
+            self.notice = Some("Tailscale 设置已保存，启动内核后生效".into());
+            return;
+        }
+        self.tailscale_busy = true;
+        self.tailscale_disabling = !enable;
+        self.run_tailscale_apply(next, true);
+    }
+
+    fn run_tailscale_apply(&mut self, next: rclash_core::config::TailscalePreferences, allow_ipc_repair: bool) {
+        let op = self.tailscale_op_id;
+        let Some(backend) = self.backend.clone() else {
+            self.tailscale_busy = false;
+            self.tailscale_disabling = false;
             return;
         };
-        self.tailscale_busy = true;
-        let zh = matches!(self.prefs.effective_locale(), rclash_core::config::SupportedLocale::ZhCn);
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let zh = matches!(self.prefs.effective_locale(), rclash_core::config::SupportedLocale::ZhCn);
         self.runtime_handle.spawn(async move {
             match backend.tailscale_apply_prefs(next.clone()).await {
                 Ok(()) => {
                     let msg = if next.enable {
-                        if zh { "Tailscale 配置已应用".into() } else { "Tailscale applied".into() }
+                        if zh { "Tailscale 已开启".into() } else { "Tailscale enabled".into() }
                     } else {
                         if zh { "Tailscale 已关闭".into() } else { "Tailscale disabled".into() }
                     };
@@ -2861,10 +2951,17 @@ impl Client {
                     emit(&tx, &waker, Event::TailscaleAction { ok: true, message: msg });
                 }
                 Err(e) => {
-                    emit(&tx, &waker, Event::TailscaleApplyFailed {
-                        enable: next.enable,
-                        message: format!("Tailscale 应用失败: {e}"),
-                    });
+                    let msg_str = e.to_string();
+                    let ipc_lost = msg_str.contains("IPC") || msg_str.contains("disconnected");
+                    if allow_ipc_repair && ipc_lost {
+                        emit(&tx, &waker, Event::TailscaleRepairIpc { enable: next.enable, op });
+                    } else {
+                        emit(&tx, &waker, Event::TailscaleApplyFailed {
+                            enable: next.enable,
+                            message: format!("Tailscale 应用失败: {msg_str}"),
+                            op,
+                        });
+                    }
                 }
             }
         });
@@ -2909,6 +3006,13 @@ impl Client {
                 login_state: "fetching".into(),
                 ..Default::default()
             });
+            self.pending_ts_desired = Some(true);
+            // If a core is already starting, do NOT interrupt it — just let it finish and auto-login.
+            if matches!(self.health, crate::client::Health::ManagedStarting | crate::client::Health::ManagedStopping) {
+                self.pending_tailscale_login = true;
+                self.notice = Some("内核正在启动中，就绪后将自动获取 Tailscale 登录链接…".into());
+                return;
+            }
             self.notice = Some("正在以原生组网模式启动内核，随后自动获取登录链接…".into());
             self.ensure_native_core_for_tailscale(true);
             return;
