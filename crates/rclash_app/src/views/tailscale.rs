@@ -105,8 +105,8 @@ pub fn view(app: &mut RclashApp, ui: &mut Ui<'_>, narrow: bool) {
     ui.row().w_fill().gap(10).flex_wrap().items_center().children(|ui| {
         ui.text(t(
             zh,
-            "Private mesh networking (NAT traversal / WireGuard). Off by default and uses no memory until enabled.",
-            "私有组网（NAT 打洞 / WireGuard）。默认关闭不占内存，开启后才加载组网模块。",
+            "Private mesh networking (NAT traversal / WireGuard). Off by default with zero overhead; library loads on first enable and releases tunnels on stop.",
+            "私有组网（NAT 打洞 / WireGuard）。默认关闭时不加载组网库、零额外占用；开启后仅在当前内核进程内生效，彻底关闭内核后完全卸载。",
         ))
         .text_sm()
         .muted();

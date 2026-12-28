@@ -19,7 +19,7 @@ use rclash_backend::{ExternalCoreBackend, ProfileStore};
 use rclash_backend::{GeoDbFileStatus, GeoDbManager};
 use rclash_core::config::{AppPaths, Preferences, ProfileIndex};
 use rclash_core::models::{
-    ConnectionKey, ConnectionRow, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
+    ConnectionKey, ConnectionSnapshot, ConnectionStatusFilter, CoreConfig,
     CoreConfigPatch, CoreEndpoint, CoreVersion, LogEntry, LogLevel, MemorySample, ProxiesSnapshot,
     ProxyProvider, RoutingMode, RuleProvider, TrafficSample,
 };
@@ -427,7 +427,6 @@ pub struct Client {
     pub rules: RuleSnapshot,
     pub rule_providers: Vec<RuleProvider>,
     pub connections: ConnectionsTracker,
-    pub connection_rows: Vec<Arc<ConnectionRow>>,
     pub logs: VecDeque<LogEntry>,
     pub traffic: VecDeque<(u64, u64)>,
     pub latest_traffic: TrafficSample,
@@ -624,7 +623,6 @@ impl Client {
             rules: RuleSnapshot::default(),
             rule_providers: Vec::new(),
             connections: ConnectionsTracker::new(),
-            connection_rows: Vec::new(),
             logs: VecDeque::new(),
             traffic: VecDeque::new(),
             latest_traffic: TrafficSample::default(),
@@ -1238,7 +1236,6 @@ impl Client {
         self.starting_since = None;
         self.health_error = None;
         self.connections.clear();
-        self.connection_rows.clear();
         self.logs.clear();
         self.traffic.clear();
         self.total_up = 0;
@@ -1582,8 +1579,6 @@ impl Client {
         self.lightweight = true;
         self.stop_telemetry();
         self.connections.clear();
-        self.connection_rows.clear();
-        self.connection_rows.shrink_to_fit();
         self.logs.clear();
         self.logs.shrink_to_fit();
         self.traffic.clear();
@@ -1705,8 +1700,7 @@ impl Client {
                     self.backend = None;
                     self.health = Health::Disconnected;
                     self.connections.clear();
-                    self.connection_rows.clear();
-                    self.logs.clear();
+                                self.logs.clear();
                     self.traffic.clear();
                     self.latest_traffic = TrafficSample::default();
                     self.latest_memory = MemorySample::default();
@@ -2258,7 +2252,6 @@ impl Client {
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
                         self.connections.ingest(snapshot, now);
-                        self.recompute_connections();
                     }
                 }
                 Event::Log { generation, entry } => {
@@ -2353,7 +2346,9 @@ impl Client {
         self.health_error = data.error;
     }
 
-    pub fn saved_selections_for_current_profile(&self) -> std::collections::BTreeMap<String, String> {
+    pub fn saved_selections_for_current_profile(
+        &self,
+    ) -> std::collections::BTreeMap<String, String> {
         if let Some(pid) = self.profile_index.active_profile_id.as_ref() {
             if let Some(map) = self.prefs.profile_selected_proxies.get(pid) {
                 if !map.is_empty() {
@@ -2373,7 +2368,8 @@ impl Client {
             return;
         }
         let saved = self.saved_selections_for_current_profile();
-        let to_apply = plan_saved_selections(&self.proxies, &saved, &self.selection_manually_touched);
+        let to_apply =
+            plan_saved_selections(&self.proxies, &saved, &self.selection_manually_touched);
         self.selection_restored_for_gen = Some(gen);
         if to_apply.is_empty() {
             return;
@@ -2392,13 +2388,6 @@ impl Client {
             });
         }
         // Snapshot refresh is already triggered by core subscription; optimistic UI stays intact.
-    }
-
-    pub fn recompute_connections(&mut self) {
-        let rows = self
-            .connections
-            .filter_and_sort(self.conn_status, &self.conn_search, &[]);
-        self.connection_rows = rows;
     }
 }
 
