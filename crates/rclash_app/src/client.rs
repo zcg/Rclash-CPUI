@@ -467,6 +467,8 @@ pub struct Client {
     tailscale_prev_enable: bool,
     tailscale_op_id: u64,
     pending_ts_desired: Option<bool>,
+    selection_restored_for_gen: Option<u64>,
+    selection_manually_touched: std::collections::BTreeSet<String>,
     pub sub_refresh_states: HashMap<String, SubRefreshState>,
     pub sub_refresh_updated_at: HashMap<String, i64>,
     pub last_home_refresh_at: Option<Instant>,
@@ -689,6 +691,8 @@ impl Client {
             tailscale_prev_enable: false,
             tailscale_op_id: 0,
             pending_ts_desired: None,
+            selection_restored_for_gen: None,
+            selection_manually_touched: std::collections::BTreeSet::new(),
             sub_refresh_states: HashMap::new(),
             sub_refresh_updated_at: HashMap::new(),
             last_home_refresh_at: None,
@@ -1226,6 +1230,7 @@ impl Client {
         self.capabilities = caps;
         self.backend = Some(backend.clone());
         self.health = Health::Connected;
+        self.selection_manually_touched.clear();
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.auto_restart_in_progress {
             self.auto_restart_in_progress = false;
@@ -2325,6 +2330,7 @@ impl Client {
         }
         if let Some(proxies) = data.proxies {
             self.proxies = proxies;
+            self.restore_saved_selections_once();
             if self
                 .proxies_group
                 .as_deref()
@@ -2345,6 +2351,47 @@ impl Client {
         }
         self.rule_providers = data.rule_providers;
         self.health_error = data.error;
+    }
+
+    pub fn saved_selections_for_current_profile(&self) -> std::collections::BTreeMap<String, String> {
+        if let Some(pid) = self.profile_index.active_profile_id.as_ref() {
+            if let Some(map) = self.prefs.profile_selected_proxies.get(pid) {
+                if !map.is_empty() {
+                    return map.clone();
+                }
+            }
+        }
+        self.prefs.selected_proxies.clone()
+    }
+
+    fn restore_saved_selections_once(&mut self) {
+        if !self.prefs.managed_mode_enabled || self.health != Health::Connected {
+            return;
+        }
+        let gen = self.generation;
+        if self.selection_restored_for_gen == Some(gen) {
+            return;
+        }
+        let saved = self.saved_selections_for_current_profile();
+        let to_apply = plan_saved_selections(&self.proxies, &saved, &self.selection_manually_touched);
+        self.selection_restored_for_gen = Some(gen);
+        if to_apply.is_empty() {
+            return;
+        }
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        for (group, node) in to_apply {
+            // Optimistic local echo so UI immediately shows the restored node.
+            if let Some(entry) = self.proxies.groups.iter_mut().find(|g| g.name == group) {
+                entry.now = node.clone();
+            }
+            let b = backend.clone();
+            self.runtime_handle.spawn(async move {
+                let _ = b.select_proxy(group, node).await;
+            });
+        }
+        // Snapshot refresh is already triggered by core subscription; optimistic UI stays intact.
     }
 
     pub fn recompute_connections(&mut self) {
@@ -2425,9 +2472,17 @@ impl Client {
         let Some(backend) = self.backend.clone() else {
             return;
         };
+        self.selection_manually_touched.insert(group.clone());
         self.prefs
             .selected_proxies
             .insert(group.clone(), node.clone());
+        if let Some(pid) = self.profile_index.active_profile_id.clone() {
+            self.prefs
+                .profile_selected_proxies
+                .entry(pid)
+                .or_default()
+                .insert(group.clone(), node.clone());
+        }
         self.save_prefs();
         // Optimistic local echo; the snapshot refresh confirms it.
         if let Some(entry) = self.proxies.groups.iter_mut().find(|g| g.name == group) {
@@ -4725,4 +4780,76 @@ fn inject_tailscale_into_yaml(
     ins(&mut mesh, "tailscale", Value::Mapping(ts_map));
     ins(map, "mesh", Value::Mapping(mesh));
     serde_yaml_ng::to_string(&doc).map_err(|e| e.to_string())
+}
+
+/// Returns (group, node) pairs that should be restored from saved selections.
+/// Only touches `Selector` groups, verifies the node is still offered by the group,
+/// and skips groups the user already changed manually in this connection.
+pub fn plan_saved_selections(
+    proxies: &rclash_core::models::ProxiesSnapshot,
+    saved: &std::collections::BTreeMap<String, String>,
+    manually_touched: &std::collections::BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (gname, nname) in saved {
+        if manually_touched.contains(gname.as_str()) {
+            continue;
+        }
+        let Some(group) = proxies.groups.iter().find(|g| g.name == *gname) else {
+            continue;
+        };
+        if !group.is_selector() {
+            continue;
+        }
+        if group.now == *nname {
+            continue;
+        }
+        if !group.all.iter().any(|c| c == nname) {
+            continue;
+        }
+        out.push((gname.clone(), nname.clone()));
+    }
+    out
+}
+
+#[cfg(test)]
+mod saved_selection_tests {
+    use super::*;
+
+    #[test]
+    fn restores_only_valid_untouched_selector_groups() {
+        let mut proxies = rclash_core::models::ProxiesSnapshot::default();
+        proxies.groups.push(rclash_core::models::ProxyGroup {
+            name: "G1".into(),
+            group_type: "Selector".into(),
+            now: "A".into(),
+            all: vec!["A".into(), "B".into()],
+            ..Default::default()
+        });
+        proxies.groups.push(rclash_core::models::ProxyGroup {
+            name: "Auto".into(),
+            group_type: "URLTest".into(),
+            now: "A".into(),
+            all: vec!["A".into(), "B".into()],
+            ..Default::default()
+        });
+        let mut saved = std::collections::BTreeMap::new();
+        saved.insert("G1".to_string(), "B".to_string());
+        saved.insert("Auto".to_string(), "B".to_string());
+        saved.insert("Gone".to_string(), "C".to_string());
+
+        let touched = std::collections::BTreeSet::new();
+        let plan = plan_saved_selections(&proxies, &saved, &touched);
+        assert_eq!(plan, vec![("G1".to_string(), "B".to_string())]);
+
+        // Already matching -> no-op
+        let mut saved_match = saved.clone();
+        saved_match.insert("G1".into(), "A".into());
+        assert!(plan_saved_selections(&proxies, &saved_match, &touched).is_empty());
+
+        // Manual touch prevents override
+        let mut t2 = std::collections::BTreeSet::new();
+        t2.insert("G1".to_string());
+        assert!(plan_saved_selections(&proxies, &saved, &t2).is_empty());
+    }
 }

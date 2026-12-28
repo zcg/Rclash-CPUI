@@ -293,6 +293,9 @@ pub struct Preferences {
     pub routing_mode: RoutingMode,
     pub selected_proxy_group: Option<String>,
     pub selected_proxies: BTreeMap<String, String>,
+    /// Per-profile proxy group selections: profile_id -> (group_name -> node_name).
+    #[serde(default)]
+    pub profile_selected_proxies: std::collections::BTreeMap<String, BTreeMap<String, String>>,
     // Stage 5 & 6: Managed Core, System Proxy, TUN, Subscriptions
     pub managed_mode_enabled: bool,
     pub managed_mixed_port: u16,
@@ -362,6 +365,7 @@ impl Default for Preferences {
             routing_mode: RoutingMode::Rule,
             selected_proxy_group: None,
             selected_proxies: BTreeMap::new(),
+            profile_selected_proxies: BTreeMap::new(),
             managed_mode_enabled: false,
             managed_mixed_port: DEFAULT_MIXED_PORT,
             managed_allow_lan: false,
