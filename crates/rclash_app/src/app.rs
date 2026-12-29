@@ -50,8 +50,6 @@ pub struct RclashApp {
     theme_key: String,
     locale_key: String,
     waker_ready: bool,
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    restore_guard_until: Option<std::time::Instant>,
 }
 
 impl RclashApp {
@@ -71,8 +69,6 @@ impl RclashApp {
             theme_key: String::new(),
             locale_key: String::new(),
             waker_ready: false,
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            restore_guard_until: None,
         }
     }
 
@@ -230,23 +226,23 @@ impl RclashApp {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     fn show_main(&mut self, app: &mut AppControl<'_>) {
-        // Guard window from entering lightweight mode while async open/show requests settle.
-        self.restore_guard_until =
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(1500));
         self.client.exit_lightweight();
+        if app.windows().contains(&Window::MAIN) {
+            app.show_window(Window::MAIN);
+            app.focus_window(Window::MAIN);
+            return;
+        }
         let (light, dark) = crate::theme::theme_pair(
             &self.client.prefs.palette,
             &self.client.prefs.custom_theme,
             self.client.prefs.ui_zoom,
             self.client.prefs.reduce_motion,
         );
-        // CPUI open_window is idempotent: opens if closed, otherwise restores focus/shows/unminimizes.
         app.open_window(
             Window::MAIN,
             Options::new(APP_NAME)
-                .size(1240.0, 840.0)
-                .min_size(960.0, 640.0)
-                .zoom(self.client.prefs.ui_zoom)
+                .size(1120.0, 780.0)
+                .min_size(860.0, 600.0)
                 .icon(app_icon(64))
                 .themes(light, dark),
         );
@@ -309,17 +305,6 @@ impl App for RclashApp {
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             self.handle_tray(app);
-            let now = std::time::Instant::now();
-            if self.restore_guard_until.is_some_and(|until| now >= until) {
-                self.restore_guard_until = None;
-            }
-            // Only auto-enter lightweight on real user minimization (when main window is minimized),
-            // and NEVER when a restore/open request was just issued. Close-to-tray is handled in close_requested.
-            let main_minimized =
-                app.windows().contains(&Window::MAIN) && app.is_window_minimized(Window::MAIN);
-            if self.restore_guard_until.is_none() && main_minimized && !self.client.lightweight {
-                self.client.enter_lightweight();
-            }
             let activations: Vec<_> = self
                 .instance
                 .as_ref()
@@ -361,14 +346,11 @@ impl App for RclashApp {
     fn close_requested(&mut self, _window: Window) -> bool {
         #[cfg(target_os = "android")]
         {
-            // On Android, releasing telemetry/UI state on close while keeping the VPN service
-            // alive avoids holding CPUI + Concord UI state in memory while backgrounded.
             self.client.enter_lightweight();
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             if self.tray.is_some() {
-                self.restore_guard_until = None;
                 self.client.enter_lightweight();
                 return true;
             }

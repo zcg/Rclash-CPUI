@@ -1314,7 +1314,6 @@ impl Client {
             self.spawn_snapshot(generation, backend.clone());
             self.spawn_telemetry(generation, backend);
         }
-        self.spawn_watchdog(generation);
         self.watch_exit(generation);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if self.prefs.sysproxy_enabled && !std::env::args().any(|a| a == "--ui-preview") {
