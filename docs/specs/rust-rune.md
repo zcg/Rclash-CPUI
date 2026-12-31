@@ -7,7 +7,7 @@
 - `crates/rclash_core`：模型、配置（`AppPaths::resolve` / `portable`）、主题调色板、i18n、`CoreBackend` trait；不依赖任何 UI。
 - `crates/rclash_state`：诊断/规则快照与共享状态辅助。
 - `crates/rclash_backend`：HTTP/WS 控制器客户端、`CoreBackend` 实现、订阅/覆盖管线、桌面端 `core_supervisor`/TUN/系统代理/导入/更新安装器。桌面子系统通过 `cfg(any(macos, windows, linux))` 与移动端隔离。
-- `crates/rclash_app`（Cargo 包 `rclash-app-cpui`，二进制 `rclash-cpui`）：CPUI 0.4.3 实现。
+- `crates/rclash_app`（Cargo 包 `rclash-app-cpui`，二进制 `rclash-cpui`）：CPUI 0.5.0 实现。
   - `client.rs`：UI 线程状态 + Tokio 后台运行时；所有后台结果经 `Event` 通道与 `cpui::Waker` 回到 `drain_events`。
   - `managed.rs`：桌面托管内核生命周期（配置覆写 → 沙箱校验 → `CoreSupervisor` → 端口就绪 → 失败回滚）；移动端返回 `Unsupported`。
   - `app.rs`：`cpui::App` 实现、托盘（`cpui-desktop`）、单实例、主题/语言热切换、关闭到托盘。

@@ -89,7 +89,7 @@ Home shows app and core memory separately. Actual usage depends on the rule set,
 
 ## Development and releases
 
-The [toolchain](rust-toolchain.toml) pins Rust 1.100.0. The UI uses CPUI 0.4.3 components and follows the [design system](docs/design/design-system.md); mobile packaging skeletons live in `packaging/mobile/`. The first build uses [release-core.py](scripts/release-core.py) to download and verify the pinned Concord source archive. The [release workflow](.github/workflows/release.yml) lists platform dependencies.
+The [toolchain](rust-toolchain.toml) pins Rust 1.100.0. The UI uses CPUI 0.5.0 components and follows the [design system](docs/design/design-system.md); mobile packaging skeletons live in `packaging/mobile/`. The first build uses [release-core.py](scripts/release-core.py) to download and verify the pinned Concord source archive. The [release workflow](.github/workflows/release.yml) lists platform dependencies.
 
 | macOS | Windows (PowerShell) | Linux |
 | --- | --- | --- |

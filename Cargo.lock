@@ -2136,9 +2136,9 @@ dependencies = [
 
 [[package]]
 name = "cpui"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b3466031864764c2d591821e232f716909dae43a9414613b539726e42946acc"
+checksum = "b0a645f17282ff28dcaed9b23f9ed1ae43d1d9c2de7aae25468d0b28a1b1ca2c"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -2169,9 +2169,9 @@ dependencies = [
 
 [[package]]
 name = "cpui-desktop"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "488ea664d2958fb4f728261acae523b1e59c31720186a1f6718382ac257af406"
+checksum = "b2b18c7f878c781bc770f19a8fe62ec5cd7a83a529059b72aa05c2e1320efbff"
 dependencies = [
  "async-channel",
  "cpui",
@@ -2185,15 +2185,15 @@ dependencies = [
 
 [[package]]
 name = "cpui-icons"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d51f0c7bf121307a9761bd66107007fc58ffd8332cd782adc6ea844f892b99c"
+checksum = "0106dcb72a9e76626f2311afea8c0c87900371e1bbfb5317661c38d9e8d1bf6a"
 
 [[package]]
 name = "cpui-render"
-version = "0.4.3"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "522fc3fc1aad4958923f488980df9aeb12c99b725cd1add91ab55faf0629104d"
+checksum = "5891e64ef429becf48aef97e26aa7ba28f3aff24f43b7123f6e5f7e08a13b0bd"
 dependencies = [
  "fontconfig",
  "harfrust",
@@ -2444,7 +2444,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2728,7 +2728,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5422,7 +5422,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5501,7 +5501,7 @@ dependencies = [
 
 [[package]]
 name = "rclash-app-cpui"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "async-channel",
  "block2 0.6.2",
@@ -5533,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "rclash_backend"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "bytes",
  "dirs",
@@ -5569,7 +5569,7 @@ dependencies = [
 
 [[package]]
 name = "rclash_core"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "dirs",
  "futures",
@@ -5585,7 +5585,7 @@ dependencies = [
 
 [[package]]
 name = "rclash_script_runner"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "boa_engine",
  "boa_gc",
@@ -5596,7 +5596,7 @@ dependencies = [
 
 [[package]]
 name = "rclash_service"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "hex",
  "libc",
@@ -5613,7 +5613,7 @@ dependencies = [
 
 [[package]]
 name = "rclash_state"
-version = "2.8.1"
+version = "2.9.0"
 dependencies = [
  "futures",
  "rclash_core",
@@ -6032,7 +6032,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -6937,7 +6937,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix 1.1.7",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7896,7 +7896,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8344,7 +8344,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d6f32a0ff4a9f6f01231eb2059cc85479330739333e0e58cadf03b6af2cca10"
 dependencies = [
  "cfg-if",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

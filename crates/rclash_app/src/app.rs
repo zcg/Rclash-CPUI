@@ -244,6 +244,7 @@ impl RclashApp {
                 .size(1120.0, 780.0)
                 .min_size(860.0, 600.0)
                 .icon(app_icon(64))
+                .pause_loading_when_unfocused(true)
                 .themes(light, dark),
         );
     }

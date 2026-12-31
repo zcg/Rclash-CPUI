@@ -1,4 +1,4 @@
-# Rclash-CPUI 设计规范（CPUI 0.4.3 官方体系）
+# Rclash-CPUI 设计规范（CPUI 0.5.0 官方体系）
 
 适用于 `crates/rclash_app` 的全部界面（Windows / macOS / Linux 桌面宽屏与 Android 移动端窄屏）。
 

@@ -603,6 +603,7 @@ pub fn run_preview() -> Result<(), cpui::Error> {
         .size(1240.0, 820.0)
         .min_size(920.0, 640.0)
         .icon(crate::app::app_icon(64))
+        .pause_loading_when_unfocused(true)
         .themes(light, dark);
     cpui::run(options, app)
 }

@@ -90,7 +90,7 @@ Rust 和 CPUI 以 CPU 渲染立即模式绘制界面，无需 GPU 或 Chromium�
 
 ## 开发与发布
 
-[工具链](rust-toolchain.toml)固定为 Rust 1.100.0。界面基于 CPUI 0.4.3 控件，配色与尺寸见[设计规范](docs/design/design-system.md)；五端架构见 [CPUI 迁移说明](docs/specs/rust-rune.md)，Android/iOS 打包骨架位于 `packaging/mobile/`。首次打包会通过 [release-core.py](scripts/release-core.py) 下载并校验固定版本的 Concord 源码。各平台构建依赖见[发布工作流](.github/workflows/release.yml)。
+[工具链](rust-toolchain.toml)固定为 Rust 1.100.0。界面基于 CPUI 0.5.0 控件，配色与尺寸见[设计规范](docs/design/design-system.md)；五端架构见 [CPUI 迁移说明](docs/specs/rust-rune.md)，Android/iOS 打包骨架位于 `packaging/mobile/`。首次打包会通过 [release-core.py](scripts/release-core.py) 下载并校验固定版本的 Concord 源码。各平台构建依赖见[发布工作流](.github/workflows/release.yml)。
 
 | macOS | Windows (PowerShell) | Linux |
 | --- | --- | --- |

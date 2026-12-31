@@ -97,6 +97,7 @@ fn main() -> Result<(), cpui::Error> {
         .min_size(960.0, 640.0)
         .zoom(prefs.ui_zoom)
         .icon(rclash_app::app::app_icon(64))
+        .pause_loading_when_unfocused(true)
         .themes(light, dark_theme);
 
     let app = RclashApp::new(paths, prefs, instance, silent_autostart);
